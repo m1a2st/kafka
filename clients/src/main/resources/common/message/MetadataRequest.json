@@ -18,7 +18,7 @@
   "type": "request",
   "listeners": ["broker"],
   "name": "MetadataRequest",
-  "validVersions": "0-13",
+  "validVersions": "0-14",
   "flexibleVersions": "9+",
   "headerVersions": {
     "0-8": "1",

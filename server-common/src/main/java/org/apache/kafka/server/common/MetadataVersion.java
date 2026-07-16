@@ -149,7 +149,10 @@ public enum MetadataVersion {
     // Later Cluster Mirroring record changes should reuse this version while it is unstable.
     // The mirror.version feature controls whether Cluster Mirroring is enabled.
     // - PartitionChangeRecord version 3 adds LeaderEpoch (KAFKA-21378).
-    IBP_4_5_IV1(35, "4.5", "IV1", true);
+    IBP_4_5_IV1(35, "4.5", "IV1", true),
+
+    // Add support for partition deletion (DeletePartitions API, PartitionDrainingRecord, RemovePartitionRecord).
+    IBP_4_5_IV2(36, "4.5", "IV2", true);
 
     // NOTES when adding a new version:
     //   Update the default version in @ClusterTest annotation to point to the latest version
@@ -234,6 +237,10 @@ public enum MetadataVersion {
 
     public boolean isCidrAclSupported() {
         return this.isAtLeast(IBP_4_4_IV1);
+    }
+
+    public boolean isDeletePartitionsSupported() {
+        return this.isAtLeast(IBP_4_5_IV2);
     }
 
     public boolean isMigrationSupported() {
