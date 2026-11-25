@@ -758,18 +758,20 @@ public class RecordAccumulator {
         int[] partitionIds = null;
         String[] partitionLeaderRacks = null;
         Cluster cluster = metadataSnapshot.cluster();
-        if (enableAdaptivePartitioning && batches.size() >= cluster.partitionsForTopic(topic).size()) {
+        int partitionCount = enableAdaptivePartitioning ? cluster.partitionsForTopic(topic).size() : 0;
+        if (enableAdaptivePartitioning && batches.size() >= partitionCount) {
             // We don't do adaptive partitioning until we scheduled at least a batch for all
             // partitions (i.e. we have the corresponding entries in the batches map), we just
             // do uniform.  The reason is that we build queue sizes from the batches map,
             // and if an entry is missing in the batches map, then adaptive partitioning logic
             // won't know about it and won't switch to it.
-            queueSizes = new int[batches.size()];
+            queueSizes = new int[partitionCount];
             partitionIds = new int[queueSizes.length];
             partitionLeaderRacks = new String[queueSizes.length];
         }
 
         int queueSizesIndex = -1;
+        int queuedPartitionCount = 0;
         boolean exhausted = this.free.queued() > 0;
         for (Map.Entry<TopicPartition, Deque<ProducerBatch>> entry : batches.entrySet()) {
             TopicPartition part = entry.getKey();
@@ -777,10 +779,15 @@ public class RecordAccumulator {
             Node leader = null;
             // Advance queueSizesIndex so that we properly index available
             // partitions.  Do it here so that it's done for all code paths.
-            // Only call leaderFor() here when queue sizes is not null,
+            // Only look up the partition here when queue sizes is not null,
             // otherwise defer it below until we know the deque isn't empty.
             if (queueSizes != null) {
-                leader = cluster.leaderFor(part);
+                PartitionInfo partitionInfo = cluster.partition(part);
+                if (partitionInfo != null) {
+                    // Queues left over from removed or draining partitions do not count towards warmup.
+                    ++queuedPartitionCount;
+                    leader = partitionInfo.leader();
+                }
                 if (leader != null) {
                     ++queueSizesIndex;
                     assert queueSizesIndex < queueSizes.length;
@@ -864,6 +871,11 @@ public class RecordAccumulator {
         // We've collected the queue sizes for partitions of this topic, now we can calculate
         // load stats.  NOTE: the stats are calculated in place, modifying the
         // queueSizes array.
+        if (queueSizes != null && queuedPartitionCount < partitionCount) {
+            // Empty queues for removed partitions remain in batches. They must not complete
+            // warmup before every currently active partition has its own queue.
+            queueSizes = null;
+        }
         topicInfo.builtInPartitioner.updatePartitionLoadStats(queueSizes, partitionIds, partitionLeaderRacks, queueSizesIndex + 1);
         return nextReadyCheckDelayMs;
     }
