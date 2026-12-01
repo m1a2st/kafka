@@ -1238,6 +1238,28 @@ public class GroupCoordinatorShard implements CoordinatorShard<CoordinatorRecord
         return new CoordinatorResult<>(records, false);
     }
 
+    /**
+     * Cleans up state kept for removed incarnations of partition IDs that have been created again.
+     * Committed offsets are matched by the incarnation they were committed for, so offsets already
+     * committed for the new incarnation are retained.
+     *
+     * @param topicId               The topic ID.
+     * @param recreatedPartitionIds The recreated partition IDs.
+     * @return The records to append.
+     */
+    public CoordinatorResult<Void, CoordinatorRecord> onPartitionsRecreated(
+        Uuid topicId,
+        Set<Integer> recreatedPartitionIds
+    ) {
+        final List<CoordinatorRecord> records = new ArrayList<>(cleanupDeletedPartitionRecords());
+        records.addAll(groupMetadataManager.cleanupRecreatedShareGroupPartitions(topicId, recreatedPartitionIds));
+
+        log.info("Generated {} records while cleaning up state of removed incarnations of partitions {} of topic {}.",
+            records.size(), recreatedPartitionIds, topicId);
+
+        return new CoordinatorResult<>(records, false);
+    }
+
     public CoordinatorResult<Void, CoordinatorRecord> maybeCleanupShareGroupState(
         Set<Uuid> deletedTopicIds
     ) {
