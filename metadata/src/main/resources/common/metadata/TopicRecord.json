@@ -26,6 +26,9 @@
       "about": "The unique ID of this topic." },
     { "name": "PartitionIdHighWatermark", "type": "int32", "versions": "0+",
       "taggedVersions": "0+", "tag": 0, "default": "0",
-      "about": "Highest allocated partition ID plus one. Snapshots preserve this after partition removal to prevent ID reuse." }
+      "about": "Highest allocated partition ID plus one. Snapshots preserve this after partition removal to identify removed partition IDs." },
+    { "name": "RecreationLeaderEpoch", "type": "int32", "versions": "0+",
+      "taggedVersions": "0+", "tag": 1, "default": "0",
+      "about": "The start leader epoch assigned to a recreated partition ID: one more than the highest leader epoch of any partition removed from this topic." }
   ]
 }
