@@ -139,7 +139,8 @@ public enum ApiKeys {
     ALTER_SHARE_GROUP_OFFSETS(ApiMessageType.ALTER_SHARE_GROUP_OFFSETS),
     DELETE_SHARE_GROUP_OFFSETS(ApiMessageType.DELETE_SHARE_GROUP_OFFSETS),
     STREAMS_GROUP_TOPOLOGY_DESCRIPTION_UPDATE(ApiMessageType.STREAMS_GROUP_TOPOLOGY_DESCRIPTION_UPDATE),
-    DELETE_PARTITIONS(ApiMessageType.DELETE_PARTITIONS, false, true);
+    DELETE_PARTITIONS(ApiMessageType.DELETE_PARTITIONS, false, true),
+    CONFIRM_PARTITION_DRAIN(ApiMessageType.CONFIRM_PARTITION_DRAIN);
 
     private static final Map<ApiMessageType.ListenerType, EnumSet<ApiKeys>> APIS_BY_LISTENER =
         new EnumMap<>(ApiMessageType.ListenerType.class);

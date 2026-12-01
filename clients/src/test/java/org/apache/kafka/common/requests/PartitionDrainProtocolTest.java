@@ -17,16 +17,16 @@
 package org.apache.kafka.common.requests;
 
 import org.apache.kafka.common.Uuid;
-import org.apache.kafka.common.message.BrokerHeartbeatRequestData;
-import org.apache.kafka.common.message.BrokerHeartbeatRequestData.PartitionDrainStatus;
+import org.apache.kafka.common.message.ConfirmPartitionDrainRequestData;
+import org.apache.kafka.common.message.ConfirmPartitionDrainResponseData;
 import org.apache.kafka.common.message.DeletePartitionsRequestData;
 import org.apache.kafka.common.message.DeletePartitionsRequestData.DeletePartitionsTopic;
+import org.apache.kafka.common.protocol.Errors;
 
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -48,37 +48,27 @@ class PartitionDrainProtocolTest {
         assertEquals(data, parsed.data());
     }
 
-    @ParameterizedTest
-    @ValueSource(shorts = {0, 1, 2})
-    void testHeartbeatDrainingStatusRoundTrip(final short version) {
+    @Test
+    void testConfirmPartitionDrainRoundTrip() {
         Uuid topicId = Uuid.randomUuid();
-        PartitionDrainStatus blocked = new PartitionDrainStatus().setTopicId(topicId).setPartitionId(2)
-            .setLeaderEpoch(3).setPartitionEpoch(4).setMetadataOffset(100).setBlockedReason("pending transactions");
-        PartitionDrainStatus ready = new PartitionDrainStatus().setTopicId(topicId).setPartitionId(3)
-            .setLeaderEpoch(5).setPartitionEpoch(6).setMetadataOffset(101).setReady(true);
-        BrokerHeartbeatRequestData data = new BrokerHeartbeatRequestData().setBrokerId(1).setBrokerEpoch(2)
-            .setCurrentMetadataOffset(101).setDrainingPartitions(List.of(blocked, ready));
-        BrokerHeartbeatRequest request = new BrokerHeartbeatRequest.Builder(data).build(version);
+        ConfirmPartitionDrainRequestData data = new ConfirmPartitionDrainRequestData().setBrokerId(1).setBrokerEpoch(2);
+        data.topics().add(new ConfirmPartitionDrainRequestData.TopicData().setTopicId(topicId).setPartitions(List.of(
+            new ConfirmPartitionDrainRequestData.PartitionData().setPartitionIndex(3).setLeaderEpoch(5)
+                .setPartitionEpoch(6).setMetadataOffset(101))));
+        ConfirmPartitionDrainRequest request = new ConfirmPartitionDrainRequest.Builder(data).build((short) 0);
 
-        BrokerHeartbeatRequest parsed = BrokerHeartbeatRequest.parse(request.serialize(), version);
+        assertEquals(data, ConfirmPartitionDrainRequest.parse(request.serialize(), (short) 0).data());
 
-        assertEquals(List.of(blocked, ready), parsed.data().drainingPartitions());
-        assertFalse(parsed.data().drainingPartitions().get(0).ready());
-        assertTrue(parsed.data().drainingPartitions().get(1).ready());
-        assertEquals(data, parsed.data());
-    }
+        ConfirmPartitionDrainResponseData responseData = new ConfirmPartitionDrainResponseData();
+        responseData.topics().add(new ConfirmPartitionDrainResponseData.TopicData().setTopicId(topicId).setPartitions(List.of(
+            new ConfirmPartitionDrainResponseData.PartitionData().setPartitionIndex(3),
+            new ConfirmPartitionDrainResponseData.PartitionData().setPartitionIndex(4)
+                .setErrorCode(Errors.FENCED_LEADER_EPOCH.code()))));
+        ConfirmPartitionDrainResponse response = new ConfirmPartitionDrainResponse(responseData);
 
-    @ParameterizedTest
-    @ValueSource(shorts = {0, 1, 2})
-    void testHeartbeatWithoutDrainStatusRemainsCompatible(final short version) {
-        BrokerHeartbeatRequest request = new BrokerHeartbeatRequest.Builder(new BrokerHeartbeatRequestData()
-            .setBrokerId(1).setBrokerEpoch(2).setCurrentMetadataOffset(100)).build(version);
-
-        BrokerHeartbeatRequest parsed = BrokerHeartbeatRequest.parse(request.serialize(), version);
-
-        assertTrue(parsed.data().drainingPartitions().isEmpty());
-        assertEquals(-1, new PartitionDrainStatus().metadataOffset());
-        assertFalse(new PartitionDrainStatus().ready());
-        assertEquals("", new PartitionDrainStatus().blockedReason());
+        assertEquals(responseData, ConfirmPartitionDrainResponse.parse(response.serialize((short) 0), (short) 0).data());
+        assertEquals(Map.of(Errors.NONE, 2, Errors.FENCED_LEADER_EPOCH, 1), response.errorCounts());
+        assertEquals(Errors.STALE_BROKER_EPOCH.code(), ((ConfirmPartitionDrainResponse)
+            request.getErrorResponse(0, Errors.STALE_BROKER_EPOCH.exception())).data().errorCode());
     }
 }

@@ -358,6 +358,8 @@ public abstract class AbstractRequest implements AbstractRequestResponse {
                 return StreamsGroupTopologyDescriptionUpdateRequest.parse(readable, apiVersion);
             case DELETE_PARTITIONS:
                 return DeletePartitionsRequest.parse(readable, apiVersion);
+            case CONFIRM_PARTITION_DRAIN:
+                return ConfirmPartitionDrainRequest.parse(readable, apiVersion);
             default:
                 throw new AssertionError(String.format("ApiKey %s is not currently handled in `parseRequest`, the " +
                         "code should be updated to do so.", apiKey));

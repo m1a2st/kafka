@@ -74,6 +74,8 @@ import org.apache.kafka.common.message.BrokerHeartbeatRequestData;
 import org.apache.kafka.common.message.BrokerHeartbeatResponseData;
 import org.apache.kafka.common.message.BrokerRegistrationRequestData;
 import org.apache.kafka.common.message.BrokerRegistrationResponseData;
+import org.apache.kafka.common.message.ConfirmPartitionDrainRequestData;
+import org.apache.kafka.common.message.ConfirmPartitionDrainResponseData;
 import org.apache.kafka.common.message.ConsumerGroupDescribeRequestData;
 import org.apache.kafka.common.message.ConsumerGroupDescribeResponseData;
 import org.apache.kafka.common.message.ConsumerGroupHeartbeatRequestData;
@@ -1096,6 +1098,7 @@ public class RequestResponseTest {
             case DELETE_SHARE_GROUP_OFFSETS: return createDeleteShareGroupOffsetsRequest(version);
             case STREAMS_GROUP_TOPOLOGY_DESCRIPTION_UPDATE: return createStreamsGroupTopologyDescriptionUpdateRequest(version);
             case DELETE_PARTITIONS: return createDeletePartitionsRequest(version);
+            case CONFIRM_PARTITION_DRAIN: return createConfirmPartitionDrainRequest(version);
             default: throw new IllegalArgumentException("Unknown API key " + apikey);
         }
     }
@@ -1193,6 +1196,7 @@ public class RequestResponseTest {
             case DELETE_SHARE_GROUP_OFFSETS: return createDeleteShareGroupOffsetsResponse();
             case STREAMS_GROUP_TOPOLOGY_DESCRIPTION_UPDATE: return createStreamsGroupTopologyDescriptionUpdateResponse();
             case DELETE_PARTITIONS: return createDeletePartitionsResponse();
+            case CONFIRM_PARTITION_DRAIN: return createConfirmPartitionDrainResponse();
             default: throw new IllegalArgumentException("Unknown API key " + apikey);
         }
     }
@@ -3209,6 +3213,31 @@ public class RequestResponseTest {
                 .setThrottleTimeMs(42)
                 .setResults(results);
         return new DeletePartitionsResponse(data);
+    }
+
+    private ConfirmPartitionDrainRequest createConfirmPartitionDrainRequest(short version) {
+        ConfirmPartitionDrainRequestData data = new ConfirmPartitionDrainRequestData()
+                .setBrokerId(1)
+                .setBrokerEpoch(123L);
+        data.topics().add(new ConfirmPartitionDrainRequestData.TopicData()
+                .setTopicId(Uuid.randomUuid())
+                .setPartitions(List.of(new ConfirmPartitionDrainRequestData.PartitionData()
+                        .setPartitionIndex(2)
+                        .setLeaderEpoch(3)
+                        .setPartitionEpoch(4)
+                        .setMetadataOffset(100L))));
+        return new ConfirmPartitionDrainRequest(data, version);
+    }
+
+    private ConfirmPartitionDrainResponse createConfirmPartitionDrainResponse() {
+        ConfirmPartitionDrainResponseData data = new ConfirmPartitionDrainResponseData()
+                .setThrottleTimeMs(42);
+        data.topics().add(new ConfirmPartitionDrainResponseData.TopicData()
+                .setTopicId(Uuid.randomUuid())
+                .setPartitions(List.of(new ConfirmPartitionDrainResponseData.PartitionData()
+                        .setPartitionIndex(2)
+                        .setErrorCode(Errors.NONE.code()))));
+        return new ConfirmPartitionDrainResponse(data);
     }
 
     private CreateDelegationTokenRequest createCreateTokenRequest(short version) {
