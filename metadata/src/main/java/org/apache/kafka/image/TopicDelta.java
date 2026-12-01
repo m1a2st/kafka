@@ -47,6 +47,7 @@ public final class TopicDelta {
     private int recreationLeaderEpoch;
     private final Map<Integer, Long> drainingPartitionDeadlines = new HashMap<>();
     private final Set<Integer> forcedDrainingPartitions = new HashSet<>();
+    private final Map<Integer, Integer> drainConfirmedPartitionEpochs = new HashMap<>();
     private final Map<Integer, Integer> partitionToUncleanLeaderElectionCount = new HashMap<>();
     private final Map<Integer, Integer> partitionToElrElectionCount = new HashMap<>();
 
@@ -101,6 +102,7 @@ public final class TopicDelta {
         removedPartitions.add(partitionId);
         drainingPartitionDeadlines.remove(partitionId);
         forcedDrainingPartitions.remove(partitionId);
+        drainConfirmedPartitionEpochs.remove(partitionId);
         resumedPartitions.remove(partitionId);
         recreatedPartitions.remove(partitionId);
     }
@@ -123,9 +125,15 @@ public final class TopicDelta {
     }
 
     public void replayPartitionDraining(int partitionId, long deadlineMs, boolean force) {
+        replayPartitionDraining(partitionId, deadlineMs, force, -1);
+    }
+
+    public void replayPartitionDraining(int partitionId, long deadlineMs, boolean force, int confirmedPartitionEpoch) {
+        // Each record replaces the whole drain state of the partition, including a previous confirmation.
         if (deadlineMs < 0) {
             drainingPartitionDeadlines.remove(partitionId);
             forcedDrainingPartitions.remove(partitionId);
+            drainConfirmedPartitionEpochs.remove(partitionId);
             resumedPartitions.add(partitionId);
         } else {
             drainingPartitionDeadlines.put(partitionId, deadlineMs);
@@ -133,6 +141,11 @@ public final class TopicDelta {
                 forcedDrainingPartitions.add(partitionId);
             } else {
                 forcedDrainingPartitions.remove(partitionId);
+            }
+            if (confirmedPartitionEpoch >= 0) {
+                drainConfirmedPartitionEpochs.put(partitionId, confirmedPartitionEpoch);
+            } else {
+                drainConfirmedPartitionEpochs.remove(partitionId);
             }
             resumedPartitions.remove(partitionId);
         }
@@ -273,8 +286,12 @@ public final class TopicDelta {
         newForcedDraining.removeAll(drainingPartitionDeadlines.keySet());
         newForcedDraining.addAll(forcedDrainingPartitions);
         newForcedDraining.retainAll(newDraining.keySet());
+        Map<Integer, Integer> newDrainConfirmed = new HashMap<>(image.drainConfirmedPartitionEpochs());
+        newDrainConfirmed.keySet().removeAll(drainingPartitionDeadlines.keySet());
+        newDrainConfirmed.putAll(drainConfirmedPartitionEpochs);
+        newDrainConfirmed.keySet().retainAll(newDraining.keySet());
         return new TopicImage(image.name(), image.id(), newPartitions, newDraining, partitionIdHighWatermark,
-            newForcedDraining, recreationLeaderEpoch);
+            newForcedDraining, recreationLeaderEpoch, newDrainConfirmed);
     }
 
     /**

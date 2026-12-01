@@ -26,6 +26,7 @@ import org.apache.kafka.image.writer.ImageWriterOptions;
 import org.apache.kafka.metadata.PartitionRegistration;
 
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -39,7 +40,8 @@ import java.util.Set;
  */
 public record TopicImage(String name, Uuid id, Map<Integer, PartitionRegistration> partitions,
                          Map<Integer, Long> drainingPartitionDeadlines, int partitionIdHighWatermark,
-                         Set<Integer> forcedDrainingPartitions, int recreationLeaderEpoch) {
+                         Set<Integer> forcedDrainingPartitions, int recreationLeaderEpoch,
+                         Map<Integer, Integer> drainConfirmedPartitionEpochs) {
     public TopicImage(String name, Uuid id, Map<Integer, PartitionRegistration> partitions) {
         this(name, id, partitions, Map.of(), 0, Set.of());
     }
@@ -48,6 +50,13 @@ public record TopicImage(String name, Uuid id, Map<Integer, PartitionRegistratio
                       Map<Integer, Long> drainingPartitionDeadlines, int partitionIdHighWatermark,
                       Set<Integer> forcedDrainingPartitions) {
         this(name, id, partitions, drainingPartitionDeadlines, partitionIdHighWatermark, forcedDrainingPartitions, 0);
+    }
+
+    public TopicImage(String name, Uuid id, Map<Integer, PartitionRegistration> partitions,
+                      Map<Integer, Long> drainingPartitionDeadlines, int partitionIdHighWatermark,
+                      Set<Integer> forcedDrainingPartitions, int recreationLeaderEpoch) {
+        this(name, id, partitions, drainingPartitionDeadlines, partitionIdHighWatermark, forcedDrainingPartitions,
+            recreationLeaderEpoch, Map.of());
     }
 
     public TopicImage(String name, Uuid id, Map<Integer, PartitionRegistration> partitions,
@@ -68,6 +77,20 @@ public record TopicImage(String name, Uuid id, Map<Integer, PartitionRegistratio
         Set<Integer> forced = new HashSet<>(forcedDrainingPartitions);
         forced.retainAll(drainingPartitionDeadlines.keySet());
         forcedDrainingPartitions = Set.copyOf(forced);
+        Map<Integer, Integer> confirmed = new HashMap<>(drainConfirmedPartitionEpochs);
+        confirmed.keySet().retainAll(drainingPartitionDeadlines.keySet());
+        drainConfirmedPartitionEpochs = Map.copyOf(confirmed);
+    }
+
+    /**
+     * True if the current leader has confirmed, at the partition's current epoch, that the draining partition
+     * is safe to remove. A confirmation made at an earlier partition epoch no longer applies.
+     */
+    public boolean isDrainConfirmed(int partitionId) {
+        PartitionRegistration partition = partitions.get(partitionId);
+        Integer confirmedPartitionEpoch = drainConfirmedPartitionEpochs.get(partitionId);
+        return partition != null && confirmedPartitionEpoch != null &&
+            confirmedPartitionEpoch == partition.partitionEpoch;
     }
 
     public Set<Integer> drainingPartitions() {
@@ -95,7 +118,8 @@ public record TopicImage(String name, Uuid id, Map<Integer, PartitionRegistratio
                 setTopicId(id).
                 setPartitionId(entry.getKey()).
                 setDeadlineMs(entry.getValue()).
-                setForce(forcedDrainingPartitions.contains(entry.getKey())));
+                setForce(forcedDrainingPartitions.contains(entry.getKey())).
+                setConfirmedPartitionEpoch(drainConfirmedPartitionEpochs.getOrDefault(entry.getKey(), -1)));
         }
     }
 
