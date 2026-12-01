@@ -17,6 +17,7 @@
 package org.apache.kafka.coordinator.common.runtime;
 
 import org.apache.kafka.common.Uuid;
+import org.apache.kafka.common.metadata.PartitionRecord;
 import org.apache.kafka.common.metadata.RemovePartitionRecord;
 import org.apache.kafka.image.MetadataDelta;
 import org.apache.kafka.image.MetadataImage;
@@ -156,6 +157,22 @@ class KRaftCoordinatorMetadataImageTest {
         assertFalse(topic.isPartitionDeleted(0));
         assertFalse(topic.isPartitionDeleted(3));
         assertFalse(topic.isPartitionDeleted(-1));
+    }
+
+    @Test
+    public void testRecreatedPartitionExposesItsStartLeaderEpoch() {
+        Uuid topicId = Uuid.randomUuid();
+        MetadataImage image = new MetadataImageBuilder().addTopic(topicId, "foo", 3).build();
+        MetadataDelta delta = new MetadataDelta.Builder().setImage(image).build();
+        delta.replay(new RemovePartitionRecord().setTopicId(topicId).setPartitionId(2));
+        delta.replay(new PartitionRecord().setTopicId(topicId).setPartitionId(2).setReplicas(List.of(2, 3))
+            .setLeaderEpoch(5).setStartLeaderEpoch(5));
+        CoordinatorMetadataImage metadata = new KRaftCoordinatorMetadataImage(delta.apply(MetadataProvenance.EMPTY));
+        CoordinatorMetadataImage.TopicMetadata topic = metadata.topicMetadata(topicId).orElseThrow();
+        assertFalse(topic.isPartitionDeleted(2));
+        assertEquals(5, topic.partitionStartLeaderEpoch(2));
+        assertEquals(0, topic.partitionStartLeaderEpoch(0));
+        assertEquals(0, topic.partitionStartLeaderEpoch(9));
     }
 
 }

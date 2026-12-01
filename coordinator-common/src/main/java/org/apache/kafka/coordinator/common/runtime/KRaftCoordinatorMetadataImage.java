@@ -143,6 +143,12 @@ public class KRaftCoordinatorMetadataImage implements CoordinatorMetadataImage {
         }
 
         @Override
+        public int partitionStartLeaderEpoch(int partitionId) {
+            PartitionRegistration partitionRegistration = topicImage.partitions().get(partitionId);
+            return partitionRegistration == null ? 0 : partitionRegistration.startLeaderEpoch;
+        }
+
+        @Override
         public List<String> partitionRacks(int partition) {
             List<String> racks = new ArrayList<>();
             PartitionRegistration partitionRegistration = topicImage.partitions().get(partition);
