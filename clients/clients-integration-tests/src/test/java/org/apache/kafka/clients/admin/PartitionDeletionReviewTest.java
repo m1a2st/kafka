@@ -23,7 +23,6 @@ import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.config.TopicConfig;
-import org.apache.kafka.common.errors.InvalidPartitionsException;
 import org.apache.kafka.common.serialization.StringDeserializer;
 import org.apache.kafka.common.serialization.StringSerializer;
 import org.apache.kafka.common.test.ClusterInstance;
@@ -44,12 +43,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
 import java.util.Set;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertInstanceOf;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @ClusterTestDefaults(
@@ -207,17 +203,26 @@ public class PartitionDeletionReviewTest {
 
     @ClusterTest(metadataVersion = MetadataVersion.IBP_4_4_IV2)
     @Timeout(180)
-    public void physicalRemovalPreventsPartitionIdReuse(ClusterInstance cluster) throws Exception {
-        String topic = "review-partition-id-fencing";
-        try (Admin admin = cluster.admin()) {
+    public void physicalRemovalAllowsPartitionIdToBeRecreatedEmpty(ClusterInstance cluster) throws Exception {
+        String topic = "review-partition-id-recreation";
+        // The same producer spans both incarnations: its cached metadata for the removed partition
+        // must be replaced by the recreated one rather than keep it pointed at a stale leader epoch.
+        try (Admin admin = cluster.admin();
+             Producer<String, String> producer = stringProducer(cluster, Map.of())) {
             createTopic(admin, topic, 3, 0);
+            producer.send(new ProducerRecord<>(topic, 2, "key", "old-incarnation")).get(20, TimeUnit.SECONDS);
+            int removedLeaderEpoch = leaderEpoch(admin, topic, 2);
             admin.deletePartitions(Map.of(topic, 1)).all().get(20, TimeUnit.SECONDS);
             waitForCount(admin, topic, 1);
-            ExecutionException exception = assertThrows(ExecutionException.class,
-                () -> admin.createPartitions(Map.of(topic, NewPartitions.increaseTo(2)))
-                    .all().get(20, TimeUnit.SECONDS));
-            assertInstanceOf(InvalidPartitionsException.class, exception.getCause());
-            assertEquals(1, describe(admin, topic).partitions().size());
+
+            // 3 -> 1 -> 3: the removed IDs are created again as new incarnations.
+            admin.createPartitions(Map.of(topic, NewPartitions.increaseTo(3))).all().get(20, TimeUnit.SECONDS);
+            waitForCount(admin, topic, 3);
+            assertTrue(leaderEpoch(admin, topic, 2) > removedLeaderEpoch,
+                "A recreated partition must start above the leader epochs of the removed incarnation");
+            assertEquals(0L, producer.send(new ProducerRecord<>(topic, 2, "key", "new-incarnation"))
+                .get(20, TimeUnit.SECONDS).offset());
+            assertEquals(List.of("new-incarnation"), consumePartition(cluster, topic, 2, 1));
         }
     }
 
@@ -358,6 +363,12 @@ public class PartitionDeletionReviewTest {
         config.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false);
         config.put(ConsumerConfig.ISOLATION_LEVEL_CONFIG, "read_committed");
         return cluster.consumer(config);
+    }
+
+    private static int leaderEpoch(Admin admin, String topic, int partition) throws Exception {
+        TopicPartition topicPartition = new TopicPartition(topic, partition);
+        return admin.listOffsets(Map.of(topicPartition, OffsetSpec.latest())).partitionResult(topicPartition)
+            .get(20, TimeUnit.SECONDS).leaderEpoch().orElseThrow();
     }
 
     private static List<String> consumePartition(ClusterInstance cluster, String topic, int partition, int expected)
