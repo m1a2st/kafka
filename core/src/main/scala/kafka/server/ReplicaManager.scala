@@ -26,7 +26,6 @@ import org.apache.kafka.common.{IsolationLevel, Node, TopicIdPartition, TopicPar
 import org.apache.kafka.common.errors._
 import org.apache.kafka.common.internals.{Plugin, Topic}
 import org.apache.kafka.common.message.DeleteRecordsResponseData.DeleteRecordsPartitionResult
-import org.apache.kafka.common.message.BrokerHeartbeatRequestData.PartitionDrainStatus
 import org.apache.kafka.common.message.DescribeLogDirsResponseData.DescribeLogDirsTopic
 import org.apache.kafka.common.message.ListOffsetsRequestData.{ListOffsetsPartition, ListOffsetsTopic}
 import org.apache.kafka.common.message.ListOffsetsResponseData.{ListOffsetsPartitionResponse, ListOffsetsTopicResponse}
@@ -58,7 +57,7 @@ import org.apache.kafka.server.config.ReplicationConfigs
 import org.apache.kafka.server.log.remote.storage.RemoteLogManager
 import org.apache.kafka.server.metrics.KafkaMetricsGroup
 import org.apache.kafka.server.network.BrokerEndPoint
-import org.apache.kafka.server.partition.{AlterPartitionManager, PartitionListener}
+import org.apache.kafka.server.partition.{AlterPartitionManager, PartitionDrainStatus, PartitionListener}
 import org.apache.kafka.server.purgatory.DelayedProduce.PartitionStatusValidator.Result
 import org.apache.kafka.server.purgatory.{DelayedDeleteRecords, DelayedFetch, DelayedOperationPurgatory, DelayedProduce, DelayedRemoteFetch, DelayedRemoteListOffsets, DeleteRecordsPartitionStatus, ListOffsetsPartitionStatus, ReplicaManagerAdapter, TopicPartitionOperationKey}
 import org.apache.kafka.server.quota.{ReplicaQuota, ReplicationQuotaManager}
@@ -445,18 +444,31 @@ class ReplicaManager(val config: KafkaConfig,
   }
 
   /**
+   * Evaluate the draining partitions led by this broker.
    * Report only fences and registrations already installed by applyDelta, independently of loader progress.
    * Sampling must not take replicaStateChangeLock, which may be held during remote storage cleanup.
    * The partition's leader/ISR lock guards fresh readiness against the published registration and fence.
    */
-  def partitionDrainStatuses(): util.List[PartitionDrainStatus] = {
+  def partitionDrainStatuses(): util.List[PartitionDrainStatus] = partitionDrainStatuses(onlyUnconfirmed = false)
+
+  /**
+   * Evaluate the draining partitions led by this broker that still need this broker to confirm that they are
+   * safe to remove. Forced drains need no confirmation, and a confirmation that the applied metadata already
+   * holds for the partition's current epoch is not evaluated again.
+   */
+  def unconfirmedPartitionDrainStatuses(): util.List[PartitionDrainStatus] = partitionDrainStatuses(onlyUnconfirmed = true)
+
+  private def partitionDrainStatuses(onlyUnconfirmed: Boolean): util.List[PartitionDrainStatus] = {
     val appliedState = appliedDrainState
     val appliedImage = appliedState.image
     val statuses = new util.ArrayList[PartitionDrainStatus]()
     appliedState.partitions.foreach { topicPartition =>
       Option(appliedImage.topics().getTopic(topicPartition.topic())).foreach { topic =>
         Option(topic.partitions().get(topicPartition.partition())).foreach { registration =>
-          if (topic.drainingPartitions().contains(topicPartition.partition()) && registration.leader == localBrokerId) {
+          val partitionId = topicPartition.partition()
+          val needsConfirmation = !topic.forcedDrainingPartitions().contains(partitionId) && !topic.isDrainConfirmed(partitionId)
+          if (topic.drainingPartitions().contains(partitionId) && registration.leader == localBrokerId &&
+              (!onlyUnconfirmed || needsConfirmation)) {
             onlinePartition(topicPartition).flatMap(_.partitionDrainStatus(topic.id(), registration.leaderEpoch,
               registration.partitionEpoch, appliedImage.provenance().lastContainedOffset())).foreach(statuses.add)
           }

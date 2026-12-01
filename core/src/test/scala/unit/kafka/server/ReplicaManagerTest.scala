@@ -36,7 +36,7 @@ import org.apache.kafka.common.config.TopicConfig
 import org.apache.kafka.common.errors.InvalidPidMappingException
 import org.apache.kafka.common.internals.Topic
 import org.apache.kafka.common.message.{DeleteRecordsResponseData, FetchResponseData, ShareFetchResponseData}
-import org.apache.kafka.common.message.BrokerHeartbeatRequestData.PartitionDrainStatus
+import org.apache.kafka.server.partition.PartitionDrainStatus
 import org.apache.kafka.common.message.OffsetForLeaderEpochResponseData.EpochEndOffset
 import org.apache.kafka.common.metadata.{ClearElrRecord, PartitionChangeRecord, PartitionDrainingRecord, PartitionRecord, RemovePartitionRecord, RemoveTopicRecord, TopicRecord}
 import org.apache.kafka.common.metrics.Metrics
@@ -6231,6 +6231,48 @@ class ReplicaManagerTest {
       assertTrue(installedFence)
       assertEquals(0L, partition.log.get.logEndOffset)
       assertTrue(samplePartitionDrainStatuses(replicaManager).get(0).ready())
+    } finally {
+      replicaManager.shutdown(checkpointHW = false)
+    }
+  }
+
+  @Test
+  def testOnlyDrainsWithoutACurrentConfirmationAreEvaluatedForConfirmation(): Unit = {
+    val replicaManager = setupReplicaManagerWithMockedPurgatories(new MockTimer(time))
+    try {
+      val replicas = util.List.of[Integer](0, 1)
+      val initialDelta = createLeaderDelta(topicId, topicPartition, leaderId = 0, replicas = replicas, isr = replicas)
+      var topics = initialDelta.apply()
+      replicaManager.applyDelta(initialDelta, imageFromTopics(topics))
+      val partitionEpoch = topics.getTopic(topicId).partitions().get(0).partitionEpoch
+
+      def applyDrain(offset: Long, record: PartitionDrainingRecord): Unit = {
+        val delta = new TopicsDelta(topics)
+        delta.replay(record)
+        topics = delta.apply()
+        replicaManager.applyDelta(delta, imageFromTopics(topics, offset))
+      }
+      def drain = new PartitionDrainingRecord().setTopicId(topicId).setPartitionId(0).setDeadlineMs(10000L)
+
+      applyDrain(200L, drain)
+      val unconfirmed = replicaManager.unconfirmedPartitionDrainStatuses()
+      assertEquals(1, unconfirmed.size)
+      assertEquals(partitionEpoch, unconfirmed.get(0).partitionEpoch())
+      assertEquals(200L, unconfirmed.get(0).metadataOffset())
+
+      // Once the confirmation reaches the applied metadata, the partition needs no further evaluation.
+      applyDrain(201L, drain.setConfirmedPartitionEpoch(partitionEpoch))
+      assertTrue(replicaManager.unconfirmedPartitionDrainStatuses().isEmpty)
+      assertEquals(1, replicaManager.partitionDrainStatuses().size)
+
+      // A confirmation for a different partition epoch does not cover the current one.
+      applyDrain(202L, drain.setConfirmedPartitionEpoch(partitionEpoch + 1))
+      assertEquals(1, replicaManager.unconfirmedPartitionDrainStatuses().size)
+
+      // A forced drain is removed without the leader's confirmation.
+      applyDrain(203L, drain.setForce(true))
+      assertTrue(replicaManager.unconfirmedPartitionDrainStatuses().isEmpty)
+      assertEquals(1, replicaManager.partitionDrainStatuses().size)
     } finally {
       replicaManager.shutdown(checkpointHW = false)
     }

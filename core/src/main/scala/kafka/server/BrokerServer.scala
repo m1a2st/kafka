@@ -59,7 +59,7 @@ import org.apache.kafka.server.share.persister.{DefaultStatePersister, NoOpState
 import org.apache.kafka.server.share.session.ShareSessionCache
 import org.apache.kafka.server.util.timer.{SystemTimer, SystemTimerReaper, Timer}
 import org.apache.kafka.server.util.{Deadline, FutureUtils, KafkaScheduler, NetworkPartitionMetadataClient, PartitionMetadataClient}
-import org.apache.kafka.server.{AssignmentsManager, AutoTopicCreationManager, BrokerFeatures, BrokerLifecycleManager, ClientMetricsManager, DefaultApiVersionManager, DefaultAutoTopicCreationManager, DelayedActionQueue, FetchManager, FetchSessionCacheShard, ForwardingManager, ForwardingManagerImpl, InterBrokerNetworkClientFactory, KRaftTopicCreator, NodeToControllerChannelManagerImpl, ProcessRole, RaftControllerNodeProvider}
+import org.apache.kafka.server.{AssignmentsManager, AutoTopicCreationManager, BrokerFeatures, BrokerLifecycleManager, ClientMetricsManager, DefaultApiVersionManager, DefaultAutoTopicCreationManager, DelayedActionQueue, FetchManager, FetchSessionCacheShard, ForwardingManager, ForwardingManagerImpl, InterBrokerNetworkClientFactory, KRaftTopicCreator, NodeToControllerChannelManagerImpl, PartitionDrainConfirmationManager, ProcessRole, RaftControllerNodeProvider}
 import org.apache.kafka.server.transaction.AddPartitionsToTxnManager
 import org.apache.kafka.storage.internals.log.{LogDirFailureChannel, LogManager => JLogManager}
 import org.apache.kafka.storage.log.metrics.BrokerTopicStats
@@ -102,6 +102,7 @@ class BrokerServer(
   @volatile var lifecycleManager: BrokerLifecycleManager = _
 
   private var assignmentsManager: AssignmentsManager = _
+  private var partitionDrainConfirmationManager: PartitionDrainConfirmationManager = _
 
   private var partitionMetadataClient: PartitionMetadataClient = _
 
@@ -459,8 +460,25 @@ class BrokerServer(
         clusterId,
         listenerInfo.toBrokerRegistrationRequest,
         featuresRemapped,
-        logManager.readBrokerEpochFromCleanShutdownFiles(),
-        () => replicaManager.partitionDrainStatuses()
+        logManager.readBrokerEpochFromCleanShutdownFiles()
+      )
+
+      val partitionDrainChannelManager = new NodeToControllerChannelManagerImpl(
+        controllerNodeProvider,
+        time,
+        metrics,
+        config,
+        "partition-drain",
+        s"broker-${config.nodeId}-",
+        60000
+      )
+      partitionDrainConfirmationManager = new PartitionDrainConfirmationManager(
+        time,
+        partitionDrainChannelManager,
+        config.brokerId,
+        () => lifecycleManager.brokerEpoch,
+        () => replicaManager.unconfirmedPartitionDrainStatuses(),
+        config.partitionDrainConfirmationIntervalMs
       )
 
       // The FetchSessionCache is divided into config.numIoThreads shards, each responsible
@@ -927,6 +945,9 @@ class BrokerServer(
 
       if (assignmentsManager != null)
         Utils.swallow(this.logger.underlying, () => assignmentsManager.close())
+
+      if (partitionDrainConfirmationManager != null)
+        Utils.swallow(this.logger.underlying, () => partitionDrainConfirmationManager.close())
 
       if (replicaManager != null)
         Utils.swallow(this.logger.underlying, () => replicaManager.shutdown())
