@@ -7000,6 +7000,87 @@ class ReplicaManagerTest {
     }
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = Array(true, false))
+  def testRecreatedPartitionStartsFromAnEmptyReplica(snapshot: Boolean): Unit = {
+    val replicaManager = setupReplicaManagerWithMockedPurgatories(new MockTimer(time))
+    val tail = new TopicPartition(topic, 1)
+    try {
+      val initialDelta = deletionReviewInitialDelta(localLeader = true)
+      val initialImage = initialDelta.apply()
+      replicaManager.applyDelta(initialDelta, imageFromTopics(initialImage, metadataVersion = MetadataVersion.IBP_4_4_IV2))
+      val records = MemoryRecords.withRecords(Compression.NONE, new SimpleRecord("old-incarnation".getBytes))
+      assertEquals(Errors.NONE, appendRecords(replicaManager, tail, records).assertFired.error)
+      val originalLog = replicaManager.onlinePartition(tail).get.log.get
+      assertEquals(1L, originalLog.logEndOffset)
+
+      // The partition ID is removed and created again as a new incarnation, above the removed leader epoch.
+      val recreationDelta = new TopicsDelta(initialImage)
+      recreationDelta.replay(new RemovePartitionRecord().setTopicId(topicId).setPartitionId(1))
+      recreationDelta.replay(new PartitionRecord().setTopicId(topicId).setPartitionId(1)
+        .setReplicas(util.List.of[Integer](0, 1)).setIsr(util.List.of[Integer](0))
+        .setLeader(0).setLeaderEpoch(1).setPartitionEpoch(0).setStartLeaderEpoch(1))
+      val appliedDelta = if (snapshot) {
+        // A snapshot holds only the recreated partition, not the removal that preceded it.
+        val writer = new RecordListWriter()
+        recreationDelta.apply().write(writer, new ImageWriterOptions.Builder(MetadataVersion.IBP_4_4_IV2).build())
+        val snapshotDelta = new TopicsDelta(initialImage)
+        RecordTestUtils.replayAll(snapshotDelta, writer.records())
+        snapshotDelta.finishSnapshot()
+        snapshotDelta
+      } else {
+        recreationDelta
+      }
+      replicaManager.applyDelta(appliedDelta, imageFromTopics(appliedDelta.apply(), 300L, MetadataVersion.IBP_4_4_IV2))
+
+      val recreatedLog = replicaManager.onlinePartition(tail).get.log.get
+      assertNotSame(originalLog, recreatedLog, "The replica of the removed incarnation must not be adopted")
+      assertEquals(0L, recreatedLog.logEndOffset)
+      val newRecords = MemoryRecords.withRecords(Compression.NONE, new SimpleRecord("new-incarnation".getBytes))
+      assertEquals(Errors.NONE, appendRecords(replicaManager, tail, newRecords).assertFired.error)
+      assertEquals(1L, recreatedLog.logEndOffset)
+      assertEquals(1, recreatedLog.leaderEpochCache.earliestEntry.get.epoch)
+    } finally {
+      replicaManager.shutdown(checkpointHW = false)
+    }
+  }
+
+  @Test
+  def testLeftoverLogOfRemovedIncarnationIsReplacedOnRecreation(): Unit = {
+    val replicaManager = setupReplicaManagerWithMockedPurgatories(new MockTimer(time))
+    val tail = new TopicPartition(topic, 1)
+    try {
+      val initialDelta = deletionReviewInitialDelta(localLeader = true)
+      val initialImage = initialDelta.apply()
+      replicaManager.applyDelta(initialDelta, imageFromTopics(initialImage, metadataVersion = MetadataVersion.IBP_4_4_IV2))
+      val records = MemoryRecords.withRecords(Compression.NONE, new SimpleRecord("old-incarnation".getBytes))
+      assertEquals(Errors.NONE, appendRecords(replicaManager, tail, records).assertFired.error)
+      val originalLog = replicaManager.onlinePartition(tail).get.log.get
+
+      // The broker starts from an image that already contains the new incarnation, so no delta ever
+      // reports the removal: only the leader epochs of the local log reveal that it is obsolete.
+      val recreatedTopic = new TopicsDelta(initialImage)
+      recreatedTopic.replay(new RemovePartitionRecord().setTopicId(topicId).setPartitionId(1))
+      recreatedTopic.replay(new PartitionRecord().setTopicId(topicId).setPartitionId(1)
+        .setReplicas(util.List.of[Integer](0, 1)).setIsr(util.List.of[Integer](0))
+        .setLeader(0).setLeaderEpoch(1).setPartitionEpoch(0).setStartLeaderEpoch(1))
+      val writer = new RecordListWriter()
+      recreatedTopic.apply().write(writer, new ImageWriterOptions.Builder(MetadataVersion.IBP_4_4_IV2).build())
+      val fromEmptyImage = new TopicsDelta(TopicsImage.EMPTY)
+      RecordTestUtils.replayAll(fromEmptyImage, writer.records())
+      assertTrue(fromEmptyImage.localChanges(0).deletes.isEmpty)
+      replicaManager.applyDelta(fromEmptyImage, imageFromTopics(fromEmptyImage.apply(), 300L, MetadataVersion.IBP_4_4_IV2))
+
+      val recreatedLog = replicaManager.onlinePartition(tail).get.log.get
+      assertNotSame(originalLog, recreatedLog)
+      assertEquals(0L, recreatedLog.logEndOffset)
+      // The retained partition of the same topic keeps its replica.
+      assertTrue(replicaManager.onlinePartition(topicPartition).isDefined)
+    } finally {
+      replicaManager.shutdown(checkpointHW = false)
+    }
+  }
+
   private def deletionReviewInitialDelta(localLeader: Boolean, withElr: Boolean = false): TopicsDelta = {
     val delta = createLeaderDelta(topicId, topicPartition, leaderId = 0)
     val leader = if (localLeader) 0 else 1

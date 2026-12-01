@@ -1892,4 +1892,31 @@ public class LogManager {
             return false;
         }
     }
+
+    /**
+     * Returns true if the given log was written for an earlier incarnation of its partition ID,
+     * that is, for a partition that was removed before the ID was created again.
+     * <p>
+     * A recreated partition starts at a leader epoch above every leader epoch of the removed
+     * incarnations, so each record of the current incarnation carries an epoch of at least
+     * {@code startLeaderEpoch}. A log whose latest epoch is lower cannot belong to it.
+     *
+     * @param startLeaderEpoch The first leader epoch of the current partition incarnation; 0 if the
+     *                         partition ID has never been recreated.
+     * @param log              The log object to check
+     * @return true if the log belongs to a removed incarnation and must not be reused.
+     */
+    public static boolean isPreviousIncarnationLog(int startLeaderEpoch, UnifiedLog log) {
+        if (startLeaderEpoch <= 0) {
+            return false;
+        }
+        Optional<Integer> latestEpoch = log.leaderEpochCache().latestEpoch();
+        // An empty log holds nothing from any incarnation and is safe to adopt.
+        boolean previousIncarnation = latestEpoch.map(epoch -> epoch < startLeaderEpoch).orElse(log.logEndOffset() > 0);
+        if (previousIncarnation) {
+            LOG.info("Found log dir {} of a removed partition incarnation: its latest leader epoch {} precedes " +
+                "the start leader epoch {} of the current incarnation.", log, latestEpoch, startLeaderEpoch);
+        }
+        return previousIncarnation;
+    }
 }

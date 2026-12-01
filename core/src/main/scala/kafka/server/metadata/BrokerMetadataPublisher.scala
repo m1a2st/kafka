@@ -324,7 +324,11 @@ class BrokerMetadataPublisher(
             true
           } else {
             val replicas = newImage.topics.partitionReplicas(log.topicId.get, log.topicPartition.partition)
-            JLogManager.isStrayReplica(replicas, brokerId, log)
+            // A log left behind by a removed incarnation of a recreated partition ID is stray as well:
+            // the current incarnation must start from an empty replica.
+            JLogManager.isStrayReplica(replicas, brokerId, log) ||
+              Option(newImage.topics.getPartition(log.topicId.get, log.topicPartition.partition))
+                .exists(partition => JLogManager.isPreviousIncarnationLog(partition.startLeaderEpoch, log))
           }
         }
       )

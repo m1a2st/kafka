@@ -41,6 +41,7 @@ import org.apache.kafka.server.util.MockTime;
 import org.apache.kafka.server.util.Scheduler;
 import org.apache.kafka.storage.internals.checkpoint.CleanShutdownFileHandler;
 import org.apache.kafka.storage.internals.checkpoint.OffsetCheckpointFile;
+import org.apache.kafka.storage.internals.epoch.LeaderEpochFileCache;
 import org.apache.kafka.storage.log.metrics.BrokerTopicStats;
 import org.apache.kafka.test.TestUtils;
 
@@ -1590,5 +1591,25 @@ public class LogManagerTest {
         assertTrue(LogManager.isStrayReplica(List.of(), 0, log));
         assertTrue(LogManager.isStrayReplica(List.of(1, 2, 3), 0, log));
         assertFalse(LogManager.isStrayReplica(List.of(0, 1, 2), 0, log));
+    }
+
+    @Test
+    public void testIsPreviousIncarnationLog() {
+        UnifiedLog log = mock(UnifiedLog.class);
+        LeaderEpochFileCache leaderEpochCache = mock(LeaderEpochFileCache.class);
+        when(log.leaderEpochCache()).thenReturn(leaderEpochCache);
+
+        // The log was last written at leader epoch 4.
+        when(leaderEpochCache.latestEpoch()).thenReturn(Optional.of(4));
+        assertFalse(LogManager.isPreviousIncarnationLog(0, log), "A partition ID that was never recreated");
+        assertFalse(LogManager.isPreviousIncarnationLog(4, log), "A log written by the current incarnation");
+        assertTrue(LogManager.isPreviousIncarnationLog(5, log), "A log written before the ID was recreated");
+
+        // An empty log holds nothing from a removed incarnation.
+        when(leaderEpochCache.latestEpoch()).thenReturn(Optional.empty());
+        when(log.logEndOffset()).thenReturn(0L);
+        assertFalse(LogManager.isPreviousIncarnationLog(5, log));
+        when(log.logEndOffset()).thenReturn(10L);
+        assertTrue(LogManager.isPreviousIncarnationLog(5, log));
     }
 }
