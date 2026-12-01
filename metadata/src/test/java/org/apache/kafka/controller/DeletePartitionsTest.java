@@ -29,6 +29,7 @@ import org.apache.kafka.common.message.DeletePartitionsRequestData.DeletePartiti
 import org.apache.kafka.common.message.DeletePartitionsResponseData.DeletePartitionsTopicResult;
 import org.apache.kafka.common.metadata.PartitionChangeRecord;
 import org.apache.kafka.common.metadata.PartitionDrainingRecord;
+import org.apache.kafka.common.metadata.PartitionRecord;
 import org.apache.kafka.common.metadata.RemovePartitionRecord;
 import org.apache.kafka.common.protocol.ApiKeys;
 import org.apache.kafka.common.protocol.Errors;
@@ -228,21 +229,52 @@ public class DeletePartitionsTest {
     }
 
     @Test
-    public void testExpansionCannotReuseDeletedPartitionIds() {
+    public void testExpansionRecreatesRemovedPartitionIdsAsNewIncarnations() {
         ReplicationControlTestContext ctx = new ReplicationControlTestContext.Builder().build();
         ctx.registerBrokers(0);
         ctx.unfenceBrokers(0);
-        Uuid topicId = ctx.createTestTopic("foo", 3, (short) 1, NONE.code()).topicId();
-        ctx.replicationControl.replay(new RemovePartitionRecord().setTopicId(topicId).setPartitionId(2));
+        Uuid topicId = ctx.createTestTopic("foo", 5, (short) 1, NONE.code()).topicId();
+        // 5 -> 2: the tail is removed from the highest ID downward.
+        for (int partitionId = 4; partitionId >= 2; partitionId--) {
+            ctx.replicationControl.replay(new RemovePartitionRecord().setTopicId(topicId).setPartitionId(partitionId));
+        }
+
+        // 2 -> 5: the removed IDs are created again, above the leader epochs of the removed partitions.
         ControllerResult<List<CreatePartitionsTopicResult>> result = ctx.replicationControl.createPartitions(
             anonymousContextFor(ApiKeys.CREATE_PARTITIONS), List.of(
-                new CreatePartitionsTopic().setName("foo").setCount(3).setAssignments(null)));
-        assertEquals(Errors.INVALID_PARTITIONS.code(), result.response().get(0).errorCode());
-        assertTrue(result.records().isEmpty());
+                new CreatePartitionsTopic().setName("foo").setCount(5).setAssignments(null)));
+        assertEquals(NONE.code(), result.response().get(0).errorCode());
+        assertEquals(List.of(2, 3, 4), result.records().stream()
+            .map(record -> ((PartitionRecord) record.message()).partitionId()).toList());
+        ctx.replay(result.records());
+        for (int partitionId = 2; partitionId < 5; partitionId++) {
+            PartitionRegistration recreated = ctx.replicationControl.getPartition(topicId, partitionId);
+            assertEquals(1, recreated.startLeaderEpoch);
+            assertEquals(1, recreated.leaderEpoch);
+        }
+        assertEquals(0, ctx.replicationControl.getPartition(topicId, 0).startLeaderEpoch);
+
+        // Every further incarnation of an ID starts above the previous one.
+        ctx.replicationControl.replay(new RemovePartitionRecord().setTopicId(topicId).setPartitionId(4));
+        result = ctx.replicationControl.createPartitions(
+            anonymousContextFor(ApiKeys.CREATE_PARTITIONS), List.of(
+                new CreatePartitionsTopic().setName("foo").setCount(5).setAssignments(null)));
+        assertEquals(NONE.code(), result.response().get(0).errorCode());
+        ctx.replay(result.records());
+        assertEquals(2, ctx.replicationControl.getPartition(topicId, 4).startLeaderEpoch);
+
+        // An ID that was never allocated before is not a recreation.
+        result = ctx.replicationControl.createPartitions(
+            anonymousContextFor(ApiKeys.CREATE_PARTITIONS), List.of(
+                new CreatePartitionsTopic().setName("foo").setCount(6).setAssignments(null)));
+        assertEquals(NONE.code(), result.response().get(0).errorCode());
+        ctx.replay(result.records());
+        assertEquals(0, ctx.replicationControl.getPartition(topicId, 5).startLeaderEpoch);
+        assertEquals(0, ctx.replicationControl.getPartition(topicId, 5).leaderEpoch);
     }
 
     @Test
-    public void testDeletedPartitionIdsStayFencedAfterSnapshot() {
+    public void testRecreationStartsAboveRemovedLeaderEpochsAfterSnapshot() {
         ReplicationControlTestContext ctx = new ReplicationControlTestContext.Builder().build();
         ctx.registerBrokers(0);
         ctx.unfenceBrokers(0);
@@ -259,11 +291,15 @@ public class DeletePartitionsTest {
         restored.registerBrokers(0);
         restored.unfenceBrokers(0);
         restored.replay(writer.records());
+        // The snapshot no longer contains the removed partition, only the epoch floor it left behind.
         ControllerResult<List<CreatePartitionsTopicResult>> result = restored.replicationControl.createPartitions(
             anonymousContextFor(ApiKeys.CREATE_PARTITIONS), List.of(
                 new CreatePartitionsTopic().setName("foo").setCount(3).setAssignments(null)));
-        assertEquals(Errors.INVALID_PARTITIONS.code(), result.response().get(0).errorCode());
-        assertTrue(result.records().isEmpty());
+        assertEquals(NONE.code(), result.response().get(0).errorCode());
+        restored.replay(result.records());
+        PartitionRegistration recreated = restored.replicationControl.getPartition(topicId, 2);
+        assertEquals(1, recreated.startLeaderEpoch);
+        assertEquals(1, recreated.leaderEpoch);
     }
 
     @Test

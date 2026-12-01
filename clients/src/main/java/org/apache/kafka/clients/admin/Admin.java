@@ -645,8 +645,7 @@ public interface Admin extends AutoCloseable {
      * The target count is the number of active partitions. On brokers supporting partition draining,
      * increasing this count reopens retained draining partitions before creating new partitions. Reopened
      * partitions keep their existing logs and replica assignments. A partition ID that has already been removed
-     * cannot be reused within the same topic ID, so such an increase fails with
-     * {@link org.apache.kafka.common.errors.InvalidPartitionsException}.
+     * is created again as a new, empty partition; the data of the removed partition is not restored.
      * <p>
      * This operation is not transactional so it may succeed for some topics while fail for others.
      * <p>
@@ -674,8 +673,7 @@ public interface Admin extends AutoCloseable {
      * <li>Subclasses of {@link org.apache.kafka.common.KafkaException}
      * if the request is invalid in some way.</li>
      * <li>{@link org.apache.kafka.common.errors.InvalidPartitionsException}
-     * if the requested partition count is less than or equal to the current active partition count,
-     * or would reuse a removed partition ID.</li>
+     * if the requested partition count is less than or equal to the current active partition count.</li>
      * </ul>
      *
      * @param newPartitions The topics which should have new partitions created, and corresponding parameters
