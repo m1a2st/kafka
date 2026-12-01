@@ -2415,8 +2415,12 @@ class ReplicaManager(val config: KafkaConfig,
             val deletedTopicPartition = previousTopic
               .filter(_ => delta.topicWasDeleted(tp.topic()))
               .flatMap(topic => Option(topic.partitions().get(tp.partition())))
-            val deleteRemoteLog = removedWithoutLeader || removedPartition.orElse(deletedTopicPartition)
-              .exists(partition => partition.leader == config.nodeId)
+            // A recreated ID keeps its topic ID and partition number, so a remote delete addressed to them could
+            // also remove segments already uploaded by the new incarnation. The old segments lie outside the new
+            // leader epoch lineage and are reclaimed by the new leader as unreferenced segments instead.
+            val recreated = changedTopic.exists(topicDelta => topicDelta.recreatedPartitions().contains(tp.partition()))
+            val deleteRemoteLog = !recreated && (removedWithoutLeader || removedPartition.orElse(deletedTopicPartition)
+              .exists(partition => partition.leader == config.nodeId))
             new StopPartition(tp, true, deleteRemoteLog, false)
           }
           .toSet
@@ -2431,6 +2435,23 @@ class ReplicaManager(val config: KafkaConfig,
           }
         }
         drainingPartitions.removeAll(localChanges.deletes)
+      }
+
+      // A recreated partition ID is a new incarnation and must start from an empty replica. The delta reports
+      // recreations it can observe as deletes above; this also covers a local log that outlived its removal,
+      // for example because an earlier delete failed.
+      val previousIncarnations = (localChanges.leaders.asScala ++ localChanges.followers.asScala).collect {
+        case (tp, info) if logManager.getLog(tp).toScala.exists(log =>
+          LogManager.isPreviousIncarnationLog(info.partition.startLeaderEpoch, log)) =>
+          new StopPartition(tp, true, false, false)
+      }.toSet
+      if (previousIncarnations.nonEmpty) {
+        stateChangeLogger.info(s"Deleting ${previousIncarnations.size} replica(s) of removed partition incarnations.")
+        stopPartitions(previousIncarnations).foreachEntry { (topicPartition, e) =>
+          stateChangeLogger.error(s"Unable to delete the replica of a removed incarnation of $topicPartition: " +
+            s"${e.getClass.getName}: ${e.getMessage}")
+        }
+        previousIncarnations.foreach(sp => drainingPartitions.remove(sp.topicPartition))
       }
 
       // Install produce fences before newly acquired leadership can accept writes.
