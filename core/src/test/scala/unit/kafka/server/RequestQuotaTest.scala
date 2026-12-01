@@ -22,6 +22,7 @@ import org.apache.kafka.common.config.internals.BrokerSecurityConfigs
 import org.apache.kafka.common.config.{ConfigResource, TopicConfig}
 import org.apache.kafka.common.internals.Topic
 import org.apache.kafka.common.message.CreatePartitionsRequestData.CreatePartitionsTopic
+import org.apache.kafka.common.message.DeletePartitionsRequestData.DeletePartitionsTopic
 import org.apache.kafka.common.message.CreateTopicsRequestData.{CreatableTopic, CreatableTopicCollection}
 import org.apache.kafka.common.message.JoinGroupRequestData.JoinGroupRequestProtocolCollection
 import org.apache.kafka.common.message.LeaveGroupRequestData.MemberIdentity
@@ -543,6 +544,13 @@ class RequestQuotaTest extends BaseRequestTest {
             .setValidateOnly(false)
           data.topics().add(new CreatePartitionsTopic().setName("topic-2").setCount(1))
           new CreatePartitionsRequest.Builder(data)
+
+        case ApiKeys.DELETE_PARTITIONS =>
+          val data = new DeletePartitionsRequestData()
+            .setTimeoutMs(0)
+            .setValidateOnly(false)
+          data.topics().add(new DeletePartitionsTopic().setName("topic-2").setCount(1))
+          new DeletePartitionsRequest.Builder(data)
 
         case ApiKeys.CREATE_DELEGATION_TOKEN =>
           new CreateDelegationTokenRequest.Builder(
