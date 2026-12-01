@@ -40,6 +40,8 @@ import org.apache.kafka.common.message.AssignReplicasToDirsRequestData;
 import org.apache.kafka.common.message.AssignReplicasToDirsResponseData;
 import org.apache.kafka.common.message.BrokerHeartbeatRequestData;
 import org.apache.kafka.common.message.BrokerRegistrationRequestData;
+import org.apache.kafka.common.message.ConfirmPartitionDrainRequestData;
+import org.apache.kafka.common.message.ConfirmPartitionDrainResponseData;
 import org.apache.kafka.common.message.ControllerRegistrationRequestData;
 import org.apache.kafka.common.message.CreateDelegationTokenRequestData;
 import org.apache.kafka.common.message.CreateDelegationTokenResponseData;
@@ -1173,7 +1175,7 @@ public final class QuorumController implements Controller {
             curClaimEpoch = epoch;
             offsetControl.activate(newNextWriteOffset);
             clusterControl.activate();
-            replicationControl.clearPartitionDrainReadiness();
+            replicationControl.clearPartitionDrainBlockers();
 
             // Prepend the activate event. It is important that this event go at the beginning
             // of the queue rather than the end (hence prepend rather than append). It's also
@@ -1227,7 +1229,7 @@ public final class QuorumController implements Controller {
                     newWrongControllerException(OptionalInt.empty()));
             offsetControl.deactivate();
             clusterControl.deactivate();
-            replicationControl.clearPartitionDrainReadiness();
+            replicationControl.clearPartitionDrainBlockers();
             periodicControl.deactivate();
         } catch (Throwable e) {
             fatalFaultHandler.handleFault("exception while renouncing leadership", e);
@@ -2221,6 +2223,15 @@ public final class QuorumController implements Controller {
     ) {
         return appendWriteEvent("assignReplicasToDirs", context.deadlineNs(),
                 () -> replicationControl.handleAssignReplicasToDirs(request));
+    }
+
+    @Override
+    public CompletableFuture<ConfirmPartitionDrainResponseData> confirmPartitionDrain(
+        ControllerRequestContext context,
+        ConfirmPartitionDrainRequestData request
+    ) {
+        return appendWriteEvent("confirmPartitionDrain", context.deadlineNs(),
+                () -> replicationControl.confirmPartitionDrain(request));
     }
 
     @Override

@@ -18,17 +18,16 @@
 package org.apache.kafka.controller;
 
 import org.apache.kafka.common.Uuid;
-import org.apache.kafka.common.message.BrokerHeartbeatRequestData;
-import org.apache.kafka.common.message.BrokerHeartbeatRequestData.PartitionDrainStatus;
+import org.apache.kafka.common.errors.StaleBrokerEpochException;
+import org.apache.kafka.common.message.ConfirmPartitionDrainRequestData;
+import org.apache.kafka.common.message.ConfirmPartitionDrainRequestData.PartitionData;
 import org.apache.kafka.common.message.DeletePartitionsRequestData.DeletePartitionsTopic;
 import org.apache.kafka.common.metadata.PartitionChangeRecord;
 import org.apache.kafka.common.metadata.PartitionDrainingRecord;
-import org.apache.kafka.common.metadata.RegisterBrokerRecord;
 import org.apache.kafka.common.metadata.RemovePartitionRecord;
 import org.apache.kafka.common.protocol.ApiKeys;
 import org.apache.kafka.common.protocol.Errors;
 import org.apache.kafka.controller.ReplicationControlManagerTest.ReplicationControlTestContext;
-import org.apache.kafka.image.writer.ImageWriterOptions;
 import org.apache.kafka.metadata.PartitionRegistration;
 
 import org.junit.jupiter.api.Test;
@@ -43,6 +42,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class PartitionDrainSafetyTest {
@@ -59,23 +59,32 @@ class PartitionDrainSafetyTest {
         return new PartitionDrainingRecord().setTopicId(topicId).setPartitionId(1).setDeadlineMs(deadline);
     }
 
-    private PartitionDrainStatus ready() {
-        PartitionRegistration partition = ctx.replicationControl.getPartition(topicId, 1);
-        return new PartitionDrainStatus().setTopicId(topicId).setPartitionId(1)
+    private PartitionData ready() {
+        return ready(topicId, 1);
+    }
+
+    private PartitionData ready(Uuid id, int partitionId) {
+        PartitionRegistration partition = ctx.replicationControl.getPartition(id, partitionId);
+        return new PartitionData().setPartitionIndex(partitionId)
             .setLeaderEpoch(partition.leaderEpoch).setPartitionEpoch(partition.partitionEpoch)
-            .setMetadataOffset(100).setReady(true);
+            .setMetadataOffset(100);
     }
 
-    private void heartbeat(int brokerId, List<PartitionDrainStatus> statuses) {
-        long epoch = ctx.currentBrokerEpoch(brokerId);
-        ctx.clusterControl.trackBrokerHeartbeat(brokerId, epoch);
-        ctx.replay(ctx.replicationControl.processBrokerHeartbeat(new BrokerHeartbeatRequestData()
-            .setBrokerId(brokerId).setBrokerEpoch(epoch).setCurrentMetadataOffset(1000)
-            .setDrainingPartitions(statuses), 0).records());
+    /**
+     * Send a confirmation from the given broker, apply the resulting records, and return the partition errors.
+     */
+    private List<Errors> confirm(int brokerId, Uuid id, List<PartitionData> partitions) {
+        ConfirmPartitionDrainRequestData request = new ConfirmPartitionDrainRequestData()
+            .setBrokerId(brokerId).setBrokerEpoch(ctx.currentBrokerEpoch(brokerId));
+        request.topics().add(new ConfirmPartitionDrainRequestData.TopicData().setTopicId(id).setPartitions(partitions));
+        var result = ctx.replicationControl.confirmPartitionDrain(request);
+        ctx.replay(result.records());
+        return result.response().topics().get(0).partitions().stream()
+            .map(partition -> Errors.forCode(partition.errorCode())).toList();
     }
 
-    private void heartbeat(PartitionDrainStatus status) {
-        heartbeat(ctx.replicationControl.getPartition(topicId, 1).leader, List.of(status));
+    private Errors confirm(PartitionData partition) {
+        return confirm(ctx.replicationControl.getPartition(topicId, 1).leader, topicId, List.of(partition)).get(0);
     }
 
     private int removals() {
@@ -89,102 +98,142 @@ class PartitionDrainSafetyTest {
     }
 
     @Test
-    void testBlockedTransactionRemainsAfterDeadline() {
-        ctx.replicationControl.replay(drain(1));
-        heartbeat(ready().setReady(false).setBlockedReason("Transaction is still unstable"));
-        assertEquals(0, removals());
-    }
-
-    @Test
-    void testReadyLeaderAllowsRemovalOnlyAfterDeadline() {
+    void testConfirmedLeaderAllowsRemovalOnlyAfterDeadline() {
         ctx.replicationControl.replay(drain(Long.MAX_VALUE));
-        heartbeat(ready());
+        assertEquals(Errors.NONE, confirm(ready()));
         assertEquals(0, removals());
+        // A new drain record replaces the whole drain state, including the confirmation.
         ctx.replicationControl.replay(drain(1));
-        heartbeat(ready());
+        assertEquals(0, removals());
+        assertEquals(Errors.NONE, confirm(ready()));
         assertEquals(1, removals());
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"leaderEpoch", "partitionEpoch", "topicId", "partitionId", "metadataOffset"})
-    void testStaleOrMismatchedReportIsRejected(String field) {
-        ctx.replicationControl.replay(drain(1));
-        PartitionDrainStatus status = ready();
-        switch (field) {
-            case "leaderEpoch" -> status.setLeaderEpoch(status.leaderEpoch() - 1);
-            case "partitionEpoch" -> status.setPartitionEpoch(status.partitionEpoch() - 1);
-            case "topicId" -> status.setTopicId(Uuid.randomUuid());
-            case "partitionId" -> status.setPartitionId(0);
-            case "metadataOffset" -> status.setMetadataOffset(-1);
+    @ValueSource(strings = {"leaderEpoch", "partitionEpoch", "newerLeaderEpoch", "partitionId", "metadataOffset"})
+    void testStaleOrMismatchedConfirmationIsRejected(String field) {
+        ctx.replicationControl.replay(drain(1), 50L);
+        PartitionData partition = ready();
+        Errors expected = switch (field) {
+            case "leaderEpoch" -> {
+                partition.setLeaderEpoch(partition.leaderEpoch() - 1);
+                yield Errors.FENCED_LEADER_EPOCH;
+            }
+            case "partitionEpoch" -> {
+                partition.setPartitionEpoch(partition.partitionEpoch() - 1);
+                yield Errors.INVALID_UPDATE_VERSION;
+            }
+            case "newerLeaderEpoch" -> {
+                partition.setLeaderEpoch(partition.leaderEpoch() + 1);
+                yield Errors.NOT_CONTROLLER;
+            }
+            case "partitionId" -> {
+                // Partition 0 has the same leader and epochs but is not draining.
+                partition.setPartitionIndex(0);
+                yield Errors.INVALID_REQUEST;
+            }
+            case "metadataOffset" -> {
+                partition.setMetadataOffset(49);
+                yield Errors.INVALID_UPDATE_VERSION;
+            }
             default -> throw new AssertionError(field);
-        }
-        heartbeat(status);
+        };
+        assertEquals(expected, confirm(partition));
         assertEquals(0, removals());
     }
 
     @Test
-    void testFollowerCannotConfirmReadiness() {
+    void testUnknownTopicAndPartitionAreRejected() {
         ctx.replicationControl.replay(drain(1));
         int leader = ctx.replicationControl.getPartition(topicId, 1).leader;
-        heartbeat(1 - leader, List.of(ready()));
+        assertEquals(List.of(Errors.UNKNOWN_TOPIC_ID), confirm(leader, Uuid.randomUuid(), List.of(ready())));
+        assertEquals(Errors.UNKNOWN_TOPIC_OR_PARTITION, confirm(ready().setPartitionIndex(7)));
         assertEquals(0, removals());
     }
 
     @Test
-    void testOmittedOrBlockedStatusInvalidatesPreviousReadiness() {
+    void testStaleBrokerEpochIsRejected() {
         ctx.replicationControl.replay(drain(1));
-        heartbeat(ready());
-        assertEquals(1, removals());
-        heartbeat(ctx.replicationControl.getPartition(topicId, 1).leader, List.of());
+        int leader = ctx.replicationControl.getPartition(topicId, 1).leader;
+        ConfirmPartitionDrainRequestData request = new ConfirmPartitionDrainRequestData()
+            .setBrokerId(leader).setBrokerEpoch(ctx.currentBrokerEpoch(leader) - 1);
+        request.topics().add(new ConfirmPartitionDrainRequestData.TopicData().setTopicId(topicId)
+            .setPartitions(List.of(ready())));
+        assertThrows(StaleBrokerEpochException.class, () -> ctx.replicationControl.confirmPartitionDrain(request));
         assertEquals(0, removals());
-        heartbeat(ready());
-        assertEquals(1, removals());
-        heartbeat(ready().setReady(false).setBlockedReason("Marker awaits replication"));
+    }
+
+    @Test
+    void testFollowerCannotConfirm() {
+        ctx.replicationControl.replay(drain(1));
+        int leader = ctx.replicationControl.getPartition(topicId, 1).leader;
+        assertEquals(List.of(Errors.INVALID_REQUEST), confirm(1 - leader, topicId, List.of(ready())));
         assertEquals(0, removals());
+    }
+
+    @Test
+    void testConfirmationIsDurableAndWrittenOnce() {
+        ctx.replicationControl.replay(drain(1));
+        ConfirmPartitionDrainRequestData request = new ConfirmPartitionDrainRequestData()
+            .setBrokerId(0).setBrokerEpoch(ctx.currentBrokerEpoch(0));
+        // The same partition twice in one request still yields a single record.
+        request.topics().add(new ConfirmPartitionDrainRequestData.TopicData().setTopicId(topicId)
+            .setPartitions(List.of(ready(), ready())));
+        var result = ctx.replicationControl.confirmPartitionDrain(request);
+        assertEquals(1, result.records().size());
+        PartitionDrainingRecord record = (PartitionDrainingRecord) result.records().get(0).message();
+        assertEquals(1, record.deadlineMs());
+        assertFalse(record.force());
+        assertEquals(ctx.replicationControl.getPartition(topicId, 1).partitionEpoch, record.confirmedPartitionEpoch());
+        ctx.replay(result.records());
+        assertEquals(1, removals());
+
+        // Repeating an accepted confirmation succeeds without writing another record.
+        assertTrue(ctx.replicationControl.confirmPartitionDrain(request).records().isEmpty());
+        // The confirmation does not depend on the broker session or on controller soft state.
+        ctx.time.sleep(2000);
+        ctx.replicationControl.clearPartitionDrainBlockers();
+        assertEquals(1, removals());
     }
 
     @Test
     void testLeaderChangeRequiresFreshConfirmation() {
         ctx.replicationControl.replay(drain(1));
-        heartbeat(ready());
+        PartitionData beforeChange = ready();
+        assertEquals(Errors.NONE, confirm(beforeChange));
         assertEquals(1, removals());
         ctx.replicationControl.replay(new PartitionChangeRecord().setTopicId(topicId).setPartitionId(1)
             .setLeader(1).setIsr(List.of(1)));
         assertEquals(0, removals());
-        heartbeat(ready());
+        // The previous leader's confirmation cannot be replayed against the new epoch.
+        assertEquals(List.of(Errors.FENCED_LEADER_EPOCH), confirm(0, topicId, List.of(beforeChange)));
+        assertEquals(0, removals());
+        assertEquals(Errors.NONE, confirm(ready()));
         assertEquals(1, removals());
     }
 
     @Test
-    void testExpiredBrokerSessionInvalidatesReadiness() {
+    void testIsrChangeRequiresFreshConfirmation() {
         ctx.replicationControl.replay(drain(1));
-        heartbeat(ready());
+        assertEquals(Errors.NONE, confirm(ready()));
         assertEquals(1, removals());
-        ctx.time.sleep(2000);
+        ctx.replicationControl.replay(new PartitionChangeRecord().setTopicId(topicId).setPartitionId(1)
+            .setIsr(List.of(0)));
         assertEquals(0, removals());
-    }
-
-    @Test
-    void testControllerFailoverRequiresFreshConfirmation() {
-        ctx.replicationControl.replay(drain(1));
-        heartbeat(ready());
-        assertEquals(1, removals());
-        ctx.clusterControl.deactivate();
-        ctx.clusterControl.activate();
-        assertEquals(0, removals());
-        heartbeat(ready());
+        assertEquals(Errors.NONE, confirm(ready()));
         assertEquals(1, removals());
     }
 
     @Test
     void testCancelAndRedrainRequireFreshConfirmation() {
         ctx.replicationControl.replay(drain(1));
-        heartbeat(ready());
+        assertEquals(Errors.NONE, confirm(ready()));
         assertEquals(1, removals());
         ctx.replicationControl.replay(drain(-1));
+        assertEquals(Errors.INVALID_REQUEST, confirm(ready()));
         ctx.replicationControl.replay(drain(1));
         assertEquals(0, removals());
-        heartbeat(ready());
+        assertEquals(Errors.NONE, confirm(ready()));
         assertEquals(1, removals());
     }
 
@@ -222,32 +271,31 @@ class PartitionDrainSafetyTest {
     }
 
     @Test
-    void testReportMustHaveAppliedCurrentDrainRecord() {
+    void testConfirmationMustHaveAppliedCurrentDrainRecord() {
         ctx.replicationControl.replay(drain(1), 101L);
-        heartbeat(ready().setMetadataOffset(100));
+        assertEquals(Errors.INVALID_UPDATE_VERSION, confirm(ready().setMetadataOffset(100)));
         assertEquals(0, removals());
-        heartbeat(ready().setMetadataOffset(101));
+        assertEquals(Errors.NONE, confirm(ready().setMetadataOffset(101)));
         assertEquals(1, removals());
         ctx.replicationControl.replay(drain(-1), 102L);
         ctx.replicationControl.replay(drain(1), 103L);
-        // A delayed report from the previous drain has matching epochs but the wrong metadata offset.
-        heartbeat(ready().setMetadataOffset(101));
+        // A delayed confirmation from the previous drain has matching epochs but the wrong metadata offset.
+        assertEquals(Errors.INVALID_UPDATE_VERSION, confirm(ready().setMetadataOffset(101)));
         assertEquals(0, removals());
-        heartbeat(ready().setMetadataOffset(103));
+        assertEquals(Errors.NONE, confirm(ready().setMetadataOffset(103)));
         assertEquals(1, removals());
     }
 
     @Test
-    void testBrokerReregistrationInvalidatesReadiness() {
-        ctx.replicationControl.replay(drain(1));
-        heartbeat(ready());
+    void testConfirmationRecordKeepsTheStartingOffsetOfItsDrain() {
+        ctx.replicationControl.replay(drain(1), 101L);
+        ctx.replicationControl.replay(drain(1).setConfirmedPartitionEpoch(
+            ctx.replicationControl.getPartition(topicId, 1).partitionEpoch), 200L);
         assertEquals(1, removals());
-        int leader = ctx.replicationControl.getPartition(topicId, 1).leader;
-        RegisterBrokerRecord record = (RegisterBrokerRecord) ctx.clusterControl.registration(leader)
-            .toRecord(new ImageWriterOptions.Builder(ctx.featureControl.metadataVersionOrThrow()).build()).message();
-        ctx.clusterControl.replay(record.setBrokerEpoch(record.brokerEpoch() + 1L).setFenced(false), 100L);
-        assertEquals(0, removals());
-        heartbeat(ready());
+        ctx.replicationControl.replay(new PartitionChangeRecord().setTopicId(topicId).setPartitionId(1)
+            .setIsr(List.of(0)));
+        // The leader may still be evaluating with metadata older than the confirmation record itself.
+        assertEquals(Errors.NONE, confirm(ready().setMetadataOffset(150)));
         assertEquals(1, removals());
     }
 
@@ -263,38 +311,13 @@ class PartitionDrainSafetyTest {
     }
 
     @Test
-    void testDuplicateStatusCannotAuthorizeRemoval() {
-        ctx.replicationControl.replay(drain(1));
-        heartbeat(0, List.of(ready(), ready()));
-        assertEquals(0, removals());
-    }
-
-    @Test
-    void testExpiredHeartbeatRevokesPreviousReadiness() {
-        ctx.replicationControl.replay(drain(1));
-        heartbeat(ready());
-        assertEquals(1, removals());
-        int leader = ctx.replicationControl.getPartition(topicId, 1).leader;
-        ctx.replicationControl.processExpiredBrokerHeartbeat(new BrokerHeartbeatRequestData()
-            .setBrokerId(leader).setBrokerEpoch(ctx.currentBrokerEpoch(leader)).setCurrentMetadataOffset(1000));
-        assertEquals(0, removals());
-    }
-
-
-    @Test
     void testRemovalWaitsForContinuousTailReadiness() {
         Uuid id = ctx.createTestTopic("bar", new int[][] {{0, 1}, {0, 1}, {0, 1}, {0, 1}}).topicId();
         ctx.replicationControl.replay(new PartitionDrainingRecord().setTopicId(id).setPartitionId(2).setDeadlineMs(1));
         ctx.replicationControl.replay(new PartitionDrainingRecord().setTopicId(id).setPartitionId(3).setDeadlineMs(1));
-        PartitionRegistration lower = ctx.replicationControl.getPartition(id, 2);
-        PartitionRegistration tail = ctx.replicationControl.getPartition(id, 3);
-        PartitionDrainStatus lowerReady = new PartitionDrainStatus().setTopicId(id).setPartitionId(2)
-            .setLeaderEpoch(lower.leaderEpoch).setPartitionEpoch(lower.partitionEpoch).setMetadataOffset(100).setReady(true);
-        PartitionDrainStatus tailReady = new PartitionDrainStatus().setTopicId(id).setPartitionId(3)
-            .setLeaderEpoch(tail.leaderEpoch).setPartitionEpoch(tail.partitionEpoch).setMetadataOffset(100).setReady(true);
-        heartbeat(0, List.of(lowerReady, tailReady.duplicate().setReady(false).setBlockedReason("open transaction")));
+        assertEquals(List.of(Errors.NONE), confirm(0, id, List.of(ready(id, 2))));
         assertEquals(0, removals());
-        heartbeat(0, List.of(lowerReady, tailReady));
+        assertEquals(List.of(Errors.NONE), confirm(0, id, List.of(ready(id, 3))));
         var result = ctx.replicationControl.maybeRemoveExpiredDrainingPartitions();
         assertEquals(List.of(3, 2), result.records().stream()
             .map(record -> ((RemovePartitionRecord) record.message()).partitionId()).toList());

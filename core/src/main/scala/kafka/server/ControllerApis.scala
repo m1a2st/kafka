@@ -133,6 +133,7 @@ class ControllerApis(
         case ApiKeys.DESCRIBE_CLUSTER => handleDescribeCluster(request)
         case ApiKeys.CONTROLLER_REGISTRATION => handleControllerRegistration(request)
         case ApiKeys.ASSIGN_REPLICAS_TO_DIRS => handleAssignReplicasToDirs(request)
+        case ApiKeys.CONFIRM_PARTITION_DRAIN => handleConfirmPartitionDrain(request)
         case ApiKeys.ADD_RAFT_VOTER => handleAddRaftVoter(request)
         case ApiKeys.REMOVE_RAFT_VOTER => handleRemoveRaftVoter(request)
         case ApiKeys.UPDATE_RAFT_VOTER => handleUpdateRaftVoter(request)
@@ -1158,6 +1159,17 @@ class ControllerApis(
     controller.assignReplicasToDirs(context, assignReplicasToDirsRequest.data).thenApply { reply =>
       requestHelper.sendResponseMaybeThrottle(request,
         requestThrottleMs => new AssignReplicasToDirsResponse(reply.setThrottleTimeMs(requestThrottleMs)))
+    }
+  }
+
+  def handleConfirmPartitionDrain(request: Request): CompletableFuture[Unit] = {
+    authHelper.authorizeClusterOperation(request, CLUSTER_ACTION)
+    val confirmPartitionDrainRequest = request.body(classOf[ConfirmPartitionDrainRequest])
+    val context = new ControllerRequestContext(request.context.header.data, request.context.principal,
+      OptionalLong.empty())
+    controller.confirmPartitionDrain(context, confirmPartitionDrainRequest.data).thenApply { reply =>
+      requestHelper.sendResponseMaybeThrottle(request,
+        requestThrottleMs => new ConfirmPartitionDrainResponse(reply.setThrottleTimeMs(requestThrottleMs)))
     }
   }
 
