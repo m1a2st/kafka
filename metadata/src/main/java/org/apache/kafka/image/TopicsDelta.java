@@ -111,7 +111,8 @@ public final class TopicsDelta {
 
     public void replay(PartitionDrainingRecord record) {
         TopicDelta topicDelta = getOrCreateTopicDelta(record.topicId());
-        topicDelta.replayPartitionDraining(record.partitionId(), record.deadlineMs(), record.force());
+        topicDelta.replayPartitionDraining(record.partitionId(), record.deadlineMs(), record.force(),
+            record.confirmedPartitionEpoch());
     }
 
     public void replay(RemovePartitionRecord record) {

@@ -20,12 +20,18 @@ package org.apache.kafka.image;
 import org.apache.kafka.common.DirectoryId;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.Uuid;
+import org.apache.kafka.common.metadata.PartitionChangeRecord;
+import org.apache.kafka.common.metadata.PartitionDrainingRecord;
+import org.apache.kafka.image.writer.ImageWriterOptions;
+import org.apache.kafka.image.writer.RecordListWriter;
 import org.apache.kafka.metadata.LeaderRecoveryState;
 import org.apache.kafka.metadata.PartitionRegistration;
+import org.apache.kafka.server.common.MetadataVersion;
 
 import org.junit.jupiter.api.Test;
 
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -117,6 +123,44 @@ public class TopicDeltaTest {
         assertEquals(3, applied.partitions().size());
         assertFalse(applied.partitions().containsKey(3));
     }
+    @Test
+    public void testDrainConfirmationFollowsTheDrainAndThePartitionEpoch() {
+        TopicImage image = createTopicImage(3, 0, 1);
+        int partitionEpoch = image.partitions().get(2).partitionEpoch;
+        TopicDelta draining = new TopicDelta(image);
+        draining.replayPartitionDraining(2, 1000L);
+        assertFalse(draining.apply().isDrainConfirmed(2));
+
+        TopicDelta confirming = new TopicDelta(draining.apply());
+        confirming.replayPartitionDraining(2, 1000L, false, partitionEpoch);
+        TopicImage confirmed = confirming.apply();
+        assertTrue(confirmed.isDrainConfirmed(2));
+        assertEquals(Map.of(2, partitionEpoch), confirmed.drainConfirmedPartitionEpochs());
+        // The confirmation is carried by later, unrelated deltas and written to snapshots.
+        assertTrue(new TopicDelta(confirmed).apply().isDrainConfirmed(2));
+        RecordListWriter writer = new RecordListWriter();
+        confirmed.write(writer, new ImageWriterOptions.Builder(MetadataVersion.latestProduction()).build());
+        assertTrue(writer.records().stream().anyMatch(record ->
+            record.message() instanceof PartitionDrainingRecord drainingRecord &&
+                drainingRecord.confirmedPartitionEpoch() == partitionEpoch));
+
+        // It stops applying when the partition epoch changes, without needing a new drain record.
+        TopicDelta changing = new TopicDelta(confirmed);
+        changing.replay(new PartitionChangeRecord().setPartitionId(2).setIsr(List.of(0)));
+        assertFalse(changing.apply().isDrainConfirmed(2));
+
+        // A new drain record without a confirmation replaces it, and cancelling or removing discards it.
+        TopicDelta forcing = new TopicDelta(confirmed);
+        forcing.replayPartitionDraining(2, 1000L, true);
+        assertTrue(forcing.apply().drainConfirmedPartitionEpochs().isEmpty());
+        TopicDelta cancelling = new TopicDelta(confirmed);
+        cancelling.replayPartitionDraining(2, -1L);
+        assertTrue(cancelling.apply().drainConfirmedPartitionEpochs().isEmpty());
+        TopicDelta removing = new TopicDelta(confirmed);
+        removing.replayRemovePartition(2);
+        assertTrue(removing.apply().drainConfirmedPartitionEpochs().isEmpty());
+    }
+
     @Test
     public void testResumeClearsInheritedDrainingDeadline() {
         TopicImage image = createTopicImage(3, 0, 1);
