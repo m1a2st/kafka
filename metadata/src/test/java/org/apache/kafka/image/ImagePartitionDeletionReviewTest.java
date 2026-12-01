@@ -91,6 +91,30 @@ class ImagePartitionDeletionReviewTest {
         assertTrue(restored.localChanges(9).deletes().isEmpty());
     }
 
+    @Test
+    void testSnapshotSkippingRemovalAndRecreationReplacesExistingLocalReplica() {
+        TopicImage previous = topic(4, false);
+        int removedLeaderEpoch = previous.partitions().get(3).leaderEpoch;
+        PartitionRegistration recreated = new PartitionRegistration(partitionRecord(ID, 3, false)
+            .setLeaderEpoch(removedLeaderEpoch + 1).setPartitionEpoch(0).setStartLeaderEpoch(removedLeaderEpoch + 1));
+        Map<Integer, PartitionRegistration> partitions = new HashMap<>(previous.partitions());
+        partitions.put(3, recreated);
+        TopicImage snapshot = new TopicImage(NAME, ID, partitions, Map.of(), 4, Set.of(), removedLeaderEpoch + 1);
+
+        TopicsDelta restored = loadSnapshot(TopicsImage.EMPTY.including(previous), snapshot);
+
+        TopicPartition recreatedPartition = new TopicPartition(NAME, 3);
+        assertEquals(Set.of(3), restored.changedTopic(ID).recreatedPartitions());
+        assertEquals(Set.of(recreatedPartition), restored.localChanges(0).deletes(),
+            "A replica of the removed incarnation must not be adopted by the recreated partition ID");
+        assertTrue(restored.localChanges(0).electedLeaders().containsKey(recreatedPartition));
+        assertEquals(Set.of(recreatedPartition), restored.localChanges(1).deletes());
+        assertTrue(restored.localChanges(1).followers().containsKey(recreatedPartition));
+        TopicImage restoredTopic = restored.apply().getTopic(ID);
+        assertEquals(recreated, restoredTopic.partitions().get(3));
+        assertEquals(removedLeaderEpoch + 1, restoredTopic.recreationLeaderEpoch());
+    }
+
     @ParameterizedTest
     @ValueSource(ints = {0, 1})
     void testElrClearAfterRemovalDoesNotRecreateReplicaWork(int brokerId) {

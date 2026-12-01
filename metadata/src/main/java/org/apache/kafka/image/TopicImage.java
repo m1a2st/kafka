@@ -39,9 +39,15 @@ import java.util.Set;
  */
 public record TopicImage(String name, Uuid id, Map<Integer, PartitionRegistration> partitions,
                          Map<Integer, Long> drainingPartitionDeadlines, int partitionIdHighWatermark,
-                         Set<Integer> forcedDrainingPartitions) {
+                         Set<Integer> forcedDrainingPartitions, int recreationLeaderEpoch) {
     public TopicImage(String name, Uuid id, Map<Integer, PartitionRegistration> partitions) {
         this(name, id, partitions, Map.of(), 0, Set.of());
+    }
+
+    public TopicImage(String name, Uuid id, Map<Integer, PartitionRegistration> partitions,
+                      Map<Integer, Long> drainingPartitionDeadlines, int partitionIdHighWatermark,
+                      Set<Integer> forcedDrainingPartitions) {
+        this(name, id, partitions, drainingPartitionDeadlines, partitionIdHighWatermark, forcedDrainingPartitions, 0);
     }
 
     public TopicImage(String name, Uuid id, Map<Integer, PartitionRegistration> partitions,
@@ -73,6 +79,10 @@ public record TopicImage(String name, Uuid id, Map<Integer, PartitionRegistratio
         int currentHighWatermark = partitions.keySet().stream().mapToInt(partitionId -> partitionId + 1).max().orElse(0);
         if (partitionIdHighWatermark > currentHighWatermark) {
             topicRecord.setPartitionIdHighWatermark(partitionIdHighWatermark);
+        }
+        if (recreationLeaderEpoch > 0) {
+            // Removed partitions leave no record behind; keep the epoch floor for their next incarnation.
+            topicRecord.setRecreationLeaderEpoch(recreationLeaderEpoch);
         }
         writer.write(0, topicRecord);
         for (Entry<Integer, PartitionRegistration> entry : partitions.entrySet()) {
