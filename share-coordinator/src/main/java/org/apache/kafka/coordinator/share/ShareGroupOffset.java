@@ -161,6 +161,15 @@ public class ShareGroupOffset {
     }
 
     public static ShareGroupOffset fromRequest(InitializeShareGroupStateRequestData.PartitionData data, int snapshotEpoch, long timestamp) {
+        return fromRequest(data, snapshotEpoch, UNINITIALIZED_EPOCH, timestamp);
+    }
+
+    public static ShareGroupOffset fromRequest(
+        InitializeShareGroupStateRequestData.PartitionData data,
+        int snapshotEpoch,
+        int leaderEpoch,
+        long timestamp
+    ) {
         // This method is invoked during InitializeShareGroupStateRequest. If the start offset is uninitialized (when the 
         // share partition is being initialized for the first time), the consumption hasn't started yet, and lag cannot
         // be calculated. Thus, deliveryCompleteCount is also set as -1. But, if start offset is a non-negative value (when 
@@ -170,7 +179,7 @@ public class ShareGroupOffset {
         return new ShareGroupOffset(
             snapshotEpoch,
             data.stateEpoch(),
-            UNINITIALIZED_EPOCH,
+            leaderEpoch,
             data.startOffset(),
             deliveryCompleteCount,
             List.of(),

@@ -1147,7 +1147,7 @@ public class ShareCoordinatorService implements ShareCoordinator {
         }
 
         if (delta.topicsDelta() != null && delta.topicsDelta().changedTopics().values().stream()
-            .anyMatch(topic -> !topic.removedPartitions().isEmpty())) {
+            .anyMatch(topic -> !topic.removedPartitions().isEmpty() || !topic.recreatedPartitions().isEmpty())) {
             FutureUtils.mapExceptionally(runtime.scheduleWriteAllOperation(
                 "on-partitions-deleted", ShareCoordinatorShard::cleanupDeletedPartitions), exception -> {
                     log.error("Unable to clean share state for removed partitions.", exception);

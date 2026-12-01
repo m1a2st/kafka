@@ -17,8 +17,12 @@
 package org.apache.kafka.coordinator.share;
 
 import org.apache.kafka.common.Uuid;
+import org.apache.kafka.common.message.InitializeShareGroupStateRequestData;
+import org.apache.kafka.common.message.ReadShareGroupStateRequestData;
 import org.apache.kafka.common.metadata.PartitionDrainingRecord;
+import org.apache.kafka.common.metadata.PartitionRecord;
 import org.apache.kafka.common.metadata.RemovePartitionRecord;
+import org.apache.kafka.common.protocol.Errors;
 import org.apache.kafka.common.utils.MockTime;
 import org.apache.kafka.common.utils.internals.LogContext;
 import org.apache.kafka.coordinator.common.runtime.CoordinatorMetadataImage;
@@ -154,6 +158,48 @@ class SharePartitionCleanupTest {
 
         assertNull(context.shard.getShareStateMapValue(REMOVED));
         assertNotNull(context.shard.getShareStateMapValue(RETAINED));
+    }
+
+    @Test
+    void stateOfARemovedIncarnationIsFencedAndCleanedAfterTheIdIsRecreated() {
+        Fixture context = new Fixture();
+        context.seed();
+        // The shard never observed partition 2 as absent: it was removed and created again.
+        context.update(recreatedDelta());
+
+        // The old state is neither readable nor writable for the new incarnation.
+        assertEquals(Errors.INVALID_REQUEST.code(), context.shard.readStateAndMaybeUpdateLeaderEpoch(
+            new ReadShareGroupStateRequestData().setGroupId(GROUP).setTopics(List.of(
+                new ReadShareGroupStateRequestData.ReadStateData().setTopicId(TOPIC_ID).setPartitions(List.of(
+                    new ReadShareGroupStateRequestData.PartitionData().setPartition(2)
+                        .setLeaderEpoch(RECREATED_START_LEADER_EPOCH)))))
+        ).response().results().get(0).partitions().get(0).errorCode());
+
+        List<CoordinatorRecord> records = context.shard.cleanupDeletedPartitions().records();
+        assertEquals(List.of(tombstone()), records);
+        context.replay(3L, records.get(0));
+        assertNull(context.shard.getShareStateMapValue(REMOVED));
+        assertNotNull(context.shard.getShareStateMapValue(RETAINED));
+
+        // State initialized for the new incarnation is recorded at its start epoch and survives cleanup.
+        List<CoordinatorRecord> initialized = context.shard.initializeState(
+            new InitializeShareGroupStateRequestData().setGroupId(GROUP).setTopics(List.of(
+                new InitializeShareGroupStateRequestData.InitializeStateData().setTopicId(TOPIC_ID).setPartitions(List.of(
+                    new InitializeShareGroupStateRequestData.PartitionData().setPartition(2).setStateEpoch(1).setStartOffset(0L)))))
+        ).records();
+        assertEquals(1, initialized.size());
+        context.replay(4L, initialized.get(0));
+        assertEquals(RECREATED_START_LEADER_EPOCH, context.shard.getShareStateMapValue(REMOVED).leaderEpoch());
+        assertTrue(context.shard.cleanupDeletedPartitions().records().isEmpty());
+    }
+
+    private static final int RECREATED_START_LEADER_EPOCH = 5;
+
+    private static MetadataDelta recreatedDelta() {
+        MetadataDelta delta = removedDelta();
+        delta.replay(new PartitionRecord().setTopicId(TOPIC_ID).setPartitionId(2).setReplicas(List.of(2, 3))
+            .setLeaderEpoch(RECREATED_START_LEADER_EPOCH).setStartLeaderEpoch(RECREATED_START_LEADER_EPOCH));
+        return delta;
     }
 
     private static CoordinatorRecord tombstone() {
