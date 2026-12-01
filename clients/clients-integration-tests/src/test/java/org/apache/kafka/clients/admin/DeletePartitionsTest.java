@@ -25,7 +25,6 @@ import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.config.TopicConfig;
-import org.apache.kafka.common.errors.InvalidPartitionsException;
 import org.apache.kafka.common.errors.NotLeaderOrFollowerException;
 import org.apache.kafka.common.errors.TimeoutException;
 import org.apache.kafka.common.serialization.StringDeserializer;
@@ -53,7 +52,6 @@ import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -84,10 +82,10 @@ public class DeletePartitionsTest {
             waitForPartitionCount(admin, topic, 3, 60000);
             verifyLogDirsGone(cluster, topic, Set.of(3, 4, 5));
 
-            verifyPartitionIdReuseRejected(admin, topic, 5, 3);
-            // The rejection helper also accepted one write to surviving partition 0.
+            // 6 -> 3 -> 6: the removed IDs come back as new, empty partitions.
+            verifyRemovedPartitionsRecreatedEmpty(cluster, admin, topic, 6, 3);
+            // verifyProduceToDrainingRejected also wrote one record to surviving partition 0.
             verifyConsumeCount(cluster, topic, 3, 31);
-            verifyLogDirsGone(cluster, topic, Set.of(3, 4, 5));
         }
     }
 
@@ -122,9 +120,9 @@ public class DeletePartitionsTest {
             waitForPartitionCount(admin, topic, 2, 60000);
             verifyLogDirsGone(cluster, topic, Set.of(2, 3));
 
-            verifyPartitionIdReuseRejected(admin, topic, 4, 2);
+            // The 100 "old-" records of partition 3 must not resurface in its new incarnation.
+            verifyRemovedPartitionsRecreatedEmpty(cluster, admin, topic, 4, 2);
             verifyConsumeCount(cluster, topic, 2, 10);
-            verifyLogDirsGone(cluster, topic, Set.of(2, 3));
         }
     }
 
@@ -145,10 +143,9 @@ public class DeletePartitionsTest {
             waitForPartitionCount(admin, topic, 2, 60000);
             verifyLogDirsGoneAllBrokers(cluster, topic, Set.of(2, 3));
 
-            verifyPartitionIdReuseRejected(admin, topic, 4, 2);
-            // The rejection helper also accepted one write to surviving partition 0.
+            verifyRemovedPartitionsRecreatedEmpty(cluster, admin, topic, 4, 2);
+            // verifyProduceToDrainingRejected also wrote one record to surviving partition 0.
             verifyConsumeCount(cluster, topic, 2, 41);
-            verifyLogDirsGoneAllBrokers(cluster, topic, Set.of(2, 3));
         }
     }
 
@@ -307,14 +304,27 @@ public class DeletePartitionsTest {
             60000, "Partition log directories should be deleted on ALL brokers");
     }
 
-    private void verifyPartitionIdReuseRejected(Admin admin, String topic, int requestedCount, int retainedCount)
-        throws Exception {
-        ExecutionException failure = assertThrows(ExecutionException.class,
-            () -> admin.createPartitions(Map.of(topic, NewPartitions.increaseTo(requestedCount)))
-                .all().get(10, TimeUnit.SECONDS));
-        assertInstanceOf(InvalidPartitionsException.class, failure.getCause());
-        assertEquals(retainedCount, admin.describeTopics(List.of(topic))
-            .topicNameValues().get(topic).get(10, TimeUnit.SECONDS).partitions().size());
+    /**
+     * Growing the topic back recreates the removed IDs as new, empty partitions: nothing produced
+     * before the removal is visible, and new records start at offset 0.
+     */
+    private void verifyRemovedPartitionsRecreatedEmpty(ClusterInstance cluster, Admin admin, String topic,
+                                                       int requestedCount, int retainedCount) throws Exception {
+        admin.createPartitions(Map.of(topic, NewPartitions.increaseTo(requestedCount))).all().get(10, TimeUnit.SECONDS);
+        waitForPartitionCount(admin, topic, requestedCount, 60000);
+
+        List<Integer> recreated = new ArrayList<>();
+        for (int p = retainedCount; p < requestedCount; p++) recreated.add(p);
+        try (Producer<String, String> producer = createStringProducer(cluster)) {
+            for (int p : recreated) {
+                assertEquals(0L, producer.send(new ProducerRecord<>(topic, p, null, "k", "recreated-p" + p))
+                    .get(30, TimeUnit.SECONDS).offset(), "Recreated partition " + p + " should start empty");
+            }
+        }
+        Map<Integer, List<String>> consumed = consumeFromPartitions(cluster, topic, recreated);
+        for (int p : recreated) {
+            assertEquals(List.of("recreated-p" + p), consumed.get(p), "Recreated partition " + p);
+        }
     }
 
     private Map<Integer, List<String>> consumeFromPartitions(ClusterInstance cluster, String topic,
