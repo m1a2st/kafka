@@ -90,7 +90,7 @@ Partition deletion is a two-phase process managed entirely by the KRaft controll
 
 1. **Draining** — Partitions stop accepting writes but continue serving reads for a configurable duration
    (`partition.drain.timeout.ms`), allowing consumers to drain remaining data.
-2. **Removal** — Once the minimum drain interval has elapsed and a fresh leader confirmation establishes
+2. **Removal** — Once the minimum drain interval has elapsed and the current leader has confirmed
    transaction safety, partitions are removed from metadata and their physical storage is cleaned up. An explicit
    force override bypasses transaction safety after the same interval.
 
@@ -99,53 +99,46 @@ Partition deletion is a two-phase process managed entirely by the KRaft controll
 The active KRaft controller owns partition lifecycle decisions in `ReplicationControlManager` and commits
 them through the metadata log. Metadata images distribute the partition registrations, drain deadlines,
 force overrides, and partition ID allocation history to brokers and coordinators. Each broker's
-`ReplicaManager` installs the local write fence and manages replicas, while `BrokerLifecycleManager`
-returns current-leader readiness in broker heartbeats. Producers and consumers use different views of
+`ReplicaManager` installs the local write fence and manages replicas, while
+`PartitionDrainConfirmationManager` tells the controller, through the `ConfirmPartitionDrain` RPC, when a
+draining partition that the broker leads is safe to remove. Producers and consumers use different views of
 the same retained partition set: producers route new records to active partitions, and consumers keep
 reading draining partitions until removal.
 
 #### Controller
 
-The controller owns the state transitions below. It records durable lifecycle decisions in the metadata
-log; broker readiness confirmations remain soft state and must be renewed after relevant changes.
+The controller owns the state transitions below. It records lifecycle decisions and leader confirmations
+in the metadata log. A confirmation applies only to the partition epoch at which the leader made it.
 
-##### Partition States
+##### Partition States and Transitions
 
 Partition lifecycle state is derived from committed metadata. The names below are descriptive labels;
 this proposal does not add a numeric state enumeration or a wire `State` field. `REMOVED` describes a
 previously allocated partition that is no longer present, rather than a retained partition registration.
 
+![Partition lifecycle state machine](docs/images/partition-deletion-state-machine.png)
+
 | State | Metadata representation | Behavior |
 |-------|-------------------------|----------|
 | `ACTIVE` | Partition exists and has no current drain entry. An absent `PartitionDrainingRecord`, or a latest record with `DeadlineMs=-1`, leaves it active. | Accepts data writes and reads under the normal leader and ISR rules. |
 | `DRAINING` | Partition exists and its latest `PartitionDrainingRecord` has a non-negative deadline, with no subsequent cancellation or removal. | Rejects data writes, allows reads and transaction markers, and waits for removal eligibility. |
-| `REMOVED` | An individual `RemovePartitionRecord`, or a whole-topic `RemoveTopicRecord`, removes the partition from the metadata image. | Cannot serve data or be reopened under the same topic UUID; cleanup may still be pending. |
+| `REMOVED` | An individual `RemovePartitionRecord`, or a whole-topic `RemoveTopicRecord`, removes the partition from the metadata image. | Cannot serve data or be reopened; its data is gone and cleanup may still be pending. |
 
-```
-ACTIVE ──[DeletePartitionsRequest]──→ DRAINING ──[deadline reached and safe, or forced]──→ REMOVED
-  │                                      │
-  └──[DeleteTopics]──→ REMOVED           └──[DeleteTopics]──→ REMOVED
-```
-
-CreatePartitions can also transition DRAINING back to ACTIVE before physical removal. Reopening retains
-the same log and offsets. Both normal and forced removal require the minimum drain interval to elapse.
-`Force` is a per-drain override, and heartbeat `Ready` is a revocable safety
-confirmation; neither creates another partition lifecycle state. Storage cleanup failures do not create
-a `FAILED` state or restore a removed partition.
-
-##### State Transition Validation
-
-The controller validates lifecycle operations against the current committed partition set. The transitions
-below use the existing request fields and metadata records; they introduce no additional protocol fields.
+The controller validates each transition against the current committed partition set.
 
 | From | To | Trigger | Validation and committed effect |
 |------|----|---------|---------------------------------|
 | `ACTIVE` | `DRAINING` | `DeletePartitions` | Validate the reduced target and affected tail; append `PartitionDrainingRecord` with a non-negative deadline and the requested force flag. |
 | `DRAINING` | `DRAINING` | Explicit force upgrade | Validate the existing target and retained IDs; persist `Force=true` without changing their original deadlines. Additional newly targeted partitions receive their own minimum interval. |
-| `DRAINING` | `ACTIVE` | `CreatePartitions` | Reopen only retained draining IDs below the requested active target; append `PartitionDrainingRecord` with `DeadlineMs=-1`, clearing the force override. |
-| `DRAINING` | `REMOVED` | Periodic controller removal check | Require the minimum interval and eligible descending tail, plus fresh transaction-safety confirmation unless force is explicit; append `RemovePartitionRecord`. |
+| `DRAINING` | `ACTIVE` | `CreatePartitions` | Reopen only retained draining IDs below the requested active target, keeping their logs and offsets; append `PartitionDrainingRecord` with `DeadlineMs=-1`, clearing the force override. |
+| `DRAINING` | `REMOVED` | Periodic controller removal check | Require the minimum interval and eligible descending tail, plus a leader confirmation of transaction safety made at the partition's current epoch unless force is explicit; append `RemovePartitionRecord`. |
 | `ACTIVE` or `DRAINING` | `REMOVED` | `DeleteTopics` | Apply the existing whole-topic deletion path with `RemoveTopicRecord`; it supersedes any individual drain. |
-| `REMOVED` | — | Attempted ID reuse | No transition: reject `CreatePartitions` if it would reuse the removed ID under the same topic UUID. A new topic UUID is required to recreate it. |
+| `REMOVED` | `ACTIVE` (new incarnation) | `CreatePartitions` | For an ID removed individually from a topic that still exists, create the ID again with a `PartitionRecord` whose `StartLeaderEpoch` and `LeaderEpoch` equal the topic's `RecreationLeaderEpoch`. The new incarnation is empty; nothing of the removed partition is restored. |
+
+Every removal waits for the drain deadline: `Force` skips only the transaction-safety confirmation, not
+the wait. `Force` and the leader's confirmation are attributes of a drain rather than lifecycle states;
+a confirmation stops applying when the partition's epoch changes. There is no `FAILED` state: a storage
+cleanup failure after removal leaves the partition `REMOVED`.
 
 Request authorization, metadata-version checks, mutation quotas, and per-topic record atomicity apply
 before accepting a drain. The operation sequences appear in Command Workflows; the additional removal
@@ -155,8 +148,8 @@ conditions and recovery rules follow here.
 
 The active controller checks draining partitions on its periodic event loop. The deadline is the earliest time
 removal may occur. A normal drain remains DRAINING beyond that time until its current leader confirms it is
-safe to remove. Missing leaders, open transactions, unreplicated transaction completion, and missing or stale
-reports block removal; elapsed time alone never overrides them.
+safe to remove. A missing leader, an open transaction, an unreplicated transaction completion, and a missing
+confirmation or one made at an earlier partition epoch block removal; elapsed time alone never overrides them.
 
 Within each topic the controller considers actual retained partition IDs in descending order, starting at the
 highest ID. It removes only an eligible tail: the first retained partition that is not draining, has not reached
@@ -165,21 +158,25 @@ partition cannot be removed around a blocked higher partition, so retained parti
 prefix. A blocked topic does not prevent eligible tail removals in other topics. Force bypasses transaction
 safety for the selected drain; it does not bypass the minimum interval or this tail-order requirement.
 
-The leader reports transaction safety in the tagged `BrokerHeartbeatRequest.DrainingPartitions` array. Each
-`PartitionDrainStatus` includes `TopicId`, `PartitionId`, `LeaderEpoch`, `PartitionEpoch`, `MetadataOffset`,
-`Ready`, and `BlockedReason`. The broker evaluates status after applying the draining metadata and installing
-the write fence. Ready additionally requires stable ISR membership meeting the effective minimum ISR,
-a fully replicated leader log, and no ongoing transaction or unreplicated transaction completion.
+The leader confirms transaction safety with the `ConfirmPartitionDrain` RPC. Each confirmed partition
+carries its `LeaderEpoch`, its `PartitionEpoch`, and the `MetadataOffset` that the broker had applied when it
+evaluated the partition. The broker evaluates a partition only after applying the draining metadata and
+installing the write fence. It confirms when ISR membership is stable and meets the effective minimum ISR,
+the leader log is fully replicated, and there is no ongoing transaction or unreplicated transaction
+completion. The fence admits only transaction markers, so no new application data can arrive while the
+partition stays at the same epoch.
 
-The controller accepts a report only from the current, unfenced leader at its current broker, leader and
-partition epochs, with applied metadata covering the drain record. A later blocked report or omitted status
-invalidates readiness. Reports are soft state: leadership or partition-epoch changes, broker fencing, a new
-drain or cancellation, and controller activation/deactivation invalidate cached confirmations. The controller
-logs blockers, including the broker's `BlockedReason`, and retries on later checks. Describe responses retain
+The controller accepts a confirmation only from the partition's current leader, at the current broker,
+leader and partition epochs, and evaluated with metadata that includes the drain record. It writes an accepted
+confirmation to the metadata log as `PartitionDrainingRecord.ConfirmedPartitionEpoch`, so the confirmation
+survives controller failover and snapshots. A confirmation applies only while the partition is at the
+confirmed epoch: any leadership or ISR change requires the current leader to confirm again, and a new drain
+record or a cancellation discards it. Until a current confirmation exists, the controller keeps the partition
+draining, logs why, and retries on later checks; the leader logs what blocks it. Describe responses retain
 `IsDraining` and `DrainDeadlineMs`; they do not add a blocker field or promise a completion time.
 
 With explicit `Force=true`, the controller may remove the partition once the original deadline is reached even
-without a ready leader report. Force can discard unresolved transactional data. It bypasses the removal safety
+without a leader confirmation. Force can discard unresolved transactional data. It bypasses the removal safety
 gate only: transaction markers still use `acks=all` and normal `min.insync.replicas` enforcement.
 
 ##### Metadata Replay and Snapshots
@@ -188,6 +185,12 @@ gate only: transaction markers still use `acks=all` and normal `min.insync.repli
 per-partition override alongside the deadline. `TopicImage.forcedDrainingPartitions()` is an immutable subset
 of the currently draining IDs; snapshot records include each partition's force setting. Unrelated deltas retain
 it. Cancellation (`DeadlineMs=-1`) and removal clear it; a subsequent normal drain starts with `Force=false`.
+
+`PartitionDrainingRecord.ConfirmedPartitionEpoch` is a tagged int32 (tag 1, default `-1`). Each record
+replaces the whole drain state of its partition, so the record that carries a confirmation repeats the
+drain's deadline and force setting, and a later record without the field discards the confirmation.
+`TopicImage.drainConfirmedPartitionEpochs()` holds the confirmations of the currently draining IDs, and
+snapshot records include them.
 
 Snapshot reconciliation compares the previous image with the completed snapshot by topic UUID and partition
 ID. If the same topic UUID remains but an old partition ID is omitted, previously hosted replicas receive local
@@ -199,23 +202,43 @@ its replica.
 A snapshot that retains a partition but omits its former drain also clears the broker's produce fence, keeping
 the existing local log when the drain was canceled.
 
-Broker readiness confirmations are neither logged nor snapshotted. After controller failover, the new active
-controller restores deadlines and force overrides, clears all cached readiness, and requests fresh leader
-confirmations. An expired normal drain waits for them. An expired forced drain remains eligible for removal.
+After controller failover, the new active controller restores deadlines, force overrides and leader
+confirmations from the log or snapshot. It needs a new confirmation only for a partition whose epoch has
+changed since the leader confirmed it. An expired forced drain remains eligible for removal regardless.
 
 ##### Partition ID Reuse
 
 Removal proceeds from the highest retained ID downward and stops at a blocked partition, preserving a
-contiguous retained prefix. Physically removed IDs cannot be allocated again under the same topic UUID.
-`TopicRecord.PartitionIdHighWatermark` preserves allocation history across snapshots; `CreatePartitions` rejects
-an increase that would cross a removed ID with `INVALID_PARTITIONS`. Before removal, it may reopen retained
-draining IDs, keeping their original logs, producer state and offsets. New IDs can be created only when no
-removed ID would be reused; a new topic UUID is required to recreate an already removed partition.
+contiguous retained prefix. A topic can therefore shrink and grow again, for example 5 → 2 → 5: before
+removal, `CreatePartitions` reopens retained draining IDs, keeping their original logs, producer state and
+offsets; after removal, it creates the removed IDs again under the same topic UUID.
+
+A recreated ID is a new **incarnation** of the partition. It starts empty and shares nothing with the removed
+partition except its topic UUID and partition number, which are also the keys of replica logs, committed
+offsets, share state and remote segments. Incarnations are told apart by leader epoch:
+
+- When a partition is removed, the topic's `RecreationLeaderEpoch` becomes at least the removed partition's
+  leader epoch plus one. `TopicRecord.RecreationLeaderEpoch` preserves it across snapshots, as
+  `TopicRecord.PartitionIdHighWatermark` preserves which IDs have been allocated before.
+- A recreated partition is registered with `PartitionRecord.StartLeaderEpoch` and `LeaderEpoch` both equal
+  to `RecreationLeaderEpoch`. An ID that has never been allocated keeps `StartLeaderEpoch = 0`.
+- Every leader epoch of the new incarnation is therefore greater than every leader epoch of the removed
+  ones. State recorded below `StartLeaderEpoch` belongs to a partition that no longer exists.
+
+This single ordering fences each holder of per-partition state:
+
+| Holder | Handling of the removed incarnation |
+|--------|--------------------------------------|
+| Clients | Leader epochs keep increasing across the recreation, so cached metadata is replaced rather than rejected as stale. Fetch and offset validation requests carrying an old epoch are fenced with the existing leader-epoch errors. |
+| Replicas | A local log whose latest leader epoch is below `StartLeaderEpoch` is never adopted. A broker that observes the recreation in a delta or snapshot deletes the old replica first; at startup such a log is set aside as `.stray`. |
+| Group coordinator | An offset commit records the `StartLeaderEpoch` of the partition it was committed for. Offsets of a removed incarnation are not returned by OffsetFetch and are tombstoned. |
+| Share coordinator | Share state is initialized at `StartLeaderEpoch`. State with a lower leader epoch is neither readable nor writable and is tombstoned. The group coordinator drops the ID from its share initialization state when it observes the removal or the recreation, and then initializes the new incarnation. Its initialization record does not store the incarnation, so a shard that observes neither event, because it was unloaded for the whole interval, keeps treating the ID as initialized until the share group offsets are reset. |
+| Remote storage | Segments of the removed incarnation lie outside the leader epoch lineage of the new leader and are reclaimed as unreferenced segments. A broker that observes a recreation does not issue a remote delete for the partition, which could also remove segments of the new incarnation. |
 
 #### Broker
 
-Brokers enforce the committed drain state locally, report transaction safety, and stop replicas after
-metadata removal. Storage cleanup does not control the authoritative partition state.
+Brokers enforce the committed drain state locally, confirm transaction safety to the controller, and stop
+replicas after metadata removal. Storage cleanup does not control the authoritative partition state.
 
 ##### During DRAINING
 
@@ -229,16 +252,24 @@ metadata removal. Storage cleanup does not control the authoritative partition s
 | Leader election | Allowed | Consumers need available leader |
 | ListOffsets / OffsetFetch / OffsetCommit | Served normally | Consumers may still commit progress |
 
-##### Readiness Publication
+##### Drain Confirmation
 
 `ReplicaManager` publishes the fully applied metadata image and its local drain candidate set together,
-after metadata application has installed the corresponding fences and registrations. Heartbeat sampling
-uses that coherent published view rather than metadata-loader progress, and checks each partition's
-current fence, leadership epochs, and transaction safety before reporting readiness.
+after metadata application has installed the corresponding fences and registrations.
+`PartitionDrainConfirmationManager` evaluates that coherent published view rather than metadata-loader
+progress. Every `partition.drain.confirmation.interval.ms` it evaluates each draining partition that the broker leads,
+that is not forced, and whose confirmation at the current partition epoch is not yet in the applied
+metadata. It sends one `ConfirmPartitionDrain` request, of at most 2000 partitions, for those that are safe
+to remove, and logs the reason for those that are not.
 
-Sampling does not acquire the global replica-state lock, which may be held during remote storage cleanup.
-It retains the partition's own safety locking and does not cache a previous `Ready=true` result. A partial
-metadata application cannot claim a newer applied offset merely because the loader has received it.
+The manager keeps no record of what it has sent. A confirmation is repeated until the controller's record of
+it reaches the broker, which also covers lost requests, lost responses and rejected confirmations. Once the
+record arrives, the partition is not evaluated again unless its epoch changes.
+
+The manager runs on its own thread and its own controller channel, so evaluating partitions cannot delay
+broker heartbeats. Evaluation does not acquire the global replica-state lock, which may be held during
+remote storage cleanup; it retains the partition's own safety locking. A partial metadata application cannot
+claim a newer applied offset merely because the loader has received it.
 
 ##### On REMOVAL (RemovePartitionRecord received)
 
@@ -334,7 +365,12 @@ legacy Metadata responses complete cannot repair those client-side assignment al
 When partitions are removed, the group coordinator writes tombstones for committed and pending transactional
 offsets. The durable partition ID high watermark identifies previously allocated IDs missing from the current
 metadata image. Shard loading and metadata updates reconcile these deleted IDs, and scheduled cleanup retries
-failed writes. If a shard loads before usable metadata is available, reconciliation waits for the first usable
+failed writes. The same reconciliation covers an ID that was removed and created again before its offsets
+were tombstoned: each `OffsetCommitValue` records the `StartLeaderEpoch` of the partition incarnation it was
+committed for, and an offset recorded for an earlier incarnation is hidden from OffsetFetch and tombstoned.
+A commit that carries a leader epoch of the current incarnation is kept even if the coordinator's metadata
+lagged when it was written; legacy records with an expiration timestamp cannot store the incarnation and
+expire on their own. If a shard loads before usable metadata is available, reconciliation waits for the first usable
 image. An empty image or an unknown topic alone is not evidence of individual partition deletion; UUID checks
 respect the recorded topic UUID when one is present, preventing cleanup against a different topic incarnation.
 Offsets remain until tombstones replay successfully.
@@ -349,7 +385,7 @@ Retention alone is insufficient: offsets for actively subscribed groups may neve
 
 #### Idempotent Producers
 
-`ProducerStateManager` is per-partition. When the partition is removed and its log deleted, producer state (`.snapshot` files) are deleted as part of `LogManager.asyncDelete()`. No cross-partition impact. Physically removed IDs cannot be reused within the same topic UUID. `TopicRecord.PartitionIdHighWatermark` preserves the highest allocated ID plus one across snapshots; `CreatePartitions` returns `INVALID_PARTITIONS` if it would reuse a deleted ID. A fresh local log alone cannot fence delayed Produce requests or transaction markers. Reopening before removal retains the existing log and producer state.
+`ProducerStateManager` is per-partition. When the partition is removed and its log deleted, producer state (`.snapshot` files) are deleted as part of `LogManager.asyncDelete()`. No cross-partition impact. A recreated ID starts with a fresh log and empty producer state. A Produce request or transaction marker that was addressed to the removed incarnation and is delayed past the recreation carries no leader epoch and is therefore appended to the new incarnation like any other request for that topic partition; the producer state that would have deduplicated it was deleted with the old log. Reopening before removal retains the existing log and producer state.
 
 #### Share Groups (KIP-932)
 
@@ -417,7 +453,7 @@ Log cleaner continues during DRAINING (keeps log small). On removal, `cleaner.ab
 
 | System | Behavior |
 |--------|----------|
-| CreatePartitions | Reopens retained draining IDs up to the target, then adds new IDs if no removed ID would be reused |
+| CreatePartitions | Reopens retained draining IDs up to the target, then creates the IDs above the retained count; removed IDs are created again as new incarnations |
 | AlterPartitionReassignments | Blocked for draining partitions |
 | Reassignment verification | Old plans referencing removed partitions report missing current replicas; verification and throttle cleanup can finish |
 | DeletePartitions during reassignment | Rejected (`PARTITION_OPERATION_IN_PROGRESS`) |
@@ -476,8 +512,8 @@ committing lifecycle changes.
    tail removal, force upgrades visit only the actual retained draining IDs for that target. They neither regenerate
    draining records for removed IDs nor infer retained IDs from the size of the partition map.
 
-3. At or after each applicable deadline, the controller may remove the eligible tail without a ready leader
-   report. Force does not bypass tail ordering, authorize data writes to draining partitions, or weaken
+3. At or after each applicable deadline, the controller may remove the eligible tail without a leader
+   confirmation. Force does not bypass tail ordering, authorize data writes to draining partitions, or weaken
    transaction-marker durability; unresolved transactional data may be discarded.
 
 #### Reopen Draining Partitions
@@ -487,8 +523,8 @@ committing lifecycle changes.
 2. The controller cancels drains for retained IDs below that target using `DeadlineMs=-1`. Their logs,
    offsets, producer state, and replica assignments remain intact; higher IDs may continue draining.
 3. A target above the retained count creates only physically new partitions, with assignments supplied only
-   for those new IDs. The controller rejects a target that would cross an already removed ID under the same
-   topic UUID. Reopening cannot recover a partition whose removal has already committed.
+   for those new IDs. An ID whose removal has already committed is created again as a new, empty incarnation;
+   neither reopening nor recreation can recover its data.
 
 #### Describe Partition Deletion
 
@@ -496,7 +532,7 @@ committing lifecycle changes.
    their draining state. `DescribeTopicPartitions` v1 also supplies the earliest removal timestamp; Metadata
    fallback or topic-ID descriptions may have an unknown deadline.
 2. During draining, the physical retained count includes draining IDs while the active count excludes them.
-   Reaching the deadline does not prove readiness or completion; normal removal can remain blocked.
+   Reaching the deadline does not prove that removal is safe or complete; normal removal can remain blocked.
 3. Committed removal drops the IDs from the metadata image. Controller logs identify safety blockers, and
    the drain gauges report committed pending cardinality. Neither acceptance nor metadata absence guarantees
    that every local file or remote object has already been reclaimed.
@@ -506,13 +542,14 @@ committing lifecycle changes.
 1. The caller issues the existing `DeleteTopics` operation for the topic.
 
 2. `DeleteTopics` supersedes the drain. Replaying `RemoveTopicRecord` discards its deadlines, force overrides and
-   cached readiness; later removal checks skip the absent topic.
+   leader confirmations; later removal checks skip the absent topic.
 
 ### Failure Handling
 
 | Layer | Failure | Client Impact | Recovery |
 |-------|---------|:---:|----------|
 | Controller RemovePartitionRecord write | Fenced mid-write | None | Automatic — new controller re-schedules |
+| ConfirmPartitionDrain request | Lost request or response, controller failover, or a rejected confirmation | None; the partition stays DRAINING | The leader repeats the confirmation at its next periodic evaluation until the controller's record reaches it. A recorded confirmation survives controller failover |
 | Broker log rename (asyncDelete step 1) | Disk error | Partition stays absent from metadata; storage cleanup is incomplete | Existing storage-failure handling; restart can quarantine stale logs as `.stray` rather than guarantee deletion |
 | Broker log file deletion (step 2) | I/O error | Partition stays absent; files may remain | Deletion uses the configured file-delete delay; errors are logged and remaining `.delete` directories are rediscovered on restart |
 | Remote storage deletion | Network/throttling | Partition stays absent; remote objects may remain | Error logging and existing storage management procedures; no new durable retry job |
@@ -520,8 +557,9 @@ committing lifecycle changes.
 | Share initialization or delivery cleanup | Append failure, rollback, or missed metadata event | Removed state awaits durable cleanup | Replay-aware retries, load/usable-image reconciliation, and cold delivery-state cleanup with batch splitting |
 
 **Design principle:** Partition removal from metadata is authoritative. Physical storage cleanup is best-effort;
-it does not guarantee eventual reclamation after every failure. Cleanup failure cannot recreate the partition,
-clear its allocation-history fence, or permit reuse of its ID.
+it does not guarantee eventual reclamation after every failure. Cleanup failure cannot recreate the partition.
+State that outlives the removal is not inherited if the ID is later created again: it carries a leader epoch
+below the `StartLeaderEpoch` of the new incarnation and is discarded on that basis.
 
 ## Public Interfaces
 
@@ -532,12 +570,13 @@ also described in Proposed Changes.
 | Surface | Interface changes |
 |---------|-------------------|
 | Command-line tools | `kafka-topics` alteration and describe output; Streams reset `--from-file` validation; reassignment `--verify` handling of removed IDs. Unix and Windows wrappers use the same contracts. |
-| Client and controller messages | New DeletePartitions request/response; Metadata request/response v14; DescribeTopicPartitions request/response v1; tagged BrokerHeartbeat readiness reports. These are all seven changed client message schemas. |
+| Client and controller messages | New DeletePartitions request/response; Metadata request/response v14; DescribeTopicPartitions request/response v1; new ConfirmPartitionDrain request/response. These are all eight changed client and controller message schemas. |
 | Existing RPC behavior | CreatePartitions reopening and allocation fencing; draining Produce/Fetch/offset/transaction behavior; reassignment restrictions; consumer, share, and Streams assignment reconciliation; whole-topic deletion and leader election interactions. |
-| KRaft metadata | Tagged TopicRecord allocation watermark; new PartitionDrainingRecord and RemovePartitionRecord. These are all three changed metadata schemas. |
+| KRaft metadata | Tagged TopicRecord allocation watermark and recreation leader epoch; tagged PartitionRecord start leader epoch; new PartitionDrainingRecord and RemovePartitionRecord. These are all four changed metadata schemas. |
+| Group coordinator records | Tagged OffsetCommitValue partition start leader epoch. |
 | Java SDK | Admin deletion overloads, options and results; KafkaAdminClient and ForwardingAdmin implementations; TopicPartitionInfo additions; NewPartitions semantics; TopicConfig constants; new exceptions. |
 | Authorization and quotas | Existing topic ALTER permission and controller mutation rate; strict enforcement from DeletePartitions v0, including validation requests. |
-| Configuration and metrics | Topic drain interval and metadata-version gate; three controller metrics and standard request metrics for DeletePartitions; existing metric contributions during draining/removal. |
+| Configuration and metrics | Topic drain interval, broker drain-confirmation interval and metadata-version gate; three controller metrics and standard request metrics for DeletePartitions; existing metric contributions during draining/removal. |
 
 ### Command-Line
 
@@ -585,7 +624,7 @@ Topic: orders   TopicId: abc123   PartitionCount: 10   ActivePartitionCount: 7  
 ```
 
 Set the minimum interval to zero to make removal eligible without a consumer-drain wait. Normal deletion
-still requires fresh transaction-safety confirmation:
+still requires the leader's transaction-safety confirmation:
 
 ```bash
 bin/kafka-configs.sh --bootstrap-server localhost:9092 \
@@ -706,7 +745,7 @@ and `--preserve-throttles` is absent. An absent ID is not recreated or reassigne
 | DeletePartitions | 94 | New `0` | New `0` | `0+` | New forwarded topic mutation. |
 | Metadata | 3 | `0-13` → `0-14` | `0-13` → `0-14` | `9+` | Partition response adds IsDraining in v14; no new request fields. |
 | DescribeTopicPartitions | 75 | `0` → `0-1` | `0` → `0-1` | `0+` | Partition response adds state and earliest removal deadline in v1; no new request fields. |
-| BrokerHeartbeat | 63 | Unchanged `0-2` | Unchanged | `0+` | Request adds tagged readiness array; no response changes or API version bump. |
+| ConfirmPartitionDrain | 95 | New `0` | New `0` | `0+` | New broker-to-controller RPC on the controller listener; the leader confirms that draining partitions are safe to remove. |
 
 #### DeletePartitions (API Key 94)
 
@@ -898,22 +937,23 @@ New fields under `DescribeTopicPartitionsResponsePartition`:
 
 `DescribeTopicPartitionsRequest` validVersions bumped from `"0"` to `"0-1"`. No new request fields.
 
-#### Broker Heartbeat Readiness
+#### ConfirmPartitionDrain (API Key 95)
 
-BrokerHeartbeat (API key 63) keeps request versions `0-2` and flexible versions `0+`. The existing response
-is unchanged. The request adds `DrainingPartitions`, tag 2 in every supported flexible version. It is a
-non-nullable array with an empty default; each `PartitionDrainStatus` has the following complete field
-layout within the request schema:
+A new RPC that a broker sends to the active controller on the controller listener. It requires
+`CLUSTER_ACTION` on the cluster resource, like the other broker-to-controller RPCs. BrokerHeartbeat is
+unchanged.
+
+**Request:**
 
 ```json
 {
-  "apiKey": 63,
+  "apiKey": 95,
   "type": "request",
   "listeners": [
     "controller"
   ],
-  "name": "BrokerHeartbeatRequest",
-  "validVersions": "0-2",
+  "name": "ConfirmPartitionDrainRequest",
+  "validVersions": "0",
   "flexibleVersions": "0+",
   "fields": [
     {
@@ -921,58 +961,20 @@ layout within the request schema:
       "type": "int32",
       "versions": "0+",
       "entityType": "brokerId",
-      "about": "The broker ID."
+      "about": "The ID of the requesting broker."
     },
     {
       "name": "BrokerEpoch",
       "type": "int64",
       "versions": "0+",
       "default": "-1",
-      "about": "The broker epoch."
+      "about": "The epoch of the requesting broker."
     },
     {
-      "name": "CurrentMetadataOffset",
-      "type": "int64",
+      "name": "Topics",
+      "type": "[]TopicData",
       "versions": "0+",
-      "about": "The highest metadata offset which the broker has reached."
-    },
-    {
-      "name": "WantFence",
-      "type": "bool",
-      "versions": "0+",
-      "about": "True if the broker wants to be fenced, false otherwise."
-    },
-    {
-      "name": "WantShutDown",
-      "type": "bool",
-      "versions": "0+",
-      "about": "True if the broker wants to be shut down, false otherwise."
-    },
-    {
-      "name": "OfflineLogDirs",
-      "type": "[]uuid",
-      "versions": "1+",
-      "taggedVersions": "1+",
-      "tag": 0,
-      "about": "Log directories that failed and went offline."
-    },
-    {
-      "name": "CordonedLogDirs",
-      "type": "[]uuid",
-      "versions": "2+",
-      "taggedVersions": "2+",
-      "tag": 1,
-      "nullableVersions": "2+",
-      "default": "null",
-      "about": "List of log directories that are cordoned. This is null before the broker reaches the RECOVERY state."
-    },
-    {
-      "name": "DrainingPartitions",
-      "type": "[]PartitionDrainStatus",
-      "versions": "0+",
-      "taggedVersions": "0+",
-      "tag": 2,
-      "about": "Transaction-safety status of draining partitions led by this broker.",
+      "about": "The topics with draining partitions that are safe to remove.",
       "fields": [
         {
           "name": "TopicId",
@@ -981,43 +983,36 @@ layout within the request schema:
           "about": "The topic ID."
         },
         {
-          "name": "PartitionId",
-          "type": "int32",
+          "name": "Partitions",
+          "type": "[]PartitionData",
           "versions": "0+",
-          "about": "The draining partition ID."
-        },
-        {
-          "name": "LeaderEpoch",
-          "type": "int32",
-          "versions": "0+",
-          "about": "The leader epoch used to evaluate this status."
-        },
-        {
-          "name": "PartitionEpoch",
-          "type": "int32",
-          "versions": "0+",
-          "about": "The partition epoch used to evaluate this status."
-        },
-        {
-          "name": "MetadataOffset",
-          "type": "int64",
-          "versions": "0+",
-          "default": "-1",
-          "about": "The metadata offset applied when evaluating this status."
-        },
-        {
-          "name": "Ready",
-          "type": "bool",
-          "versions": "0+",
-          "default": "false",
-          "about": "True if transaction safety permits partition removal."
-        },
-        {
-          "name": "BlockedReason",
-          "type": "string",
-          "versions": "0+",
-          "default": "",
-          "about": "The reason transaction safety currently blocks removal, or empty if ready."
+          "about": "The draining partitions led by this broker that are safe to remove.",
+          "fields": [
+            {
+              "name": "PartitionIndex",
+              "type": "int32",
+              "versions": "0+",
+              "about": "The partition index."
+            },
+            {
+              "name": "LeaderEpoch",
+              "type": "int32",
+              "versions": "0+",
+              "about": "The leader epoch at which the leader evaluated the partition."
+            },
+            {
+              "name": "PartitionEpoch",
+              "type": "int32",
+              "versions": "0+",
+              "about": "The partition epoch at which the leader evaluated the partition."
+            },
+            {
+              "name": "MetadataOffset",
+              "type": "int64",
+              "versions": "0+",
+              "about": "The metadata offset that the leader had applied when it evaluated the partition."
+            }
+          ]
         }
       ]
     }
@@ -1025,15 +1020,68 @@ layout within the request schema:
 }
 ```
 
-Each heartbeat is a complete replacement of this broker's previous readiness reports, not an incremental
-update. Missing IDs, duplicate IDs, blocked statuses, and expired controller-queued heartbeats revoke the
-relevant readiness. A broker that is fenced or in controlled shutdown cannot authorize normal removal.
-The controller checks the current broker session/epoch, current leader and partition epochs, and that each
-status's `MetadataOffset` covers the drain record without exceeding the enclosing `CurrentMetadataOffset`.
-Readiness is soft state and is invalidated by the leadership, fencing, drain, and controller changes defined
-in Architecture.
+**Response:**
 
-For a leader to set `Ready=true`, all of these must hold at sampling time:
+```json
+{
+  "apiKey": 95,
+  "type": "response",
+  "name": "ConfirmPartitionDrainResponse",
+  "validVersions": "0",
+  "flexibleVersions": "0+",
+  "fields": [
+    {
+      "name": "ThrottleTimeMs",
+      "type": "int32",
+      "versions": "0+",
+      "about": "The duration in milliseconds for which the request was throttled due to a quota violation, or zero if the request did not violate any quota."
+    },
+    {
+      "name": "ErrorCode",
+      "type": "int16",
+      "versions": "0+",
+      "about": "The top level response error code."
+    },
+    {
+      "name": "Topics",
+      "type": "[]TopicData",
+      "versions": "0+",
+      "about": "The responses for each topic.",
+      "fields": [
+        {
+          "name": "TopicId",
+          "type": "uuid",
+          "versions": "0+",
+          "about": "The topic ID."
+        },
+        {
+          "name": "Partitions",
+          "type": "[]PartitionData",
+          "versions": "0+",
+          "about": "The responses for each partition.",
+          "fields": [
+            {
+              "name": "PartitionIndex",
+              "type": "int32",
+              "versions": "0+",
+              "about": "The partition index."
+            },
+            {
+              "name": "ErrorCode",
+              "type": "int16",
+              "versions": "0+",
+              "about": "The partition level error code."
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
+```
+
+A request lists only partitions that the leader considers safe to remove. A leader evaluates a partition as
+safe when all of these hold:
 
 - The topic UUID and leadership match; the drain write fence is installed and leader/partition epochs
   match the fully applied metadata registration.
@@ -1042,10 +1090,21 @@ For a leader to set `Ready=true`, all of these must hold at sampling time:
 - There is no first unstable offset, including unresolved transactions or an unreplicated completion
   marker, and the high watermark equals the log end offset.
 
-`BlockedReason` is a free-form diagnostic string, empty when ready, rather than a new error-code enum.
-It is logged by the controller. Describe responses continue to expose only `IsDraining` and
-`DrainDeadlineMs`; they add no readiness/blocker field. The applied image/candidate publication described
-in Architecture keeps heartbeat sampling independent of global replica cleanup I/O.
+The controller rejects the whole request with `STALE_BROKER_EPOCH` when the broker epoch is not current.
+It answers each partition separately:
+
+| Error | Condition |
+|-------|-----------|
+| `NONE` | The confirmation is recorded, or was already recorded for this partition epoch. Repeating a confirmation writes no further record. |
+| `UNKNOWN_TOPIC_ID`, `UNKNOWN_TOPIC_OR_PARTITION` | The topic or partition does not exist, for example because it has already been removed. |
+| `NOT_CONTROLLER` | The leader or partition epoch in the request is newer than the controller's. |
+| `FENCED_LEADER_EPOCH` | The leader epoch in the request is older than the current one. |
+| `INVALID_UPDATE_VERSION` | The partition epoch in the request is older than the current one, or `MetadataOffset` precedes the record that started the current drain. |
+| `INVALID_REQUEST` | The requesting broker is not the partition's leader, or the partition is not draining. |
+
+These reuse existing error codes. The broker does not act on an individual error: its next periodic
+evaluation uses newer metadata and sends a confirmation again if one is still needed. Describe responses
+continue to expose only `IsDraining` and `DrainDeadlineMs`; they add no confirmation or blocker field.
 
 #### Existing RPC Semantics
 
@@ -1060,10 +1119,9 @@ reopens both. The controller writes cancellation records with `DeadlineMs=-1`; f
 
 Explicit assignments cover only `max(0, target - retainedCount)` physically new partitions, in ID order.
 The request may have an empty assignment list when it only reopens retained partitions. Targets that do
-not increase the active count, or would reuse a removed ID under the same topic UUID, return
-`INVALID_PARTITIONS`. Controller mutation quota is charged by `target - activeCount`, including reopened
-partitions. Once an individual tail ID has been permanently removed, expanding across it requires a new
-topic UUID; this RPC cannot restore deleted data.
+not increase the active count return `INVALID_PARTITIONS`. Controller mutation quota is charged by
+`target - activeCount`, including reopened partitions. Expanding across an individual tail ID that has been
+permanently removed creates that ID again as a new, empty incarnation; this RPC cannot restore deleted data.
 
 ##### Data, Coordination, and Lifecycle RPCs
 
@@ -1078,7 +1136,7 @@ topic UUID; this RPC cannot restore deleted data.
 | ShareGroupHeartbeat | Retained draining IDs remain assignable; initialization and assignment state use current topic identity. | Durable initialization cleanup and assignment reconciliation remove deleted IDs, fence late callbacks, and avoid repeated rebalances after convergence. |
 | ShareFetch, ShareAcknowledge, share-state RPCs | Existing schemas, reads, acknowledgement rules, and error codes remain. | Delivery-state cleanup is durable and replay ordered; removed unacknowledged deliveries are abandoned. No new deletion status field or dedicated share error is added. |
 | StreamsGroupHeartbeat | Existing task assignment follows retained source inputs; changelogs may have surplus partitions, while repartition/join counts stay constrained. | Removed source tasks are revoked through existing reconciliation. Previously assigned ownership may still be reported while revocation is pending. |
-| DeleteTopics | Existing whole-topic deletion supersedes every drain, clearing deadlines, force overrides, and readiness. | Uses RemoveTopicRecord and the existing topic deletion contract, rather than individual partition completion accounting. |
+| DeleteTopics | Existing whole-topic deletion supersedes every drain, clearing deadlines, force overrides, and leader confirmations. | Uses RemoveTopicRecord and the existing topic deletion contract, rather than individual partition completion accounting. |
 | ElectLeaders | Leader election remains allowed for retained draining partitions. | Removal leaves no replica eligible for election; existing absent-partition behavior applies. |
 
 #### Authorization and Mutation Quotas
@@ -1100,13 +1158,14 @@ quota key is introduced.
 
 | Record | Type ID | Valid versions | Flexible versions | Format change |
 |--------|--------:|----------------|-------------------|---------------|
-| TopicRecord | 2 | Unchanged `0` | `0+` | Add allocation watermark as tag 0. |
-| PartitionDrainingRecord | 29 | New `0` | `0+` | Persist drain deadline/cancellation and tagged force override. |
+| TopicRecord | 2 | Unchanged `0` | `0+` | Add allocation watermark as tag 0 and recreation leader epoch as tag 1. |
+| PartitionRecord | 3 | Unchanged `0-2` | `0+` | Add start leader epoch as tag 3. |
+| PartitionDrainingRecord | 29 | New `0` | `0+` | Persist drain deadline/cancellation, tagged force override and tagged leader confirmation. |
 | RemovePartitionRecord | 30 | New `0` | `0+` | Permanently remove one partition. |
 
 ##### TopicRecord
 
-`TopicRecord` gains the tagged int32 field `PartitionIdHighWatermark` (default 0). Replay infers it from partition creation records; snapshots preserve it explicitly when the highest IDs have been removed. This fences reuse of removed IDs after failover.
+`TopicRecord` gains two tagged int32 fields, both defaulting to 0. `PartitionIdHighWatermark` records which IDs have been allocated: replay infers it from partition creation records, and snapshots preserve it explicitly when the highest IDs have been removed. `RecreationLeaderEpoch` is the start leader epoch for a recreated ID: replay raises it to the removed partition's leader epoch plus one on every `RemovePartitionRecord`, and snapshots preserve it explicitly because the removed partitions are no longer present.
 
 ```json
 {
@@ -1136,11 +1195,44 @@ quota key is introduced.
       "taggedVersions": "0+",
       "tag": 0,
       "default": "0",
-      "about": "Highest allocated partition ID plus one. Snapshots preserve this after partition removal to prevent ID reuse."
+      "about": "Highest allocated partition ID plus one. Snapshots preserve this after partition removal to identify removed partition IDs."
+    },
+    {
+      "name": "RecreationLeaderEpoch",
+      "type": "int32",
+      "versions": "0+",
+      "taggedVersions": "0+",
+      "tag": 1,
+      "default": "0",
+      "about": "The start leader epoch assigned to a recreated partition ID: one more than the highest leader epoch of any partition removed from this topic."
     }
   ]
 }
 ```
+
+##### PartitionRecord
+
+`PartitionRecord` gains the tagged int32 field `StartLeaderEpoch` (tag 3, default 0) in all versions. It is
+the first leader epoch of the partition incarnation and is non-zero only for a partition ID that was created
+again after removal. `PartitionChangeRecord` never changes it.
+
+```json
+{
+  "name": "StartLeaderEpoch",
+  "type": "int32",
+  "versions": "0+",
+  "taggedVersions": "0+",
+  "tag": 3,
+  "default": "0",
+  "about": "The first leader epoch of this partition incarnation. It is non-zero only when the partition ID was recreated after removal; replica logs, offsets and share state from an earlier leader epoch belong to a removed incarnation."
+}
+```
+
+##### OffsetCommitValue
+
+The group coordinator record `OffsetCommitValue` gains the tagged int32 field `partitionStartLeaderEpoch`
+(tag 1, default 0) in version 4 and above: the `StartLeaderEpoch` of the partition incarnation the offset was
+committed for.
 
 ##### PartitionDrainingRecord (Record ID 29)
 
@@ -1181,6 +1273,15 @@ survives replay and snapshots, and is cleared by cancellation or removal.
       "tag": 0,
       "default": "false",
       "about": "Whether removal may bypass transaction safety checks."
+    },
+    {
+      "name": "ConfirmedPartitionEpoch",
+      "type": "int32",
+      "versions": "0+",
+      "taggedVersions": "0+",
+      "tag": 1,
+      "default": "-1",
+      "about": "The partition epoch at which the leader confirmed that removal is safe, or -1 if the current drain has no confirmation."
     }
   ]
 }
@@ -1222,7 +1323,7 @@ or an explicit force override applies. Permanently removes the partition from al
 | 3 | `UNKNOWN_TOPIC_OR_PARTITION` | Yes | `DeletePartitions`, `Produce`, `Fetch` | Topic does not exist, or partition removed |
 | 6 | `NOT_LEADER_OR_FOLLOWER` | Yes | `Produce` | Produce request targets a draining partition |
 | 29 | `TOPIC_AUTHORIZATION_FAILED` | No | `DeletePartitions` | Caller lacks ALTER permission on topic |
-| 37 | `INVALID_PARTITIONS` | No | `CreatePartitions` | Target does not increase the active count, or would reuse a removed ID |
+| 37 | `INVALID_PARTITIONS` | No | `CreatePartitions` | Target does not increase the active count |
 | 35 | `UNSUPPORTED_VERSION` | No | `DeletePartitions` | MetadataVersion < IBP_4_4_IV2 |
 | 42 | `INVALID_REQUEST` | No | `DeletePartitions` | Topic is internal (`__consumer_offsets`, `__transaction_state`, etc.), or the request repeats a topic name |
 | 89 | `THROTTLING_QUOTA_EXCEEDED` | Yes | `DeletePartitions` | Controller mutation quota exhausted |
@@ -1329,7 +1430,7 @@ topics and fail for others.
 The result's `values()` and `all()` futures complete when the controller accepts the drain or force upgrade
 and commits any required metadata records, or completes validation for `validateOnly(true)`. They do not wait for the deadline, transaction
 completion, removal, or storage cleanup. Without force, a drain can remain pending indefinitely when the
-controller cannot obtain a fresh safe report from its leader. With force, the configured minimum interval
+controller cannot obtain a confirmation from its current leader. With force, the configured minimum interval
 still applies, and unresolved transactional data may be discarded.
 An already-forced retained target can be accepted without generating additional records, as specified in
 the RPC contract.
@@ -1399,13 +1500,13 @@ automatic assignment; reopening never changes existing retained assignments.
 partitions and IDs 3 and 4 draining, a target of four reopens ID 3, and a target of five reopens both IDs.
 Reopened partitions retain their logs, offsets, producer state, and replica assignments. Partitions above the
 target continue draining. An increase above the retained count also creates physically new partitions, provided
-it would not reuse a removed partition ID.
+any previously removed ID among them being created again as a new, empty incarnation.
 
 For `NewPartitions.increaseTo(totalCount, newAssignments)`, assignments apply only to physically new
 partitions. The required list length is `Math.max(0, totalCount - retainedCount)`, where the retained count
 includes draining partitions. A request that only reopens retained partitions can use the no-assignment
-overload or an empty assignment list. A target that does not increase the active count, or would reuse a
-removed ID, fails with `InvalidPartitionsException`.
+overload or an empty assignment list. A target that does not increase the active count fails with
+`InvalidPartitionsException`.
 
 ### Configuration
 
@@ -1438,6 +1539,25 @@ public static final String PARTITION_DRAIN_TIMEOUT_MS_DOC =
 The existing `delete.topic.enable` switch applies to DeleteTopics. DeletePartitions does not consult that
 switch: its acceptance is governed by the metadata-version gate, topic ALTER authorization, and operation
 validation. This proposal adds no separate partition-deletion enablement switch.
+
+#### Broker Configuration
+
+| Config | Type | Default | Valid Values | Description |
+|--------|------|---------|--------------|-------------|
+| `partition.drain.confirmation.interval.ms` | long | 2000 (2 seconds) | >= 1 | Interval at which a broker evaluates the draining partitions that it leads and that the controller has not yet recorded as safe to remove, and confirms the safe ones with `ConfirmPartitionDrain`. |
+
+The setting is a read-only broker configuration of type LONG, minimum 1, importance LOW; changing it requires
+a broker restart. It bounds two delays: how soon after becoming safe a partition is confirmed, and how soon a
+lost or rejected confirmation is sent again. It does not affect the drain deadline, and a partition that was
+confirmed before its deadline is removed without waiting for another evaluation. Confirmed and forced
+partitions are not evaluated, so the cost of a short interval is limited to partitions that are still blocked.
+
+`ReplicationConfigs` in `org.apache.kafka.server.config` adds:
+
+```java
+public static final String PARTITION_DRAIN_CONFIRMATION_INTERVAL_MS_CONFIG = "partition.drain.confirmation.interval.ms";
+public static final long PARTITION_DRAIN_CONFIRMATION_INTERVAL_MS_DEFAULT = 2000L;
+```
 
 #### MetadataVersion
 
@@ -1527,8 +1647,8 @@ are not renamed by this proposal.
 
 | Component | Version Requirement | Notes |
 |-----------|-------------------|-------|
-| Controller | IBP_4_4_IV2+ | Must support PartitionDrainingRecord, RemovePartitionRecord |
-| Brokers | IBP_4_4_IV2+ | Must support draining state in metadata image |
+| Controller | IBP_4_4_IV2+ | Must support PartitionDrainingRecord, RemovePartitionRecord and the ConfirmPartitionDrain RPC |
+| Brokers | IBP_4_4_IV2+ | Must support draining state in metadata image and send ConfirmPartitionDrain for the partitions they lead |
 | Admin Client (caller) | 4.4+ | Must support DeletePartitions API key 94 |
 | Producers | Drain-aware client using Metadata v14 for automatic rerouting | Legacy clients can still select draining IDs and fail delivery; upgrade before relying on transparent rerouting. |
 | Consumers (group) | Any version for draining reads; shrink-aware assignor for removal | Older classic Sticky/CooperativeSticky clients require an upgrade to revoke removed ownership correctly. |
@@ -1548,6 +1668,7 @@ are not renamed by this proposal.
 | Admin describe with DescribeTopicPartitions v1 | Exposes draining state and earliest removal deadline, including across pages |
 | Admin describe by ID or Metadata fallback | Exposes available draining state; deadline is unknown |
 | DescribeTopicPartitions v0 | No draining fields; TopicPartitionInfo uses active/unknown defaults |
+| Broker or controller without ConfirmPartitionDrain | Cannot occur once DeletePartitions is available: the API is gated by IBP_4_4_IV2, which requires every broker and controller to run a supporting version |
 
 ### Admin Source and Binary Compatibility
 
@@ -1576,8 +1697,8 @@ CreatePartitions/NewPartitions signatures remain, with the active-target semanti
 
 ### Rollback
 
-- Partitions already REMOVED cannot be recovered (data is deleted)
-- Reopen retained draining partitions with CreatePartitions before removal. Downgrading across IBP_4_4_IV2 is rejected because metadata changed; older controllers must not discard draining state or partition ID allocation history.
+- Partitions already REMOVED cannot be recovered (data is deleted); creating the ID again yields an empty partition
+- Reopen retained draining partitions with CreatePartitions before removal. Downgrading across IBP_4_4_IV2 is rejected because metadata changed; older controllers must not discard draining state, partition ID allocation history, or partition incarnation epochs.
 - **Recommendation:** Test with non-critical topics first.
 
 ## Test Plan
@@ -1586,8 +1707,10 @@ CreatePartitions/NewPartitions signatures remain, with the active-target semanti
 
 - All controller validation paths (invalid count, internal topic, unauthorized, reassignment conflict, duplicate drain)
 - DeletePartitions v0 enforces strict mutation quota through the actual request handler and exhausted sensor
-- Heartbeat readiness sampling does not wait on global replica cleanup I/O, retains the completed applied
+- Drain evaluation does not wait on global replica cleanup I/O, retains the completed applied
   metadata offset during partial application, and still checks current fence, epoch and transaction safety
+- Only draining partitions without a confirmation at their current partition epoch are evaluated; forced and
+  already confirmed partitions are skipped, and confirmations repeat until their record reaches the broker
 - Drain metrics follow configured controller identity and leadership, initialize from snapshots without
   completion backfill, handle cancellation/coalesced removal, and unregister all owned metrics on close
 - Streams application reset rejects stale or incomplete CSV partition sets before offset queries or seeks,
@@ -1613,7 +1736,7 @@ CreatePartitions/NewPartitions signatures remain, with the active-target semanti
 - Share delivery cleanup handles load, initially empty metadata, missed events, append rollback, and retained
   IDs; real coordinator runtime writes split oversized tombstone results in quiet and mixed cold snapshots
 - State transitions with expired deadlines blocked by ongoing or unreplicated transaction completion
-- Fresh current-leader reports covering applied drain metadata; stale epochs, fencing, omitted/blocked reports and failover invalidate readiness
+- Leader confirmations covering applied drain metadata; stale leader, partition and broker epochs, non-leaders, non-draining partitions and confirmations from a previous drain are rejected; a confirmation survives controller failover and snapshots but not a leadership or ISR change
 - Force before/after deadline, same-target upgrade preserving deadlines, and snapshot/replay retention or clearing
 - Admin and CLI force validation for all matched topics before mutation
 - TopicPartitionInfo constructor compatibility, draining/deadline accessors, equality and string output
@@ -1647,10 +1770,11 @@ CreatePartitions/NewPartitions signatures remain, with the active-target semanti
 - Blocking: AlterPartitionReassignments blocked for draining partitions
 - Topic deletion during drain: supersedes and cancels drain
 - Controller failover during drain: new controller resumes countdown
-- Controller failover after deadline passed: normal drain waits for fresh safety confirmation; force persists
+- Controller failover after deadline passed: a confirmed normal drain and a forced drain are removed by the new
+  controller; an unconfirmed normal drain keeps waiting for its leader
 - Broker restart during/after drain: correct state restored
 - Multiple replicas (RF=3): all brokers clean up log dirs on removal
-- Partition reuse fencing: delete → CreatePartitions rejects reused IDs, including after snapshot restore
+- Partition ID recreation: delete → CreatePartitions creates the removed IDs again as empty incarnations above the removed leader epochs, including after snapshot restore; replicas, offsets and share state of the removed incarnation are discarded
 - drain timeout = 0: no minimum wait, transaction safety still required
 - Internal topic protection
 - CLI integration (`--delete-partitions`)
@@ -1686,9 +1810,9 @@ KRaft cases recorded below:
 - Upgrade producers and classic consumer assignors around a shrink, checking legacy draining reads,
   drain-aware routing, and assignment convergence after physical removal.
 - Restart brokers and controllers across metadata snapshots, distinguishing running-broker omission cleanup
-  from cold-start `.stray` quarantine and verifying permanent ID reuse fencing.
+  from cold-start `.stray` quarantine and verifying that a recreated ID never adopts a replica of its removed incarnation.
 - Inject remote object-store and metadata-service failures during removal, checking continued heartbeat
-  progress, authoritative metadata absence, and the documented limits on remote reclamation.
+  and drain-confirmation progress, authoritative metadata absence, and the documented limits on remote reclamation.
 - Exercise operator tools with cached topology, explicit partition IDs, and stale reset or reassignment plans;
   include surviving-partition reads and writes, and detect removed IDs without partial tool side effects.
 
@@ -1696,6 +1820,10 @@ These are planned system scenarios, not additional completed verification claims
 linked below identifies further tool-specific regression recommendations.
 
 ### Local Verification Record (2026-11-25)
+
+This record predates partition incarnations and the `ConfirmPartitionDrain` RPC and has not been re-run in
+full since. Where it says "heartbeat", it refers to the earlier design in which leaders reported transaction
+safety in BrokerHeartbeat.
 
 The latest local verification completed **3,223 unique passing cases**, with no failures, errors, or skips,
 across the related client, controller/metadata, broker, group/share coordinator, storage, Streams, tools, and
@@ -1762,3 +1890,17 @@ Monitor consumer group lag and delete when all consumers have caught up.
 **Rejected**: Not all consumers are registered groups (manual assign, Streams internal). Determining
 "all consumers" is impossible. A stuck consumer would block deletion indefinitely. A fixed minimum interval with explicit force is
 predictable. Can be added as future enhancement.
+
+### 7. Report Transaction Safety in BrokerHeartbeat
+
+Add a tagged array to `BrokerHeartbeatRequest` in which each leader reports, on every heartbeat, whether each
+draining partition it leads is safe to remove. The controller keeps the latest report in memory.
+
+**Rejected**: A periodic full report costs work in proportion to the number of draining partitions for the
+whole drain interval, although the controller consults it only after the deadline. Evaluating partitions on
+the heartbeat path ties a per-partition check to broker liveness: an evaluation that blocks delays the
+heartbeat and can get the broker fenced. Reports held only in controller memory are lost on failover and
+must be renewed by every leader. Existing per-partition state changes already use dedicated RPCs whose
+result is written to the metadata log (`AlterPartition`, `AssignReplicasToDirs`), while BrokerHeartbeat
+carries broker-level state. `ConfirmPartitionDrain` follows that precedent: one request when a partition
+becomes safe, recorded durably, and evaluated off the heartbeat path.
