@@ -140,7 +140,7 @@ class ControllerPartitionDeletionReviewTest {
     }
 
     @Test
-    void testPartialReopenPreservesRemovedIdFence() {
+    void testReopenKeepsRetainedLogAndExpansionRecreatesRemovedId() {
         ctx.replicationControl.replay(drain(2, true));
         ctx.replicationControl.replay(drain(3, true));
         ctx.replicationControl.replay(new RemovePartitionRecord().setTopicId(topicId).setPartitionId(3));
@@ -154,10 +154,17 @@ class ControllerPartitionDeletionReviewTest {
         assertEquals(retainedLog, ctx.replicationControl.getPartition(topicId, 2));
         assertTrue(ctx.replicationControl.maybeRemoveExpiredDrainingPartitions().records().isEmpty());
 
-        var reuse = ctx.replicationControl.createPartitions(anonymousContextFor(ApiKeys.CREATE_PARTITIONS),
+        int removedLeaderEpoch = retainedLog.leaderEpoch;
+        var recreate = ctx.replicationControl.createPartitions(anonymousContextFor(ApiKeys.CREATE_PARTITIONS),
             List.of(new CreatePartitionsTopic().setName(NAME).setCount(4).setAssignments(null)));
-        assertEquals(Errors.INVALID_PARTITIONS.code(), reuse.response().get(0).errorCode());
-        assertTrue(reuse.records().isEmpty());
+        assertEquals(Errors.NONE.code(), recreate.response().get(0).errorCode());
+        assertEquals(1, recreate.records().size());
+        ctx.replay(recreate.records());
+        // The reopened partition is the same incarnation; the removed ID comes back as a new one.
+        assertEquals(retainedLog, ctx.replicationControl.getPartition(topicId, 2));
+        PartitionRegistration recreated = ctx.replicationControl.getPartition(topicId, 3);
+        assertTrue(recreated.startLeaderEpoch > removedLeaderEpoch);
+        assertEquals(recreated.startLeaderEpoch, recreated.leaderEpoch);
     }
 
     @Test

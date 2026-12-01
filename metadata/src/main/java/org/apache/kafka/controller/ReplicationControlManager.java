@@ -271,12 +271,18 @@ public class ReplicationControlManager {
         private final Uuid id;
         private final TimelineHashMap<Integer, PartitionRegistration> parts;
         private final TimelineInteger partitionIdHighWatermark;
+        /**
+         * The start leader epoch for a recreated partition ID: above every leader epoch of the
+         * partitions removed from this topic, so that a new incarnation never shares an epoch with an old one.
+         */
+        private final TimelineInteger recreationLeaderEpoch;
 
         TopicControlInfo(String name, SnapshotRegistry snapshotRegistry, Uuid id) {
             this.name = name;
             this.id = id;
             this.parts = new TimelineHashMap<>(snapshotRegistry, 0);
             this.partitionIdHighWatermark = new TimelineInteger(snapshotRegistry);
+            this.recreationLeaderEpoch = new TimelineInteger(snapshotRegistry);
         }
 
         public String name() {
@@ -479,6 +485,7 @@ public class ReplicationControlManager {
         }
         TopicControlInfo topicInfo = new TopicControlInfo(record.name(), snapshotRegistry, record.topicId());
         topicInfo.partitionIdHighWatermark.set(record.partitionIdHighWatermark());
+        topicInfo.recreationLeaderEpoch.set(record.recreationLeaderEpoch());
         topics.put(record.topicId(), topicInfo);
         log.info("Replayed TopicRecord for topic {} with topic ID {}.", record.name(), record.topicId());
     }
@@ -916,13 +923,22 @@ public class ReplicationControlManager {
         PartitionAssignment partitionAssignment,
         List<Integer> isr
     ) {
+        return buildPartitionRegistration(partitionAssignment, isr, 0);
+    }
+
+    private static PartitionRegistration buildPartitionRegistration(
+        PartitionAssignment partitionAssignment,
+        List<Integer> isr,
+        int startLeaderEpoch
+    ) {
         return new PartitionRegistration.Builder().
             setReplicas(Replicas.toArray(partitionAssignment.replicas())).
             setDirectories(Uuid.toArray(partitionAssignment.directories())).
             setIsr(Replicas.toArray(isr)).
             setLeader(isr.get(0)).
             setLeaderRecoveryState(LeaderRecoveryState.RECOVERED).
-            setLeaderEpoch(0).
+            setLeaderEpoch(startLeaderEpoch).
+            setStartLeaderEpoch(startLeaderEpoch).
             setPartitionEpoch(0).
             build();
     }
@@ -1260,6 +1276,8 @@ public class ReplicationControlManager {
             throw new RuntimeException("Unable to find partition " + record.topicId() +
                 ":" + record.partitionId() + " to remove.");
         }
+        topicInfo.recreationLeaderEpoch.set(
+            Math.max(topicInfo.recreationLeaderEpoch.get(), partition.leaderEpoch + 1));
         brokersToIsrs.update(record.topicId(), record.partitionId(), partition.isr, null,
             partition.leader, NO_LEADER);
         brokersToElrs.update(record.topicId(), record.partitionId(), partition.elr, null);
@@ -2309,12 +2327,6 @@ public class ReplicationControlManager {
             throw new InvalidPartitionsException("The topic " + topic.name() + " currently has " +
                 activeCount + " partition(s); " + topic.count() + " would not be an increase.");
         }
-        for (int id = 0; id < Math.min(topic.count(), topicInfo.partitionIdHighWatermark.get()); id++) {
-            if (!topicInfo.parts.containsKey(id)) {
-                throw new InvalidPartitionsException("Cannot reuse deleted partition ID " + id +
-                    " in topic '" + topic.name() + "'. Create a new topic to use a new partition incarnation.");
-            }
-        }
         validateLogDirNameLength(topic.name(), topic.count());
         int additional = Math.max(0, topic.count() - physicalCount);
         if (topic.assignments() != null) {
@@ -2395,7 +2407,11 @@ public class ReplicationControlManager {
                     "Unable to replicate the partition " + replicationFactor +
                         " time(s): All brokers are currently fenced or in controlled shutdown.");
             }
-            newRecords.add(buildPartitionRegistration(partitionAssignment, isr)
+            // A removed ID is recreated as a new incarnation. Its leader epochs start above those of
+            // every removed partition, which fences replicas, clients and coordinator state of the old one.
+            int startLeaderEpoch = partitionId < topicInfo.partitionIdHighWatermark.get() ?
+                topicInfo.recreationLeaderEpoch.get() : 0;
+            newRecords.add(buildPartitionRegistration(partitionAssignment, isr, startLeaderEpoch)
                 .toRecord(topicId, partitionId, new ImageWriterOptions.Builder(featureControl.metadataVersionOrThrow()).
                         setEligibleLeaderReplicasEnabled(featureControl.isElrFeatureEnabled()).
                         build()));
