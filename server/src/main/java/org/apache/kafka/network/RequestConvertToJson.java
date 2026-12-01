@@ -48,6 +48,8 @@ import org.apache.kafka.common.message.BrokerHeartbeatRequestDataJsonConverter;
 import org.apache.kafka.common.message.BrokerHeartbeatResponseDataJsonConverter;
 import org.apache.kafka.common.message.BrokerRegistrationRequestDataJsonConverter;
 import org.apache.kafka.common.message.BrokerRegistrationResponseDataJsonConverter;
+import org.apache.kafka.common.message.ConfirmPartitionDrainRequestDataJsonConverter;
+import org.apache.kafka.common.message.ConfirmPartitionDrainResponseDataJsonConverter;
 import org.apache.kafka.common.message.ConsumerGroupDescribeRequestDataJsonConverter;
 import org.apache.kafka.common.message.ConsumerGroupDescribeResponseDataJsonConverter;
 import org.apache.kafka.common.message.ConsumerGroupHeartbeatRequestDataJsonConverter;
@@ -236,6 +238,8 @@ import org.apache.kafka.common.requests.BrokerHeartbeatRequest;
 import org.apache.kafka.common.requests.BrokerHeartbeatResponse;
 import org.apache.kafka.common.requests.BrokerRegistrationRequest;
 import org.apache.kafka.common.requests.BrokerRegistrationResponse;
+import org.apache.kafka.common.requests.ConfirmPartitionDrainRequest;
+import org.apache.kafka.common.requests.ConfirmPartitionDrainResponse;
 import org.apache.kafka.common.requests.ConsumerGroupDescribeRequest;
 import org.apache.kafka.common.requests.ConsumerGroupDescribeResponse;
 import org.apache.kafka.common.requests.ConsumerGroupHeartbeatRequest;
@@ -456,6 +460,8 @@ public class RequestConvertToJson {
                 DeleteAclsRequestDataJsonConverter.write(((DeleteAclsRequest) request).data(), request.version());
             case DELETE_GROUPS ->
                 DeleteGroupsRequestDataJsonConverter.write(((DeleteGroupsRequest) request).data(), request.version());
+            case CONFIRM_PARTITION_DRAIN ->
+                ConfirmPartitionDrainRequestDataJsonConverter.write(((ConfirmPartitionDrainRequest) request).data(), request.version());
             case DELETE_PARTITIONS ->
                 DeletePartitionsRequestDataJsonConverter.write(((DeletePartitionsRequest) request).data(), request.version());
             case DELETE_RECORDS ->
@@ -645,6 +651,8 @@ public class RequestConvertToJson {
                 DeleteAclsResponseDataJsonConverter.write(((DeleteAclsResponse) response).data(), version);
             case DELETE_GROUPS ->
                 DeleteGroupsResponseDataJsonConverter.write(((DeleteGroupsResponse) response).data(), version);
+            case CONFIRM_PARTITION_DRAIN ->
+                ConfirmPartitionDrainResponseDataJsonConverter.write(((ConfirmPartitionDrainResponse) response).data(), version);
             case DELETE_PARTITIONS ->
                 DeletePartitionsResponseDataJsonConverter.write(((DeletePartitionsResponse) response).data(), version);
             case DELETE_RECORDS ->
