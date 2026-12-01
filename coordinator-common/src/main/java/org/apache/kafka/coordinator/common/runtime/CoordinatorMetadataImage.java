@@ -69,6 +69,15 @@ public interface CoordinatorMetadataImage {
         default boolean isPartitionDeleted(int partitionId) {
             return false;
         }
+
+        /**
+         * The first leader epoch of the current incarnation of this partition ID. It is zero unless the
+         * ID was recreated after removal, in which case it exceeds every leader epoch of the removed
+         * incarnations: state recorded under a lower epoch belongs to a partition that no longer exists.
+         */
+        default int partitionStartLeaderEpoch(int partitionId) {
+            return 0;
+        }
     }
 
     private static CoordinatorMetadataImage emptyImage() {
