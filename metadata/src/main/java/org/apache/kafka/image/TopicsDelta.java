@@ -84,7 +84,8 @@ public final class TopicsDelta {
 
     public void replay(TopicRecord record) {
         TopicDelta delta = new TopicDelta(
-            new TopicImage(record.name(), record.topicId(), Map.of(), Map.of(), record.partitionIdHighWatermark()));
+            new TopicImage(record.name(), record.topicId(), Map.of(), Map.of(), record.partitionIdHighWatermark(),
+                Set.of(), record.recreationLeaderEpoch()));
         changedTopics.put(record.topicId(), delta);
         createdTopics.put(record.name(), record.topicId());
     }
@@ -280,7 +281,10 @@ public final class TopicsDelta {
             deletes.addAll(changes.deletes());
             TopicImage previousTopic = image.getTopic(delta.id());
             if (previousTopic != null) {
-                for (int partitionId : delta.removedPartitions()) {
+                Set<Integer> discardedPartitions = new HashSet<>(delta.removedPartitions());
+                // A recreated ID is a new incarnation: the replica hosted for the previous one is deleted first.
+                discardedPartitions.addAll(delta.recreatedPartitions());
+                for (int partitionId : discardedPartitions) {
                     PartitionRegistration previous = previousTopic.partitions().get(partitionId);
                     if (previous != null && Replicas.contains(previous.replicas, brokerId)) {
                         deletes.add(new TopicPartition(previousTopic.name(), partitionId));

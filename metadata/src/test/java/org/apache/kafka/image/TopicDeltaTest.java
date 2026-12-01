@@ -140,7 +140,28 @@ public class TopicDeltaTest {
         assertEquals(3, delta.apply().partitions().size());
         assertEquals(1, delta.apply().partitions().get(2).leader);
         assertTrue(delta.removedPartitions().isEmpty());
-        assertTrue(delta.localChanges(0).deletes().isEmpty());
+        // The recreated ID is a new incarnation: the old replica is deleted and the new one starts from scratch.
+        org.apache.kafka.common.TopicPartition recreated = new org.apache.kafka.common.TopicPartition(TOPIC_NAME, 2);
+        assertEquals(java.util.Set.of(2), delta.recreatedPartitions());
+        assertEquals(java.util.Set.of(recreated), delta.localChanges(0).deletes());
+        assertTrue(delta.localChanges(0).followers().containsKey(recreated));
+        assertTrue(delta.localChanges(1).electedLeaders().containsKey(recreated));
+        assertEquals(1, delta.apply().recreationLeaderEpoch());
+    }
+
+    @Test
+    public void testRecreatedPartitionRemovedAgainInSameDelta() {
+        TopicImage image = createTopicImage(3, 0, 1);
+        TopicDelta delta = new TopicDelta(image);
+        delta.replayRemovePartition(2);
+        delta.replay(new org.apache.kafka.common.metadata.PartitionRecord()
+            .setTopicId(TOPIC_ID).setPartitionId(2).setReplicas(java.util.List.of(0, 1))
+            .setIsr(java.util.List.of(0, 1)).setLeader(1).setLeaderEpoch(1).setPartitionEpoch(0).setStartLeaderEpoch(1));
+        delta.replayRemovePartition(2);
+        assertEquals(java.util.Set.of(2), delta.removedPartitions());
+        assertTrue(delta.recreatedPartitions().isEmpty());
+        assertEquals(2, delta.apply().partitions().size());
+        assertEquals(2, delta.apply().recreationLeaderEpoch());
     }
 
     @Test
