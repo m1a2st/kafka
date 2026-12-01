@@ -51,6 +51,7 @@ public class PartitionRegistration {
         private LeaderRecoveryState leaderRecoveryState;
         private Integer leaderEpoch;
         private Integer partitionEpoch;
+        private int startLeaderEpoch = 0;
 
         public Builder setReplicas(int[] replicas) {
             this.replicas = replicas;
@@ -107,6 +108,11 @@ public class PartitionRegistration {
             return this;
         }
 
+        public Builder setStartLeaderEpoch(int startLeaderEpoch) {
+            this.startLeaderEpoch = startLeaderEpoch;
+            return this;
+        }
+
         public PartitionRegistration build() {
             if (replicas == null) {
                 throw new IllegalStateException("You must set replicas.");
@@ -145,7 +151,8 @@ public class PartitionRegistration {
                 leaderEpoch,
                 partitionEpoch,
                 elr,
-                lastKnownElr
+                lastKnownElr,
+                startLeaderEpoch
             );
         }
     }
@@ -161,6 +168,11 @@ public class PartitionRegistration {
     public final LeaderRecoveryState leaderRecoveryState;
     public final int leaderEpoch;
     public final int partitionEpoch;
+    /**
+     * The first leader epoch of this partition incarnation. Zero unless the partition ID was
+     * recreated after removal, in which case it exceeds every leader epoch of the removed incarnations.
+     */
+    public final int startLeaderEpoch;
 
     public static boolean electionWasUnclean(byte leaderRecoveryState) {
         return leaderRecoveryState == LeaderRecoveryState.RECOVERING.value();
@@ -210,12 +222,14 @@ public class PartitionRegistration {
             record.leaderEpoch(),
             record.partitionEpoch(),
             Replicas.toArray(record.eligibleLeaderReplicas()),
-            Replicas.toArray(record.lastKnownElr()));
+            Replicas.toArray(record.lastKnownElr()),
+            record.startLeaderEpoch());
     }
 
     private PartitionRegistration(int[] replicas, Uuid[] directories, int[] isr, int[] removingReplicas,
                                   int[] addingReplicas, int leader, LeaderRecoveryState leaderRecoveryState,
-                                  int leaderEpoch, int partitionEpoch, int[] elr, int[] lastKnownElr) {
+                                  int leaderEpoch, int partitionEpoch, int[] elr, int[] lastKnownElr,
+                                  int startLeaderEpoch) {
         Objects.requireNonNull(directories);
         if (directories.length > 0 && directories.length != replicas.length) {
             throw new IllegalArgumentException("The lengths for replicas and directories do not match.");
@@ -229,6 +243,7 @@ public class PartitionRegistration {
         this.leaderRecoveryState = leaderRecoveryState;
         this.leaderEpoch = leaderEpoch;
         this.partitionEpoch = partitionEpoch;
+        this.startLeaderEpoch = startLeaderEpoch;
 
         // We could parse a lower version record without elr/lastKnownElr.
         this.elr = elr == null ? new int[0] : elr;
@@ -273,7 +288,8 @@ public class PartitionRegistration {
             newLeaderEpoch,
             partitionEpoch + 1,
             newElr,
-            newLastKnownElr);
+            newLastKnownElr,
+            startLeaderEpoch);
     }
 
     public String diff(PartitionRegistration prev) {
@@ -384,6 +400,10 @@ public class PartitionRegistration {
             setLeaderRecoveryState(leaderRecoveryState.value()).
             setLeaderEpoch(leaderEpoch).
             setPartitionEpoch(partitionEpoch);
+        if (startLeaderEpoch != 0) {
+            // A tagged field, only written for partition IDs recreated after removal.
+            record.setStartLeaderEpoch(startLeaderEpoch);
+        }
         if (options.isEligibleLeaderReplicasEnabled()) {
             // The following are tagged fields, we should only set them when there are some contents, in order to save
             // spaces.
@@ -412,7 +432,8 @@ public class PartitionRegistration {
     public int hashCode() {
         return Objects.hash(Arrays.hashCode(replicas), Arrays.hashCode(isr), Arrays.hashCode(removingReplicas),
             Arrays.hashCode(directories), Arrays.hashCode(elr), Arrays.hashCode(lastKnownElr),
-            Arrays.hashCode(addingReplicas), leader, leaderRecoveryState, leaderEpoch, partitionEpoch);
+            Arrays.hashCode(addingReplicas), leader, leaderRecoveryState, leaderEpoch, partitionEpoch,
+            startLeaderEpoch);
     }
 
     @Override
@@ -428,7 +449,8 @@ public class PartitionRegistration {
             leader == other.leader &&
             leaderRecoveryState == other.leaderRecoveryState &&
             leaderEpoch == other.leaderEpoch &&
-            partitionEpoch == other.partitionEpoch;
+            partitionEpoch == other.partitionEpoch &&
+            startLeaderEpoch == other.startLeaderEpoch;
     }
 
     @Override
@@ -444,6 +466,7 @@ public class PartitionRegistration {
                 ", leaderRecoveryState=" + leaderRecoveryState +
                 ", leaderEpoch=" + leaderEpoch +
                 ", partitionEpoch=" + partitionEpoch +
+                (startLeaderEpoch == 0 ? "" : ", startLeaderEpoch=" + startLeaderEpoch) +
                 ")";
     }
 }

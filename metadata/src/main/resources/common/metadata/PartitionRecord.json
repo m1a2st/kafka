@@ -49,6 +49,8 @@
       "about": "The eligible leader replicas of this partition." },
     { "name": "LastKnownElr", "type": "[]int32", "default": "null", "entityType": "brokerId",
       "versions": "2+", "nullableVersions": "2+", "taggedVersions": "2+", "tag": 2,
-      "about": "The last known eligible leader replicas of this partition." }
+      "about": "The last known eligible leader replicas of this partition." },
+    { "name": "StartLeaderEpoch", "type": "int32", "default": "0", "versions": "0+", "taggedVersions": "0+", "tag": 3,
+      "about": "The first leader epoch of this partition incarnation. It is non-zero only when the partition ID was recreated after removal; replica logs, offsets and share state from an earlier leader epoch belong to a removed incarnation." }
   ]
 }
