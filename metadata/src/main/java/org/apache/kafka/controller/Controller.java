@@ -32,6 +32,8 @@ import org.apache.kafka.common.message.AssignReplicasToDirsRequestData;
 import org.apache.kafka.common.message.AssignReplicasToDirsResponseData;
 import org.apache.kafka.common.message.BrokerHeartbeatRequestData;
 import org.apache.kafka.common.message.BrokerRegistrationRequestData;
+import org.apache.kafka.common.message.ConfirmPartitionDrainRequestData;
+import org.apache.kafka.common.message.ConfirmPartitionDrainResponseData;
 import org.apache.kafka.common.message.ControllerRegistrationRequestData;
 import org.apache.kafka.common.message.CreateDelegationTokenRequestData;
 import org.apache.kafka.common.message.CreateDelegationTokenResponseData;
@@ -457,6 +459,19 @@ public interface Controller extends AclMutator, AutoCloseable {
     CompletableFuture<AssignReplicasToDirsResponseData> assignReplicasToDirs(
         ControllerRequestContext context,
         AssignReplicasToDirsRequestData request
+    );
+
+    /**
+     * Record that the leaders of draining partitions have confirmed that the partitions are safe to remove.
+     *
+     * @param context       The controller request context.
+     * @param request       The confirmation request.
+     *
+     * @return              A future yielding the response.
+     */
+    CompletableFuture<ConfirmPartitionDrainResponseData> confirmPartitionDrain(
+        ControllerRequestContext context,
+        ConfirmPartitionDrainRequestData request
     );
 
     /**

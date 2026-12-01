@@ -25,10 +25,10 @@ import org.apache.kafka.common.config.TopicConfig;
 import org.apache.kafka.common.message.AlterPartitionReassignmentsRequestData;
 import org.apache.kafka.common.message.AlterPartitionReassignmentsRequestData.ReassignablePartition;
 import org.apache.kafka.common.message.AlterPartitionReassignmentsRequestData.ReassignableTopic;
-import org.apache.kafka.common.message.BrokerHeartbeatRequestData;
-import org.apache.kafka.common.message.BrokerHeartbeatRequestData.PartitionDrainStatus;
+import org.apache.kafka.common.message.ConfirmPartitionDrainRequestData;
 import org.apache.kafka.common.message.CreatePartitionsRequestData.CreatePartitionsTopic;
 import org.apache.kafka.common.message.DeletePartitionsRequestData.DeletePartitionsTopic;
+import org.apache.kafka.common.metadata.PartitionChangeRecord;
 import org.apache.kafka.common.metadata.PartitionDrainingRecord;
 import org.apache.kafka.common.metadata.PartitionRecord;
 import org.apache.kafka.common.metadata.RemovePartitionRecord;
@@ -49,6 +49,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.apache.kafka.controller.ControllerRequestContextUtil.anonymousContextFor;
 import static org.apache.kafka.controller.ControllerRequestContextUtil.anonymousContextWithMutationQuotaExceededFor;
@@ -74,29 +75,29 @@ class ControllerPartitionDeletionReviewTest {
         return new PartitionDrainingRecord().setTopicId(topicId).setPartitionId(partitionId).setDeadlineMs(1L).setForce(force);
     }
 
-    private PartitionDrainStatus ready(ReplicationControlTestContext context, int partitionId, long metadataOffset) {
+    /**
+     * Confirm the partition from its current leader, apply the resulting records, and return the partition error.
+     */
+    private Errors confirm(ReplicationControlTestContext context, int partitionId, long metadataOffset) {
         PartitionRegistration partition = context.replicationControl.getPartition(topicId, partitionId);
-        return new PartitionDrainStatus().setTopicId(topicId).setPartitionId(partitionId)
-            .setLeaderEpoch(partition.leaderEpoch).setPartitionEpoch(partition.partitionEpoch)
-            .setMetadataOffset(metadataOffset).setReady(true);
-    }
-
-    private void heartbeat(ReplicationControlTestContext context, long appliedOffset, PartitionDrainStatus status) {
-        int brokerId = context.replicationControl.getPartition(topicId, status.partitionId()).leader;
-        long brokerEpoch = context.currentBrokerEpoch(brokerId);
-        context.clusterControl.trackBrokerHeartbeat(brokerId, brokerEpoch);
-        context.replay(context.replicationControl.processBrokerHeartbeat(new BrokerHeartbeatRequestData()
-            .setBrokerId(brokerId).setBrokerEpoch(brokerEpoch).setCurrentMetadataOffset(appliedOffset)
-            .setDrainingPartitions(List.of(status)), 0L).records());
+        ConfirmPartitionDrainRequestData request = new ConfirmPartitionDrainRequestData()
+            .setBrokerId(partition.leader).setBrokerEpoch(context.currentBrokerEpoch(partition.leader));
+        request.topics().add(new ConfirmPartitionDrainRequestData.TopicData().setTopicId(topicId).setPartitions(List.of(
+            new ConfirmPartitionDrainRequestData.PartitionData().setPartitionIndex(partitionId)
+                .setLeaderEpoch(partition.leaderEpoch).setPartitionEpoch(partition.partitionEpoch)
+                .setMetadataOffset(metadataOffset))));
+        var result = context.replicationControl.confirmPartitionDrain(request);
+        context.replay(result.records());
+        return Errors.forCode(result.response().topics().get(0).partitions().get(0).errorCode());
     }
 
     @Test
-    void testReportBeyondHeartbeatAppliedOffsetCannotAuthorizeDeletion() {
+    void testConfirmationEvaluatedBeforeTheDrainCannotAuthorizeDeletion() {
         ctx.replicationControl.replay(drain(3, false), 100L);
-        heartbeat(ctx, 100L, ready(ctx, 3, 101L));
+        assertEquals(Errors.INVALID_UPDATE_VERSION, confirm(ctx, 3, 99L));
         assertTrue(ctx.replicationControl.maybeRemoveExpiredDrainingPartitions().records().isEmpty());
 
-        heartbeat(ctx, 101L, ready(ctx, 3, 101L));
+        assertEquals(Errors.NONE, confirm(ctx, 3, 100L));
         assertEquals(1, ctx.replicationControl.maybeRemoveExpiredDrainingPartitions().records().size());
     }
 
@@ -120,10 +121,36 @@ class ControllerPartitionDeletionReviewTest {
             }
         }
 
-        heartbeat(restored, 1000L, ready(restored, 3, 499L));
+        assertEquals(Errors.INVALID_UPDATE_VERSION, confirm(restored, 3, 499L));
         assertTrue(restored.replicationControl.maybeRemoveExpiredDrainingPartitions().records().isEmpty());
-        heartbeat(restored, 1000L, ready(restored, 3, 500L));
+        assertEquals(Errors.NONE, confirm(restored, 3, 500L));
         assertEquals(1, restored.replicationControl.maybeRemoveExpiredDrainingPartitions().records().size());
+    }
+
+    @Test
+    void testConfirmationSurvivesSnapshotButNotAnEpochChange() {
+        ctx.replicationControl.replay(drain(3, false), 100L);
+        assertEquals(Errors.NONE, confirm(ctx, 3, 100L));
+        int confirmedPartitionEpoch = ctx.replicationControl.getPartition(topicId, 3).partitionEpoch;
+        TopicImage image = new TopicImage(NAME, topicId, Map.of(
+            0, ctx.replicationControl.getPartition(topicId, 0),
+            1, ctx.replicationControl.getPartition(topicId, 1),
+            2, ctx.replicationControl.getPartition(topicId, 2),
+            3, ctx.replicationControl.getPartition(topicId, 3)), Map.of(3, 1L), 0, Set.of(), 0,
+            Map.of(3, confirmedPartitionEpoch));
+        assertTrue(image.isDrainConfirmed(3));
+        RecordListWriter writer = new RecordListWriter();
+        image.write(writer, new ImageWriterOptions.Builder(MetadataVersion.IBP_4_4_IV2).build());
+        ReplicationControlTestContext restored = new ReplicationControlTestContext.Builder().build();
+        restored.registerBrokers(0, 1, 2);
+        restored.unfenceBrokers(0, 1, 2);
+        restored.replay(writer.records());
+
+        // A controller that loads the snapshot needs no new confirmation from the leader.
+        assertEquals(1, restored.replicationControl.maybeRemoveExpiredDrainingPartitions().records().size());
+        restored.replicationControl.replay(new PartitionChangeRecord().setTopicId(topicId).setPartitionId(3)
+            .setIsr(List.of(0)));
+        assertTrue(restored.replicationControl.maybeRemoveExpiredDrainingPartitions().records().isEmpty());
     }
 
     @Test

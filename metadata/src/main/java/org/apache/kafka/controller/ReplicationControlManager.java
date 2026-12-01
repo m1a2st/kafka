@@ -53,7 +53,8 @@ import org.apache.kafka.common.message.AlterPartitionResponseData;
 import org.apache.kafka.common.message.AssignReplicasToDirsRequestData;
 import org.apache.kafka.common.message.AssignReplicasToDirsResponseData;
 import org.apache.kafka.common.message.BrokerHeartbeatRequestData;
-import org.apache.kafka.common.message.BrokerHeartbeatRequestData.PartitionDrainStatus;
+import org.apache.kafka.common.message.ConfirmPartitionDrainRequestData;
+import org.apache.kafka.common.message.ConfirmPartitionDrainResponseData;
 import org.apache.kafka.common.message.CreatePartitionsRequestData.CreatePartitionsTopic;
 import org.apache.kafka.common.message.CreatePartitionsResponseData.CreatePartitionsTopicResult;
 import org.apache.kafka.common.message.CreateTopicsRequestData;
@@ -413,12 +414,14 @@ public class ReplicationControlManager {
     private final TimelineHashMap<TopicIdPartition, Long> partitionDrainOffsets;
     private final TimelineHashSet<TopicIdPartition> forcedDrainingPartitions;
 
-    // Readiness is deliberately soft state: every controller activation needs fresh leader reports.
-    private record ReportedPartitionDrainStatus(int brokerId, long brokerEpoch, PartitionDrainStatus status) { }
 
-    private final Map<TopicIdPartition, ReportedPartitionDrainStatus> partitionDrainReports = new HashMap<>();
+    /**
+     * The partition epoch at which the leader of a draining partition confirmed that removal is safe.
+     * A confirmation only applies while the partition is still at that epoch.
+     */
+    private final TimelineHashMap<TopicIdPartition, Integer> partitionDrainConfirmations;
+
     private final Map<TopicIdPartition, String> partitionDrainBlockers = new HashMap<>();
-    private BrokerHeartbeatManager partitionDrainHeartbeatManager;
 
     /**
      * A ClusterDescriber which supplies cluster information to our ReplicaPlacer.
@@ -458,6 +461,7 @@ public class ReplicationControlManager {
         this.drainingPartitions = new TimelineHashMap<>(snapshotRegistry, 0);
         this.partitionDrainOffsets = new TimelineHashMap<>(snapshotRegistry, 0);
         this.forcedDrainingPartitions = new TimelineHashSet<>(snapshotRegistry, 0);
+        this.partitionDrainConfirmations = new TimelineHashMap<>(snapshotRegistry, 0);
     }
 
     public void replay(TopicRecord record) {
@@ -560,7 +564,6 @@ public class ReplicationControlManager {
         updateReassigningTopicsIfNeeded(record.topicId(), record.partitionId(),
                 isReassignmentInProgress(prevPartitionInfo), isReassignmentInProgress(newPartitionInfo));
         topicInfo.parts.put(record.partitionId(), newPartitionInfo);
-        partitionDrainReports.remove(new TopicIdPartition(record.topicId(), record.partitionId()));
         updatePartitionInfo(record.topicId(), record.partitionId(), prevPartitionInfo, newPartitionInfo);
         updatePartitionDirectories(record.topicId(), record.partitionId(), prevPartitionInfo.directories, newPartitionInfo.directories);
         String topicPart = topicInfo.name + "-" + record.partitionId() + " with topic ID " +
@@ -1231,38 +1234,41 @@ public class ReplicationControlManager {
                 " for partition draining.");
         }
         TopicIdPartition tp = new TopicIdPartition(record.topicId(), record.partitionId());
+        Long previousDrainOffset = partitionDrainOffsets.get(tp);
         clearPartitionDrain(tp);
         if (record.deadlineMs() >= 0) {
             drainingPartitions.put(tp, record.deadlineMs());
-            partitionDrainOffsets.put(tp, offset);
             if (record.force()) {
                 forcedDrainingPartitions.add(tp);
             }
+            if (record.confirmedPartitionEpoch() >= 0) {
+                partitionDrainConfirmations.put(tp, record.confirmedPartitionEpoch());
+            }
+            // A confirmation continues the drain that it confirms, so that drain keeps its starting offset.
+            if (record.confirmedPartitionEpoch() >= 0 && previousDrainOffset != null) {
+                partitionDrainOffsets.put(tp, previousDrainOffset);
+            } else {
+                partitionDrainOffsets.put(tp, offset);
+            }
         }
-        log.info("Replayed PartitionDrainingRecord for topic {} partition {} with deadline {} and force={}.",
-            topicInfo.name, record.partitionId(), record.deadlineMs(), record.force());
+        log.info("Replayed PartitionDrainingRecord for topic {} partition {} with deadline {}, force={} and " +
+            "confirmedPartitionEpoch={}.", topicInfo.name, record.partitionId(), record.deadlineMs(), record.force(),
+            record.confirmedPartitionEpoch());
+    }
+
+    /**
+     * Forget which blockers have been logged, so that a newly active controller reports them again.
+     */
+    void clearPartitionDrainBlockers() {
+        partitionDrainBlockers.clear();
     }
 
     private void clearPartitionDrain(TopicIdPartition tp) {
         drainingPartitions.remove(tp);
         partitionDrainOffsets.remove(tp);
         forcedDrainingPartitions.remove(tp);
-        partitionDrainReports.remove(tp);
+        partitionDrainConfirmations.remove(tp);
         partitionDrainBlockers.remove(tp);
-    }
-
-    void clearPartitionDrainReadiness() {
-        partitionDrainReports.clear();
-        partitionDrainBlockers.clear();
-        partitionDrainHeartbeatManager = null;
-    }
-
-    private void refreshPartitionDrainHeartbeatManager() {
-        BrokerHeartbeatManager heartbeatManager = clusterControl.heartbeatManager();
-        if (partitionDrainHeartbeatManager != heartbeatManager) {
-            clearPartitionDrainReadiness();
-            partitionDrainHeartbeatManager = heartbeatManager;
-        }
     }
 
     public void replay(RemovePartitionRecord record) {
@@ -2000,38 +2006,12 @@ public class ReplicationControlManager {
         if (featureControl.metadataVersionOrThrow().isCordonedLogDirsSupported()) {
             handleDirectoriesCordoned(brokerId, brokerEpoch, request.cordonedLogDirs(), records);
         }
-        updatePartitionDrainReports(request, states.next());
         boolean isCaughtUp = request.currentMetadataOffset() >= registerBrokerRecordOffset;
         BrokerHeartbeatReply reply = new BrokerHeartbeatReply(isCaughtUp,
                 states.next().fenced(),
                 states.next().inControlledShutdown(),
                 states.next().shouldShutDown());
         return ControllerResult.of(records, reply);
-    }
-
-    private void updatePartitionDrainReports(BrokerHeartbeatRequestData request, BrokerControlState state) {
-        refreshPartitionDrainHeartbeatManager();
-        int brokerId = request.brokerId();
-        // Each heartbeat is a complete report. Omission must revoke a previously ready status.
-        partitionDrainReports.entrySet().removeIf(entry -> entry.getValue().brokerId() == brokerId);
-        if (state.fenced() || state.inControlledShutdown()) {
-            return;
-        }
-        Set<TopicIdPartition> seen = new HashSet<>();
-        for (PartitionDrainStatus status : request.drainingPartitions()) {
-            TopicIdPartition tp = new TopicIdPartition(status.topicId(), status.partitionId());
-            if (!seen.add(tp)) {
-                partitionDrainReports.remove(tp);
-                continue;
-            }
-            PartitionRegistration partition = getPartition(status.topicId(), status.partitionId());
-            if (matchesPartitionDrainLeader(partition, status, brokerId) && drainingPartitions.containsKey(tp) &&
-                    status.metadataOffset() >= partitionDrainOffsets.get(tp) &&
-                    status.metadataOffset() <= request.currentMetadataOffset()) {
-                partitionDrainReports.put(tp, new ReportedPartitionDrainStatus(
-                    brokerId, request.brokerEpoch(), status.duplicate()));
-            }
-        }
     }
 
     /**
@@ -2044,8 +2024,6 @@ public class ReplicationControlManager {
     void processExpiredBrokerHeartbeat(BrokerHeartbeatRequestData request) {
         int brokerId = request.brokerId();
         clusterControl.checkBrokerEpoch(brokerId, request.brokerEpoch());
-        // An expired heartbeat may keep the broker session alive, but cannot renew deletion readiness.
-        partitionDrainReports.entrySet().removeIf(entry -> entry.getValue().brokerId() == brokerId);
         clusterControl.heartbeatManager().touch(brokerId,
                 clusterControl.brokerRegistrations().get(brokerId).fenced(),
                 request.currentMetadataOffset());
@@ -2207,38 +2185,98 @@ public class ReplicationControlManager {
             partition.leaderEpoch);
     }
 
-    private static boolean matchesPartitionDrainLeader(
-        PartitionRegistration partition, PartitionDrainStatus status, int brokerId
-    ) {
-        return partition != null && partition.leader == brokerId &&
-            partition.leaderEpoch == status.leaderEpoch() && partition.partitionEpoch == status.partitionEpoch();
-    }
-
     private String partitionDrainBlocker(TopicIdPartition tp) {
         PartitionRegistration partition = getPartition(tp.topicId(), tp.partitionId());
-        ReportedPartitionDrainStatus report = partitionDrainReports.get(tp);
-        if (partition == null || partition.leader == NO_LEADER || report == null) {
-            return "awaiting transaction-safety confirmation from the current leader";
+        if (partition == null || partition.leader == NO_LEADER) {
+            return "the partition has no leader to confirm transaction safety";
         }
-        BrokerRegistration broker = clusterControl.registration(report.brokerId());
-        PartitionDrainStatus status = report.status();
-        if (broker == null || broker.epoch() != report.brokerEpoch() ||
-                !clusterControl.isActive(report.brokerId()) ||
-                !clusterControl.heartbeatManager().hasValidSession(report.brokerId(), report.brokerEpoch())) {
-            return "awaiting fresh transaction-safety confirmation from the current leader";
-        }
-        if (!matchesPartitionDrainLeader(partition, status, report.brokerId()) ||
-                status.metadataOffset() < partitionDrainOffsets.get(tp)) {
-            return "awaiting fresh transaction-safety confirmation from the current leader";
-        }
-        if (!status.ready()) {
-            return status.blockedReason().isEmpty() ? "leader has not confirmed transaction safety" : status.blockedReason();
+        Integer confirmedPartitionEpoch = partitionDrainConfirmations.get(tp);
+        if (confirmedPartitionEpoch == null || confirmedPartitionEpoch != partition.partitionEpoch) {
+            return "awaiting transaction-safety confirmation from leader " + partition.leader +
+                " at partition epoch " + partition.partitionEpoch;
         }
         return null;
     }
 
+    /**
+     * Handle a leader's confirmation that draining partitions are safe to remove. The confirmation is written to
+     * the metadata log, so it survives controller failover, and it applies only to the partition epoch at which
+     * the leader evaluated the partition.
+     */
+    ControllerResult<ConfirmPartitionDrainResponseData> confirmPartitionDrain(ConfirmPartitionDrainRequestData request) {
+        int brokerId = request.brokerId();
+        clusterControl.checkBrokerEpoch(brokerId, request.brokerEpoch());
+        List<ApiMessageAndVersion> records = new ArrayList<>();
+        ConfirmPartitionDrainResponseData response = new ConfirmPartitionDrainResponseData();
+        Set<TopicIdPartition> newlyConfirmed = new HashSet<>();
+        for (ConfirmPartitionDrainRequestData.TopicData topicData : request.topics()) {
+            TopicControlInfo topic = topics.get(topicData.topicId());
+            ConfirmPartitionDrainResponseData.TopicData responseTopic =
+                new ConfirmPartitionDrainResponseData.TopicData().setTopicId(topicData.topicId());
+            response.topics().add(responseTopic);
+            for (ConfirmPartitionDrainRequestData.PartitionData partitionData : topicData.partitions()) {
+                Errors error = topic == null ? UNKNOWN_TOPIC_ID :
+                    validatePartitionDrainConfirmation(brokerId, topic, partitionData);
+                TopicIdPartition tp = new TopicIdPartition(topicData.topicId(), partitionData.partitionIndex());
+                Integer confirmedPartitionEpoch = partitionDrainConfirmations.get(tp);
+                if (error == NONE && newlyConfirmed.add(tp) &&
+                        (confirmedPartitionEpoch == null || confirmedPartitionEpoch != partitionData.partitionEpoch())) {
+                    records.add(new ApiMessageAndVersion(new PartitionDrainingRecord().
+                        setTopicId(tp.topicId()).
+                        setPartitionId(tp.partitionId()).
+                        setDeadlineMs(drainingPartitions.get(tp)).
+                        setForce(forcedDrainingPartitions.contains(tp)).
+                        setConfirmedPartitionEpoch(partitionData.partitionEpoch()), (short) 0));
+                }
+                responseTopic.partitions().add(new ConfirmPartitionDrainResponseData.PartitionData().
+                    setPartitionIndex(partitionData.partitionIndex()).
+                    setErrorCode(error.code()));
+            }
+        }
+        return ControllerResult.of(records, response);
+    }
+
+    private Errors validatePartitionDrainConfirmation(
+        int brokerId,
+        TopicControlInfo topic,
+        ConfirmPartitionDrainRequestData.PartitionData partitionData
+    ) {
+        int partitionId = partitionData.partitionIndex();
+        PartitionRegistration partition = topic.parts.get(partitionId);
+        if (partition == null) {
+            return UNKNOWN_TOPIC_OR_PARTITION;
+        }
+        // As with AlterPartition, a leader that is ahead of this controller should look for the active controller.
+        if (partitionData.leaderEpoch() > partition.leaderEpoch ||
+                partitionData.partitionEpoch() > partition.partitionEpoch) {
+            return NOT_CONTROLLER;
+        }
+        if (partitionData.leaderEpoch() < partition.leaderEpoch) {
+            return FENCED_LEADER_EPOCH;
+        }
+        if (brokerId != partition.leader) {
+            return INVALID_REQUEST;
+        }
+        if (partitionData.partitionEpoch() < partition.partitionEpoch) {
+            return INVALID_UPDATE_VERSION;
+        }
+        TopicIdPartition tp = new TopicIdPartition(topic.id, partitionId);
+        if (!drainingPartitions.containsKey(tp)) {
+            log.info("Rejecting drain confirmation from broker {} for {}-{} because the partition is not draining.",
+                brokerId, topic.name, partitionId);
+            return INVALID_REQUEST;
+        }
+        if (partitionData.metadataOffset() < partitionDrainOffsets.get(tp)) {
+            // The leader evaluated the partition before it had applied the record that started this drain.
+            log.info("Rejecting drain confirmation from broker {} for {}-{} because it was evaluated at metadata " +
+                "offset {}, before the drain started at offset {}.", brokerId, topic.name, partitionId,
+                partitionData.metadataOffset(), partitionDrainOffsets.get(tp));
+            return INVALID_UPDATE_VERSION;
+        }
+        return NONE;
+    }
+
     ControllerResult<Boolean> maybeRemoveExpiredDrainingPartitions() {
-        refreshPartitionDrainHeartbeatManager();
         long nowMs = System.currentTimeMillis();
         List<ApiMessageAndVersion> records = new ArrayList<>();
         Map<Uuid, List<Integer>> drainingByTopic = new HashMap<>();

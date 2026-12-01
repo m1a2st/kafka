@@ -433,6 +433,15 @@ class ControllerApisTest {
   }
 
   @Test
+  def testUnauthorizedHandleConfirmPartitionDrain(): Unit = {
+    assertThrows(classOf[ClusterAuthorizationException], () => {
+      controllerApis = createControllerApis(Some(createDenyAllAuthorizer()), new MockController.Builder().build())
+      controllerApis.handleConfirmPartitionDrain(buildRequest(new ConfirmPartitionDrainRequest.Builder(
+        new ConfirmPartitionDrainRequestData()).build(0)))
+    })
+  }
+
+  @Test
   def testUnauthorizedHandleBrokerHeartBeatRequest(): Unit = {
     assertThrows(classOf[ClusterAuthorizationException], () => {
       controllerApis = createControllerApis(Some(createDenyAllAuthorizer()), new MockController.Builder().build())
