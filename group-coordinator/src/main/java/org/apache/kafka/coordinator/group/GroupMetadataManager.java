@@ -9442,6 +9442,47 @@ public class GroupMetadataManager {
         return records;
     }
 
+    /**
+     * Drops the share initialization state of partition IDs that were removed and created again, so
+     * that the new incarnations are initialized from scratch instead of inheriting the old state.
+     *
+     * @param topicId      The topic ID.
+     * @param partitionIds The recreated partition IDs.
+     * @return Records to persist and replay before changing the initialization state.
+     */
+    public List<CoordinatorRecord> cleanupRecreatedShareGroupPartitions(Uuid topicId, Set<Integer> partitionIds) {
+        List<CoordinatorRecord> records = new ArrayList<>();
+        shareGroupStatePartitionMetadata.forEach((groupId, metadata) -> {
+            Map<Uuid, InitMapValue> initializing = withoutSharePartitions(metadata.initializingTopics(), topicId, partitionIds);
+            Map<Uuid, InitMapValue> initialized = withoutSharePartitions(metadata.initializedTopics(), topicId, partitionIds);
+            if (!initializing.equals(metadata.initializingTopics()) || !initialized.equals(metadata.initializedTopics())) {
+                records.add(newShareGroupStatePartitionMetadataRecord(groupId, initializing, initialized,
+                    attachTopicName(metadata.deletingTopics())));
+            }
+        });
+        return records;
+    }
+
+    private static Map<Uuid, InitMapValue> withoutSharePartitions(
+        Map<Uuid, InitMapValue> topics,
+        Uuid topicId,
+        Set<Integer> partitionIds
+    ) {
+        InitMapValue value = topics.get(topicId);
+        if (value == null || Collections.disjoint(value.partitions(), partitionIds)) {
+            return topics;
+        }
+        Map<Uuid, InitMapValue> retained = new HashMap<>(topics);
+        Set<Integer> partitions = new HashSet<>(value.partitions());
+        partitions.removeAll(partitionIds);
+        if (partitions.isEmpty()) {
+            retained.remove(topicId);
+        } else {
+            retained.put(topicId, new InitMapValue(value.name(), partitions, value.timestamp()));
+        }
+        return retained;
+    }
+
     private Map<Uuid, InitMapValue> withoutDeletedSharePartitions(Map<Uuid, InitMapValue> topics) {
         Map<Uuid, InitMapValue> retained = new HashMap<>();
         topics.forEach((topicId, value) -> {

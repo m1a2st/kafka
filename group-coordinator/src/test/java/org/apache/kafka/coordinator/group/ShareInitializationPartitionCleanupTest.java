@@ -70,6 +70,22 @@ class ShareInitializationPartitionCleanupTest {
     }
 
     @Test
+    void recreationDropsOnlyTheRecreatedIdsFromBothInitializationSets() {
+        GroupMetadataManagerTestContext context = context();
+
+        // The partition was removed and created again without ever being observed as absent.
+        List<CoordinatorRecord> records = context.groupMetadataManager.cleanupRecreatedShareGroupPartitions(TOPIC_ID, Set.of(2));
+
+        assertEquals(List.of(stateRecord(Set.of(1), Set.of(0))), records);
+        records.forEach(context::replay);
+        assertEquals(Map.of(TOPIC_ID, Set.of(0)), context.groupMetadataManager.initializedShareGroupPartitions(GROUP));
+        var state = context.groupMetadataManager.shareGroupStatePartitionMetadata().get(GROUP);
+        assertEquals(Set.of(1), state.initializingTopics().get(TOPIC_ID).partitions());
+        assertEquals(Set.of(OTHER_ID), state.deletingTopics());
+        assertTrue(context.groupMetadataManager.cleanupRecreatedShareGroupPartitions(TOPIC_ID, Set.of(2)).isEmpty());
+    }
+
+    @Test
     void rollbackLeavesInitializationCleanupEligibleForRetry() {
         GroupMetadataManagerTestContext context = context();
         update(context, removedDelta());

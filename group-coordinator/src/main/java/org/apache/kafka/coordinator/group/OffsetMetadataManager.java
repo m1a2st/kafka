@@ -668,7 +668,7 @@ public class OffsetMetadataManager {
                         partition,
                         currentTimeMs,
                         expireTimestampMs
-                    );
+                    ).withPartitionStartLeaderEpoch(partitionStartLeaderEpoch(topic.name(), partition.partitionIndex()));
 
                     records.add(GroupCoordinatorRecordHelpers.newOffsetCommitRecord(
                         request.groupId(),
@@ -746,7 +746,7 @@ public class OffsetMetadataManager {
                         topic.topicId(),
                         partition,
                         currentTimeMs
-                    );
+                    ).withPartitionStartLeaderEpoch(partitionStartLeaderEpoch(topic.name(), partition.partitionIndex()));
 
                     records.add(GroupCoordinatorRecordHelpers.newOffsetCommitRecord(
                         request.groupId(),
@@ -934,6 +934,7 @@ public class OffsetMetadataManager {
                 null : groupOffsets.get(topic.name(), lastCommittedOffset);
             final TimelineHashMap<Integer, TimelineHashSet<Long>> openTransactionsByPartition =
                 (requireStable && openTransactionsByTopic != null) ? openTransactionsByTopic.get(topic.name(), lastCommittedOffset) : null;
+            final Optional<CoordinatorMetadataImage.TopicMetadata> topicMetadata = metadataImage.topicMetadata(topic.name());
 
             topic.partitionIndexes().forEach(partitionIndex -> {
                 final OffsetAndMetadata offsetAndMetadata = topicOffsets == null ?
@@ -948,7 +949,7 @@ public class OffsetMetadataManager {
                         .setCommittedOffset(INVALID_OFFSET)
                         .setCommittedLeaderEpoch(-1)
                         .setMetadata(""));
-                } else if (isOffsetInvalid(offsetAndMetadata, topic.topicId())) {
+                } else if (isOffsetInvalid(offsetAndMetadata, topic.topicId(), topicMetadata, partitionIndex)) {
                     topicResponse.partitions().add(new OffsetFetchResponseData.OffsetFetchResponsePartitions()
                         .setPartitionIndex(partitionIndex)
                         .setCommittedOffset(INVALID_OFFSET)
@@ -969,12 +970,55 @@ public class OffsetMetadataManager {
             .setTopics(topicResponses);
     }
 
-    private static boolean isOffsetInvalid(OffsetAndMetadata offsetAndMetadata, Uuid expectedTopicId) {
-        return offsetAndMetadata == null || isMismatchedTopicId(offsetAndMetadata.topicId, expectedTopicId);
+    private static boolean isOffsetInvalid(
+        OffsetAndMetadata offsetAndMetadata,
+        Uuid expectedTopicId,
+        Optional<CoordinatorMetadataImage.TopicMetadata> topicMetadata,
+        int partition
+    ) {
+        return offsetAndMetadata == null ||
+            isMismatchedTopicId(offsetAndMetadata.topicId, expectedTopicId) ||
+            // The offset awaits cleanup and does not apply to the recreated partition.
+            isFromRemovedIncarnation(topicMetadata, partition, offsetAndMetadata);
     }
 
     private static boolean isMismatchedTopicId(Uuid actual, Uuid expected) {
         return !actual.equals(Uuid.ZERO_UUID) && !expected.equals(Uuid.ZERO_UUID) && !actual.equals(expected);
+    }
+
+    private int partitionStartLeaderEpoch(String topicName, int partition) {
+        return metadataImage.topicMetadata(topicName)
+            .map(topic -> topic.partitionStartLeaderEpoch(partition))
+            .orElse(0);
+    }
+
+    /**
+     * Whether the offset was committed for an incarnation of the partition ID that has since been
+     * removed, the ID having been created again as a new and initially empty partition.
+     */
+    private static boolean isFromRemovedIncarnation(
+        Optional<CoordinatorMetadataImage.TopicMetadata> topicMetadata,
+        int partition,
+        OffsetAndMetadata offsetAndMetadata
+    ) {
+        return topicMetadata.isPresent() &&
+            !isMismatchedTopicId(offsetAndMetadata.topicId, topicMetadata.get().id()) &&
+            isFromRemovedIncarnation(offsetAndMetadata, topicMetadata.get().partitionStartLeaderEpoch(partition));
+    }
+
+    // Visible for testing.
+    static boolean isFromRemovedIncarnation(OffsetAndMetadata offsetAndMetadata, int startLeaderEpoch) {
+        if (startLeaderEpoch <= 0 || offsetAndMetadata.partitionStartLeaderEpoch >= startLeaderEpoch) {
+            return false;
+        }
+        // Records carrying an expiration timestamp use a legacy version that cannot store the
+        // incarnation, so they are left to expire on their own.
+        if (offsetAndMetadata.expireTimestampMs.isPresent()) {
+            return false;
+        }
+        // The metadata image may lag behind a client committing for the current incarnation; a
+        // committed leader epoch of that incarnation still identifies the offset as current.
+        return offsetAndMetadata.leaderEpoch.isEmpty() || offsetAndMetadata.leaderEpoch.getAsInt() < startLeaderEpoch;
     }
 
     /**
@@ -1022,10 +1066,16 @@ public class OffsetMetadataManager {
                         .setTopicId(Uuid.ZERO_UUID)
                         .setName(topic);
                 topicResponses.add(topicResponse);
+                final Optional<CoordinatorMetadataImage.TopicMetadata> topicMetadata = metadataImage.topicMetadata(topic);
 
                 topicOffsets.entrySet(lastCommittedOffset).forEach(partitionEntry -> {
                     final int partition = partitionEntry.getKey();
                     final OffsetAndMetadata offsetAndMetadata = partitionEntry.getValue();
+
+                    if (isFromRemovedIncarnation(topicMetadata, partition, offsetAndMetadata)) {
+                        // The offset awaits cleanup and does not apply to the recreated partition.
+                        return;
+                    }
 
                     if (requireStable &&
                         openTransactionsByPartition != null &&
@@ -1197,7 +1247,8 @@ public class OffsetMetadataManager {
     }
 
     /**
-     * Generate tombstones for offsets belonging to physically removed partitions. This also scans
+     * Generate tombstones for offsets belonging to physically removed partitions, including offsets
+     * committed for a removed incarnation of a partition ID that has since been recreated. This also scans
      * pending transactions, which may be the only offsets stored for a group. Missing topics and
      * partition IDs that have never existed retain their established offset retention behavior.
      *
@@ -1208,7 +1259,9 @@ public class OffsetMetadataManager {
         Consumer<Offsets> delete = offsetsToClean -> offsetsToClean.offsetsByGroup.forEach((groupId, topicOffsets) ->
             topicOffsets.forEach((topicName, partitionOffsets) -> metadataImage.topicMetadata(topicName).ifPresent(topic ->
                 partitionOffsets.forEach((partition, offset) -> {
-                    if (topic.isPartitionDeleted(partition) && !isMismatchedTopicId(offset.topicId, topic.id())) {
+                    boolean removed = topic.isPartitionDeleted(partition) ||
+                        isFromRemovedIncarnation(offset, topic.partitionStartLeaderEpoch(partition));
+                    if (removed && !isMismatchedTopicId(offset.topicId, topic.id())) {
                         records.add(GroupCoordinatorRecordHelpers.newOffsetCommitTombstoneRecord(groupId, topicName, partition));
                     }
                 })

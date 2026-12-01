@@ -17,7 +17,11 @@
 package org.apache.kafka.coordinator.group;
 
 import org.apache.kafka.common.Uuid;
+import org.apache.kafka.common.message.OffsetCommitRequestData;
+import org.apache.kafka.common.message.OffsetFetchRequestData;
+import org.apache.kafka.common.message.OffsetFetchResponseData;
 import org.apache.kafka.common.metadata.PartitionDrainingRecord;
+import org.apache.kafka.common.metadata.PartitionRecord;
 import org.apache.kafka.common.metadata.RemovePartitionRecord;
 import org.apache.kafka.common.record.internal.RecordBatch;
 import org.apache.kafka.common.requests.TransactionResult;
@@ -36,6 +40,8 @@ import org.junit.jupiter.params.provider.EnumSource;
 
 import java.util.HashSet;
 import java.util.List;
+import java.util.OptionalInt;
+import java.util.OptionalLong;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -216,6 +222,85 @@ class OffsetPartitionDeletionReviewTest {
 
         assertFalse(context.hasOffset(GROUP, TOPIC, 2));
         assertEquals(10L, context.offsetMetadataManager.offset(GROUP, TOPIC, 1).committedOffset);
+    }
+
+    @Test
+    void offsetsOfARemovedIncarnationAreHiddenAndCleanedAfterTheIdIsRecreated() {
+        OffsetMetadataManagerTestContext context = new OffsetMetadataManagerTestContext.Builder().build();
+        context.commitOffset(GROUP, TOPIC, 2, 20L, 0);
+        context.commitOffset(GROUP, TOPIC, 0, 10L, 0);
+        context.commitOffset(43L, "pending-only", TOPIC, 2, 300L, 0, 0L);
+        // The coordinator never observed partition 2 as absent: it was removed and created again.
+        context.offsetMetadataManager.onMetadataUpdate(recreatedImage());
+
+        // Until the tombstone is written, the offset of the old incarnation is not served for the new one.
+        List<OffsetFetchResponseData.OffsetFetchResponseTopics> fetched = context.fetchOffsets(GROUP, List.of(
+            new OffsetFetchRequestData.OffsetFetchRequestTopics().setName(TOPIC).setPartitionIndexes(List.of(0, 2))), Long.MAX_VALUE);
+        assertEquals(10L, fetched.get(0).partitions().get(0).committedOffset());
+        assertEquals(-1L, fetched.get(0).partitions().get(1).committedOffset());
+        assertEquals(List.of(0), context.fetchAllOffsets(GROUP, Long.MAX_VALUE).get(0).partitions().stream()
+            .map(OffsetFetchResponseData.OffsetFetchResponsePartitions::partitionIndex).toList());
+
+        List<CoordinatorRecord> records = context.offsetMetadataManager.cleanupDeletedPartitions();
+        assertEquals(Set.of(tombstone(GROUP), tombstone("pending-only")), new HashSet<>(records));
+        records.forEach(context::replay);
+
+        assertFalse(context.hasOffset(GROUP, TOPIC, 2));
+        assertNull(context.offsetMetadataManager.pendingTransactionalOffset(43L, "pending-only", TOPIC, 2));
+        assertEquals(10L, context.offsetMetadataManager.offset(GROUP, TOPIC, 0).committedOffset);
+        assertTrue(context.offsetMetadataManager.cleanupDeletedPartitions().isEmpty());
+    }
+
+    @Test
+    void offsetsCommittedForTheRecreatedIncarnationAreKept() {
+        OffsetMetadataManagerTestContext context = new OffsetMetadataManagerTestContext.Builder().build();
+        context.offsetMetadataManager.onMetadataUpdate(recreatedImage());
+
+        // A commit without a leader epoch is attributed to the incarnation current at commit time.
+        context.commitOffset(new OffsetCommitRequestData().setGroupId(GROUP).setTopics(List.of(
+            new OffsetCommitRequestData.OffsetCommitRequestTopic().setName(TOPIC).setPartitions(List.of(
+                new OffsetCommitRequestData.OffsetCommitRequestPartition().setPartitionIndex(2).setCommittedOffset(3L),
+                new OffsetCommitRequestData.OffsetCommitRequestPartition().setPartitionIndex(0).setCommittedOffset(7L))))));
+
+        assertEquals(RECREATED_START_LEADER_EPOCH, context.offsetMetadataManager.offset(GROUP, TOPIC, 2).partitionStartLeaderEpoch);
+        assertEquals(0, context.offsetMetadataManager.offset(GROUP, TOPIC, 0).partitionStartLeaderEpoch);
+        assertTrue(context.offsetMetadataManager.cleanupDeletedPartitions().isEmpty());
+        assertEquals(3L, context.fetchOffsets(GROUP, List.of(
+            new OffsetFetchRequestData.OffsetFetchRequestTopics().setName(TOPIC).setPartitionIndexes(List.of(2))), Long.MAX_VALUE)
+            .get(0).partitions().get(0).committedOffset());
+    }
+
+    @Test
+    void anOffsetIsAttributedToARemovedIncarnationOnlyOnPositiveEvidence() {
+        OffsetAndMetadata unstamped = offset(OptionalInt.empty(), OptionalLong.empty(), 0);
+        assertTrue(OffsetMetadataManager.isFromRemovedIncarnation(unstamped, RECREATED_START_LEADER_EPOCH));
+        assertFalse(OffsetMetadataManager.isFromRemovedIncarnation(unstamped, 0),
+            "A partition ID that was never recreated has a single incarnation");
+        assertFalse(OffsetMetadataManager.isFromRemovedIncarnation(
+            offset(OptionalInt.empty(), OptionalLong.empty(), RECREATED_START_LEADER_EPOCH), RECREATED_START_LEADER_EPOCH));
+        assertTrue(OffsetMetadataManager.isFromRemovedIncarnation(
+            offset(OptionalInt.of(RECREATED_START_LEADER_EPOCH - 1), OptionalLong.empty(), 0), RECREATED_START_LEADER_EPOCH));
+        assertFalse(OffsetMetadataManager.isFromRemovedIncarnation(
+            offset(OptionalInt.of(RECREATED_START_LEADER_EPOCH), OptionalLong.empty(), 0), RECREATED_START_LEADER_EPOCH),
+            "A committed leader epoch of the current incarnation identifies the offset even if the image lagged");
+        assertFalse(OffsetMetadataManager.isFromRemovedIncarnation(
+            offset(OptionalInt.empty(), OptionalLong.of(1000L), 0), RECREATED_START_LEADER_EPOCH),
+            "Legacy records with an expiration timestamp cannot store the incarnation and expire on their own");
+    }
+
+    private static OffsetAndMetadata offset(OptionalInt leaderEpoch, OptionalLong expireTimestampMs, int partitionStartLeaderEpoch) {
+        return new OffsetAndMetadata(-1L, 20L, leaderEpoch, "", 0L, expireTimestampMs, Uuid.ZERO_UUID, partitionStartLeaderEpoch);
+    }
+
+    private static final int RECREATED_START_LEADER_EPOCH = 5;
+
+    private static CoordinatorMetadataImage recreatedImage() {
+        MetadataImage original = new MetadataImageBuilder().addTopic(TOPIC_ID, TOPIC, 3).build();
+        MetadataDelta delta = new MetadataDelta.Builder().setImage(original).build();
+        delta.replay(new RemovePartitionRecord().setTopicId(TOPIC_ID).setPartitionId(2));
+        delta.replay(new PartitionRecord().setTopicId(TOPIC_ID).setPartitionId(2).setReplicas(List.of(2, 3))
+            .setLeaderEpoch(RECREATED_START_LEADER_EPOCH).setStartLeaderEpoch(RECREATED_START_LEADER_EPOCH));
+        return new KRaftCoordinatorMetadataImage(delta.apply(MetadataProvenance.EMPTY));
     }
 
     private static CoordinatorMetadataImage removedImage() {

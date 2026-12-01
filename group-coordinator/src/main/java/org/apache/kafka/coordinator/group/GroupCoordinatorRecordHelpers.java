@@ -488,7 +488,8 @@ public class GroupCoordinatorRecordHelpers {
                     .setCommitTimestamp(offsetAndMetadata.commitTimestampMs)
                     // Version 1 has a non-empty expireTimestamp field
                     .setExpireTimestamp(offsetAndMetadata.expireTimestampMs.orElse(OffsetCommitRequest.DEFAULT_TIMESTAMP))
-                    .setTopicId(offsetAndMetadata.topicId),
+                    .setTopicId(offsetAndMetadata.topicId)
+                    .setPartitionStartLeaderEpoch(offsetAndMetadata.partitionStartLeaderEpoch),
                 version
             )
         );

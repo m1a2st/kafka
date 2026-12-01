@@ -2978,6 +2978,21 @@ public class GroupCoordinatorService implements GroupCoordinator {
                     }
                 );
             }
+            // A recreated ID never appears as absent, so the state of its removed incarnation is cleaned up here.
+            Set<Integer> recreatedPartitions = topicDelta.recreatedPartitions();
+            if (!recreatedPartitions.isEmpty()) {
+                FutureUtils.mapExceptionally(
+                    runtime.scheduleWriteAllOperation(
+                        "on-partitions-recreated",
+                        coordinator -> coordinator.onPartitionsRecreated(topicId, recreatedPartitions)
+                    ),
+                    exception -> {
+                        log.error("Could not clean up state of removed incarnations of partitions {} of topic {} due to: {}.",
+                            recreatedPartitions, topicId, exception.getMessage(), exception);
+                        return null;
+                    }
+                );
+            }
         });
     }
 
