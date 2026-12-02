@@ -22,10 +22,14 @@ import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.Uuid;
 import org.apache.kafka.common.metadata.ClearElrRecord;
 import org.apache.kafka.common.metadata.PartitionChangeRecord;
+import org.apache.kafka.common.metadata.PartitionDrainingRecord;
 import org.apache.kafka.common.metadata.PartitionRecord;
 import org.apache.kafka.common.metadata.RemovePartitionRecord;
 import org.apache.kafka.common.metadata.RemoveTopicRecord;
 import org.apache.kafka.common.metadata.TopicRecord;
+import org.apache.kafka.common.protocol.ByteBufferAccessor;
+import org.apache.kafka.common.protocol.MessageUtil;
+import org.apache.kafka.common.protocol.ObjectSerializationCache;
 import org.apache.kafka.image.writer.ImageWriterOptions;
 import org.apache.kafka.image.writer.RecordListWriter;
 import org.apache.kafka.metadata.PartitionRegistration;
@@ -202,5 +206,67 @@ class ImagePartitionDeletionReviewTest {
         assertTrue(restored.changedTopic(replacementId).removedPartitions().isEmpty());
         assertEquals(Set.of(new TopicPartition(NAME, 0), new TopicPartition(NAME, 1), new TopicPartition(NAME, 2)),
             restored.localChanges(0).deletes());
+    }
+
+    @Test
+    void testConfirmedDrainSurvivesASnapshotButNotTheNextIncarnation() {
+        TopicImage previous = topic(3, false);
+        int confirmedPartitionEpoch = previous.partitions().get(2).partitionEpoch;
+        TopicsDelta draining = new TopicsDelta(TopicsImage.EMPTY.including(previous));
+        draining.replay(new PartitionDrainingRecord().setTopicId(ID).setPartitionId(2).setDeadlineMs(1000L));
+        draining.replay(new PartitionDrainingRecord().setTopicId(ID).setPartitionId(2).setDeadlineMs(1000L)
+            .setConfirmedPartitionEpoch(confirmedPartitionEpoch));
+        TopicsImage confirmed = draining.apply();
+        assertTrue(confirmed.getTopic(ID).isDrainConfirmed(2));
+
+        // A broker or controller that starts from a snapshot sees the same confirmation.
+        TopicsDelta restored = loadSnapshot(TopicsImage.EMPTY, confirmed.getTopic(ID));
+        assertEquals(confirmed, restored.apply());
+        assertTrue(restored.apply().getTopic(ID).isDrainConfirmed(2));
+
+        // The ID is removed and created again, and the new incarnation happens to reach the confirmed epoch.
+        TopicsDelta recreating = new TopicsDelta(confirmed);
+        recreating.replay(new RemovePartitionRecord().setTopicId(ID).setPartitionId(2));
+        recreating.replay(partitionRecord(ID, 2, false).setLeaderEpoch(5).setStartLeaderEpoch(5)
+            .setPartitionEpoch(confirmedPartitionEpoch));
+        TopicImage recreated = recreating.apply().getTopic(ID);
+        assertFalse(recreated.drainingPartitions().contains(2));
+        assertTrue(recreated.drainConfirmedPartitionEpochs().isEmpty());
+
+        TopicsDelta drainingAgain = new TopicsDelta(recreating.apply());
+        drainingAgain.replay(new PartitionDrainingRecord().setTopicId(ID).setPartitionId(2).setDeadlineMs(2000L));
+        TopicImage drainingRecreated = drainingAgain.apply().getTopic(ID);
+        assertTrue(drainingRecreated.drainingPartitions().contains(2));
+        assertFalse(drainingRecreated.isDrainConfirmed(2),
+            "A confirmation of the removed incarnation must not confirm the partition that reuses its ID");
+
+        // The same holds when a single delta, such as a batch of catch-up records, spans the whole sequence.
+        TopicsDelta coalesced = new TopicsDelta(confirmed);
+        coalesced.replay(new RemovePartitionRecord().setTopicId(ID).setPartitionId(2));
+        coalesced.replay(partitionRecord(ID, 2, false).setLeaderEpoch(5).setStartLeaderEpoch(5)
+            .setPartitionEpoch(confirmedPartitionEpoch));
+        coalesced.replay(new PartitionDrainingRecord().setTopicId(ID).setPartitionId(2).setDeadlineMs(2000L));
+        assertEquals(drainingRecreated, coalesced.apply().getTopic(ID));
+        assertFalse(coalesced.apply().getTopic(ID).isDrainConfirmed(2));
+    }
+
+    @Test
+    void testDrainRecordWithoutAConfirmationReadsAsUnconfirmed() {
+        PartitionDrainingRecord unconfirmed = new PartitionDrainingRecord().setTopicId(ID).setPartitionId(2)
+            .setDeadlineMs(1000L).setForce(true);
+        PartitionDrainingRecord confirmed = unconfirmed.duplicate().setConfirmedPartitionEpoch(0);
+        ObjectSerializationCache cache = new ObjectSerializationCache();
+        // The field is tagged: a record without a confirmation is the same bytes that were written before it existed.
+        assertTrue(unconfirmed.size(cache, (short) 0) < confirmed.size(cache, (short) 0));
+
+        PartitionDrainingRecord parsedUnconfirmed = new PartitionDrainingRecord(
+            new ByteBufferAccessor(MessageUtil.toByteBufferAccessor(unconfirmed, (short) 0).buffer()), (short) 0);
+        assertEquals(-1, parsedUnconfirmed.confirmedPartitionEpoch());
+        assertEquals(unconfirmed, parsedUnconfirmed);
+        // Partition epoch zero is a real confirmation and must not be mistaken for the default.
+        PartitionDrainingRecord parsedConfirmed = new PartitionDrainingRecord(
+            new ByteBufferAccessor(MessageUtil.toByteBufferAccessor(confirmed, (short) 0).buffer()), (short) 0);
+        assertEquals(0, parsedConfirmed.confirmedPartitionEpoch());
+        assertEquals(confirmed, parsedConfirmed);
     }
 }
