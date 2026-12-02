@@ -20,6 +20,7 @@ import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
+import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.clients.producer.Producer;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.ProducerRecord;
@@ -86,6 +87,52 @@ public class DeletePartitionsTest {
             verifyRemovedPartitionsRecreatedEmpty(cluster, admin, topic, 6, 3);
             // verifyProduceToDrainingRejected also wrote one record to surviving partition 0.
             verifyConsumeCount(cluster, topic, 3, 31);
+        }
+    }
+
+    @ClusterTest(metadataVersion = MetadataVersion.IBP_4_4_IV2)
+    @Timeout(180)
+    public void testCommittedOffsetDoesNotSurvivePartitionRecreation(ClusterInstance cluster) throws Exception {
+        String topic = "offset-reuse-test";
+        TopicPartition tail = new TopicPartition(topic, 7);
+        Map<String, Object> config = Map.of(
+            ConsumerConfig.GROUP_ID_CONFIG, "offset-reuse-group",
+            ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false,
+            ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest",
+            ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class,
+            ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class
+        );
+
+        try (Admin admin = cluster.admin()) {
+            createTopicWithDrainTimeout(admin, topic, 8, 1000);
+            produceToPartitions(cluster, topic, List.of(7), 50, "old-");
+            try (Consumer<String, String> consumer = cluster.consumer(config)) {
+                consumer.assign(List.of(tail));
+                consumer.commitSync(Map.of(tail, new OffsetAndMetadata(42)));
+                assertEquals(42L, consumer.committed(Set.of(tail)).get(tail).offset());
+            }
+
+            admin.deletePartitions(Map.of(topic, 7), new DeletePartitionsOptions()).all().get();
+            // expanding while the tail is still draining would reopen its original log.
+            waitForPartitionCount(admin, topic, 7, 60000);
+            admin.createPartitions(Map.of(topic, NewPartitions.increaseTo(8))).all().get();
+            waitForPartitionCount(admin, topic, 8, 30000);
+            // offset 42 must be in range before the group resumes.
+            produceToPartitions(cluster, topic, List.of(7), 50, "new-");
+
+            try (Consumer<String, String> consumer = cluster.consumer(config)) {
+                consumer.assign(List.of(tail));
+                List<ConsumerRecord<String, String>> received = new ArrayList<>();
+                TestUtils.waitForCondition(() -> {
+                    received.addAll(consumer.poll(Duration.ofMillis(250)).records(tail));
+                    return !received.isEmpty() && received.get(received.size() - 1).offset() >= 49;
+                }, 30000, "Expected the restarted group to reach the end of the recreated partition");
+                assertEquals(50, received.size());
+                for (int i = 0; i < received.size(); i++) {
+                    assertEquals(i, received.get(i).offset());
+                    assertEquals("new-p7-msg" + i, received.get(i).value());
+                }
+            }
         }
     }
 
