@@ -21,6 +21,7 @@ import org.apache.kafka.common.message.ConfirmPartitionDrainRequestData;
 import org.apache.kafka.common.message.ConfirmPartitionDrainResponseData;
 import org.apache.kafka.common.message.DeletePartitionsRequestData;
 import org.apache.kafka.common.message.DeletePartitionsRequestData.DeletePartitionsTopic;
+import org.apache.kafka.common.protocol.ApiKeys;
 import org.apache.kafka.common.protocol.Errors;
 
 import org.junit.jupiter.api.Test;
@@ -70,5 +71,42 @@ class PartitionDrainProtocolTest {
         assertEquals(Map.of(Errors.NONE, 2, Errors.FENCED_LEADER_EPOCH, 1), response.errorCounts());
         assertEquals(Errors.STALE_BROKER_EPOCH.code(), ((ConfirmPartitionDrainResponse)
             request.getErrorResponse(0, Errors.STALE_BROKER_EPOCH.exception())).data().errorCode());
+    }
+
+    @Test
+    void testConfirmPartitionDrainIsServedOnlyByControllers() {
+        assertTrue(ApiKeys.controllerApis().contains(ApiKeys.CONFIRM_PARTITION_DRAIN));
+        // Brokers do not serve it and clients cannot send it, directly or through forwarding.
+        assertFalse(ApiKeys.brokerApis().contains(ApiKeys.CONFIRM_PARTITION_DRAIN));
+        assertFalse(ApiKeys.clientApis().contains(ApiKeys.CONFIRM_PARTITION_DRAIN));
+        assertFalse(ApiKeys.CONFIRM_PARTITION_DRAIN.forwardable);
+        assertEquals(0, ApiKeys.CONFIRM_PARTITION_DRAIN.oldestVersion());
+        assertEquals(0, ApiKeys.CONFIRM_PARTITION_DRAIN.latestVersion());
+    }
+
+    @Test
+    void testConfirmPartitionDrainErrorResponseFailsTheWholeRequest() {
+        ConfirmPartitionDrainRequestData data = new ConfirmPartitionDrainRequestData().setBrokerId(1).setBrokerEpoch(2);
+        data.topics().add(new ConfirmPartitionDrainRequestData.TopicData().setTopicId(Uuid.randomUuid()).setPartitions(List.of(
+            new ConfirmPartitionDrainRequestData.PartitionData().setPartitionIndex(3))));
+        ConfirmPartitionDrainRequest request = new ConfirmPartitionDrainRequest.Builder(data).build((short) 0);
+
+        ConfirmPartitionDrainResponse response = (ConfirmPartitionDrainResponse)
+            request.getErrorResponse(7, Errors.NOT_CONTROLLER.exception());
+
+        assertEquals(Errors.NOT_CONTROLLER.code(), response.data().errorCode());
+        assertEquals(7, response.throttleTimeMs());
+        assertTrue(response.data().topics().isEmpty());
+        assertEquals(Map.of(Errors.NOT_CONTROLLER, 1), response.errorCounts());
+        response.maybeSetThrottleTimeMs(11);
+        assertEquals(11, ConfirmPartitionDrainResponse.parse(response.serialize((short) 0), (short) 0).throttleTimeMs());
+    }
+
+    @Test
+    void testConfirmPartitionDrainRequestWithoutPartitionsRoundTrips() {
+        ConfirmPartitionDrainRequestData data = new ConfirmPartitionDrainRequestData().setBrokerId(1).setBrokerEpoch(-1L);
+        ConfirmPartitionDrainRequest request = new ConfirmPartitionDrainRequest.Builder(data).build((short) 0);
+        assertEquals(data, ConfirmPartitionDrainRequest.parse(request.serialize(), (short) 0).data());
+        assertEquals(Map.of(Errors.NONE, 1), new ConfirmPartitionDrainResponse(new ConfirmPartitionDrainResponseData()).errorCounts());
     }
 }

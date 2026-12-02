@@ -442,6 +442,56 @@ class ControllerApisTest {
   }
 
   @Test
+  def testConfirmPartitionDrainIsPassedToTheControllerAndAnswered(): Unit = {
+    val topicId = Uuid.randomUuid()
+    val requestData = new ConfirmPartitionDrainRequestData().setBrokerId(3).setBrokerEpoch(77L)
+    requestData.topics().add(new ConfirmPartitionDrainRequestData.TopicData().setTopicId(topicId).setPartitions(
+      util.List.of(new ConfirmPartitionDrainRequestData.PartitionData().setPartitionIndex(4).setLeaderEpoch(5)
+        .setPartitionEpoch(9).setMetadataOffset(1000L))))
+    val reply = new ConfirmPartitionDrainResponseData()
+    reply.topics().add(new ConfirmPartitionDrainResponseData.TopicData().setTopicId(topicId).setPartitions(
+      util.List.of(new ConfirmPartitionDrainResponseData.PartitionData().setPartitionIndex(4)
+        .setErrorCode(Errors.INVALID_UPDATE_VERSION.code()))))
+    val controller = mock(classOf[Controller])
+    when(controller.confirmPartitionDrain(any(), ArgumentMatchers.eq(requestData)))
+      .thenReturn(CompletableFuture.completedFuture(reply))
+    controllerApis = createControllerApis(None, controller)
+
+    val request = buildRequest(new ConfirmPartitionDrainRequest.Builder(requestData).build(0))
+    // Going through handle() also covers the dispatch on the API key.
+    controllerApis.handle(request, RequestLocal.noCaching)
+
+    val capturedResponse: ArgumentCaptor[AbstractResponse] = ArgumentCaptor.forClass(classOf[AbstractResponse])
+    verify(requestChannel).sendResponse(ArgumentMatchers.eq(request), capturedResponse.capture())
+    val response = capturedResponse.getValue.asInstanceOf[ConfirmPartitionDrainResponse]
+    assertEquals(Errors.NONE.code(), response.data.errorCode())
+    assertEquals(topicId, response.data.topics().get(0).topicId())
+    assertEquals(Errors.INVALID_UPDATE_VERSION.code(), response.data.topics().get(0).partitions().get(0).errorCode())
+    assertEquals(util.Map.of[Errors, Integer](Errors.NONE, 1, Errors.INVALID_UPDATE_VERSION, 1), response.errorCounts())
+  }
+
+  @Test
+  def testConfirmPartitionDrainFailureIsReportedForTheWholeRequest(): Unit = {
+    val controller = mock(classOf[Controller])
+    val failure = new CompletableFuture[ConfirmPartitionDrainResponseData]()
+    failure.completeExceptionally(new StaleBrokerEpochException("Expected broker epoch 78, but got broker epoch 77"))
+    when(controller.confirmPartitionDrain(any(), any())).thenReturn(failure)
+    controllerApis = createControllerApis(None, controller)
+
+    val requestData = new ConfirmPartitionDrainRequestData().setBrokerId(3).setBrokerEpoch(77L)
+    requestData.topics().add(new ConfirmPartitionDrainRequestData.TopicData().setTopicId(Uuid.randomUuid()).setPartitions(
+      util.List.of(new ConfirmPartitionDrainRequestData.PartitionData().setPartitionIndex(4))))
+    val request = buildRequest(new ConfirmPartitionDrainRequest.Builder(requestData).build(0))
+    controllerApis.handle(request, RequestLocal.noCaching)
+
+    val capturedResponse: ArgumentCaptor[AbstractResponse] = ArgumentCaptor.forClass(classOf[AbstractResponse])
+    verify(requestChannel).sendResponse(ArgumentMatchers.eq(request), capturedResponse.capture())
+    val response = capturedResponse.getValue.asInstanceOf[ConfirmPartitionDrainResponse]
+    assertEquals(Errors.STALE_BROKER_EPOCH.code(), response.data.errorCode())
+    assertTrue(response.data.topics().isEmpty)
+  }
+
+  @Test
   def testUnauthorizedHandleBrokerHeartBeatRequest(): Unit = {
     assertThrows(classOf[ClusterAuthorizationException], () => {
       controllerApis = createControllerApis(Some(createDenyAllAuthorizer()), new MockController.Builder().build())
