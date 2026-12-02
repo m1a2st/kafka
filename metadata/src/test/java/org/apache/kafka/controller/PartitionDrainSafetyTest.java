@@ -110,7 +110,8 @@ class PartitionDrainSafetyTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"leaderEpoch", "partitionEpoch", "newerLeaderEpoch", "partitionId", "metadataOffset"})
+    @ValueSource(strings = {"leaderEpoch", "partitionEpoch", "newerLeaderEpoch", "newerPartitionEpoch", "partitionId",
+        "metadataOffset"})
     void testStaleOrMismatchedConfirmationIsRejected(String field) {
         ctx.replicationControl.replay(drain(1), 50L);
         PartitionData partition = ready();
@@ -125,6 +126,10 @@ class PartitionDrainSafetyTest {
             }
             case "newerLeaderEpoch" -> {
                 partition.setLeaderEpoch(partition.leaderEpoch() + 1);
+                yield Errors.NOT_CONTROLLER;
+            }
+            case "newerPartitionEpoch" -> {
+                partition.setPartitionEpoch(partition.partitionEpoch() + 1);
                 yield Errors.NOT_CONTROLLER;
             }
             case "partitionId" -> {
