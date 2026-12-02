@@ -20,24 +20,35 @@ package org.apache.kafka.server;
 import org.apache.kafka.clients.ClientResponse;
 import org.apache.kafka.clients.NodeApiVersions;
 import org.apache.kafka.common.Uuid;
+import org.apache.kafka.common.errors.SaslAuthenticationException;
+import org.apache.kafka.common.errors.UnsupportedVersionException;
+import org.apache.kafka.common.message.BrokerHeartbeatResponseData;
 import org.apache.kafka.common.message.ConfirmPartitionDrainRequestData;
 import org.apache.kafka.common.message.ConfirmPartitionDrainResponseData;
 import org.apache.kafka.common.protocol.Errors;
 import org.apache.kafka.common.requests.AbstractRequest;
+import org.apache.kafka.common.requests.BrokerHeartbeatResponse;
 import org.apache.kafka.common.requests.ConfirmPartitionDrainRequest;
 import org.apache.kafka.common.requests.ConfirmPartitionDrainResponse;
 import org.apache.kafka.common.utils.MockTime;
+import org.apache.kafka.common.utils.Time;
 import org.apache.kafka.server.common.ControllerRequestCompletionHandler;
 import org.apache.kafka.server.common.NodeToControllerChannelManager;
 import org.apache.kafka.server.partition.PartitionDrainStatus;
+import org.apache.kafka.test.TestUtils;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -47,8 +58,10 @@ class PartitionDrainConfirmationManagerTest {
     private static final Uuid TOPIC_2 = Uuid.fromString("ZeAwvYt-Ro2suQudGUdbRg");
 
     static class RecordingChannelManager implements NodeToControllerChannelManager {
-        final List<ConfirmPartitionDrainRequestData> requests = new ArrayList<>();
-        boolean shutdown = false;
+        final List<ConfirmPartitionDrainRequestData> requests = new CopyOnWriteArrayList<>();
+        volatile boolean shutdown = false;
+        // When set, every request is answered at once with a response that accepts all of its partitions.
+        volatile boolean acceptImmediately = false;
 
         @Override
         public void start() {
@@ -69,7 +82,11 @@ class PartitionDrainConfirmationManagerTest {
             AbstractRequest.Builder<? extends AbstractRequest> request,
             ControllerRequestCompletionHandler callback
         ) {
-            requests.add(((ConfirmPartitionDrainRequest) request.build()).data());
+            ConfirmPartitionDrainRequestData data = ((ConfirmPartitionDrainRequest) request.build()).data();
+            requests.add(data);
+            if (acceptImmediately) {
+                callback.onComplete(response(accepting(data)).get());
+            }
         }
 
         @Override
@@ -98,6 +115,14 @@ class PartitionDrainConfirmationManagerTest {
     private static Optional<ClientResponse> response(ConfirmPartitionDrainResponseData data) {
         return Optional.of(new ClientResponse(null, null, "", 0, 0, false,
             null, null, new ConfirmPartitionDrainResponse(data)));
+    }
+
+    private static ConfirmPartitionDrainResponseData accepting(ConfirmPartitionDrainRequestData request) {
+        ConfirmPartitionDrainResponseData data = new ConfirmPartitionDrainResponseData();
+        request.topics().forEach(topic -> data.topics().add(new ConfirmPartitionDrainResponseData.TopicData()
+            .setTopicId(topic.topicId()).setPartitions(topic.partitions().stream().map(partition ->
+                new ConfirmPartitionDrainResponseData.PartitionData().setPartitionIndex(partition.partitionIndex())).toList())));
+        return data;
     }
 
     @Test
@@ -183,5 +208,143 @@ class PartitionDrainConfirmationManagerTest {
         manager.maybeConfirm();
         assertEquals(ConfirmPartitionDrainRequest.MAX_PARTITIONS_PER_REQUEST,
             channelManager.requests.get(0).topics().get(0).partitions().size());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"authentication", "disconnected", "timedOut", "versionMismatch", "unexpectedBody",
+        "NOT_CONTROLLER", "STALE_BROKER_EPOCH", "CLUSTER_AUTHORIZATION_FAILED", "UNKNOWN_SERVER_ERROR"})
+    void testEveryKindOfFailedRequestIsRetried(String failure) {
+        ConfirmPartitionDrainResponse body = new ConfirmPartitionDrainResponse(new ConfirmPartitionDrainResponseData());
+        ClientResponse failed = switch (failure) {
+            case "authentication" -> new ClientResponse(null, null, "", 0, 0, false, false,
+                null, new SaslAuthenticationException("denied"), null);
+            case "disconnected" -> new ClientResponse(null, null, "", 0, 0, true, false, null, null, null);
+            case "timedOut" -> new ClientResponse(null, null, "", 0, 0, true, true, null, null, null);
+            case "versionMismatch" -> new ClientResponse(null, null, "", 0, 0, false, false,
+                new UnsupportedVersionException("too old"), null, null);
+            case "unexpectedBody" -> new ClientResponse(null, null, "", 0, 0, false, false, null, null,
+                new BrokerHeartbeatResponse(new BrokerHeartbeatResponseData()));
+            default -> new ClientResponse(null, null, "", 0, 0, false, false, null, null,
+                new ConfirmPartitionDrainResponse(new ConfirmPartitionDrainResponseData()
+                    .setErrorCode(Errors.valueOf(failure).code())));
+        };
+        assertTrue(PartitionDrainConfirmationManager.globalResponseError(Optional.of(failed)).isPresent());
+        assertTrue(PartitionDrainConfirmationManager.globalResponseError(Optional.empty()).isPresent());
+        assertEquals(Optional.empty(), PartitionDrainConfirmationManager.globalResponseError(
+            Optional.of(new ClientResponse(null, null, "", 0, 0, false, false, null, null, body))));
+
+        statuses = List.of(ready(TOPIC_1, 4));
+        manager.maybeConfirm();
+        manager.handleResponse(Optional.of(failed));
+        manager.maybeConfirm();
+        assertEquals(2, channelManager.requests.size());
+        assertEquals(channelManager.requests.get(0), channelManager.requests.get(1));
+    }
+
+    @Test
+    void testBrokerEpochIsReadForEveryRequest() {
+        AtomicLong brokerEpoch = new AtomicLong(-1L);
+        RecordingChannelManager channel = new RecordingChannelManager();
+        try (PartitionDrainConfirmationManager restarting = new PartitionDrainConfirmationManager(
+                new MockTime(), channel, 3, brokerEpoch::get, () -> statuses, TimeUnit.HOURS.toMillis(1))) {
+            statuses = List.of(ready(TOPIC_1, 4));
+            // Before the broker has registered, the controller rejects the request and nothing is lost.
+            restarting.maybeConfirm();
+            restarting.handleResponse(response(new ConfirmPartitionDrainResponseData()
+                .setErrorCode(Errors.STALE_BROKER_EPOCH.code())));
+            brokerEpoch.set(41L);
+            restarting.maybeConfirm();
+            restarting.handleResponse(Optional.empty());
+            // The broker registered again, for example after its session expired.
+            brokerEpoch.set(42L);
+            restarting.maybeConfirm();
+            assertEquals(List.of(-1L, 41L, 42L),
+                channel.requests.stream().map(ConfirmPartitionDrainRequestData::brokerEpoch).toList());
+        } catch (InterruptedException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    @Test
+    void testBlockedPartitionIsConfirmedOnceItBecomesSafe() {
+        statuses = List.of(new PartitionDrainStatus(TOPIC_1, 5, 5, 9, 1000L, "transaction is unresolved"));
+        manager.maybeConfirm();
+        manager.maybeConfirm();
+        assertTrue(channelManager.requests.isEmpty());
+
+        // The transaction completed, and meanwhile the ISR changed and more metadata was applied.
+        statuses = List.of(new PartitionDrainStatus(TOPIC_1, 5, 5, 10, 1200L, ""));
+        manager.maybeConfirm();
+        assertEquals(1, channelManager.requests.size());
+        ConfirmPartitionDrainRequestData.PartitionData sent = channelManager.requests.get(0).topics().get(0).partitions().get(0);
+        assertEquals(10, sent.partitionEpoch());
+        assertEquals(1200L, sent.metadataOffset());
+    }
+
+    @Test
+    void testEpochChangeIsConfirmedAgainWithTheNewEpochs() {
+        statuses = List.of(ready(TOPIC_1, 4));
+        manager.maybeConfirm();
+        manager.handleResponse(response(accepting(channelManager.requests.get(0))));
+        // The confirmation reached this broker's metadata, so there is nothing left to confirm.
+        statuses = List.of();
+        manager.maybeConfirm();
+        assertEquals(1, channelManager.requests.size());
+
+        // A follower left the ISR: the confirmation for the old partition epoch no longer counts.
+        statuses = List.of(new PartitionDrainStatus(TOPIC_1, 4, 5, 10, 1100L, ""));
+        manager.maybeConfirm();
+        assertEquals(2, channelManager.requests.size());
+        assertEquals(10, channelManager.requests.get(1).topics().get(0).partitions().get(0).partitionEpoch());
+    }
+
+    @Test
+    void testRequestLimitSpansTopicsAndTheRestFollowsLater() {
+        List<PartitionDrainStatus> many = new ArrayList<>();
+        for (int i = 0; i < ConfirmPartitionDrainRequest.MAX_PARTITIONS_PER_REQUEST; i++) {
+            many.add(ready(i % 2 == 0 ? TOPIC_1 : TOPIC_2, i));
+        }
+        many.add(ready(TOPIC_1, 100_000));
+        many.add(ready(TOPIC_2, 100_001));
+        statuses = many;
+        manager.maybeConfirm();
+        assertEquals(ConfirmPartitionDrainRequest.MAX_PARTITIONS_PER_REQUEST,
+            channelManager.requests.get(0).topics().stream().mapToInt(topic -> topic.partitions().size()).sum());
+
+        // The first batch is now in the applied metadata; the partitions that did not fit are confirmed next.
+        manager.handleResponse(response(accepting(channelManager.requests.get(0))));
+        statuses = many.subList(ConfirmPartitionDrainRequest.MAX_PARTITIONS_PER_REQUEST, many.size());
+        manager.maybeConfirm();
+        assertEquals(List.of(TOPIC_1, TOPIC_2),
+            channelManager.requests.get(1).topics().stream().map(ConfirmPartitionDrainRequestData.TopicData::topicId).toList());
+        assertEquals(2, channelManager.requests.get(1).topics().stream().mapToInt(topic -> topic.partitions().size()).sum());
+    }
+
+    @Test
+    void testChecksRunOnTheirOwnUntilTheManagerIsClosed() throws Exception {
+        RecordingChannelManager channel = new RecordingChannelManager();
+        channel.acceptImmediately = true;
+        AtomicInteger evaluations = new AtomicInteger();
+        PartitionDrainConfirmationManager periodic = new PartitionDrainConfirmationManager(
+            Time.SYSTEM, channel, 3, () -> 77L, () -> {
+                // The first evaluation fails, as it could while a partition is being closed.
+                if (evaluations.getAndIncrement() == 0) {
+                    throw new IllegalStateException("partition is closing");
+                }
+                return List.of(ready(TOPIC_1, 4));
+            }, 5L);
+        try {
+            // Accepted but not yet in the applied metadata: every check sends the confirmation again.
+            TestUtils.waitForCondition(() -> channel.requests.size() >= 3,
+                "The manager stopped checking after " + channel.requests.size() + " request(s)");
+        } finally {
+            periodic.close();
+        }
+        assertTrue(channel.shutdown);
+        int sent = channel.requests.size();
+        int evaluated = evaluations.get();
+        Thread.sleep(50);
+        assertEquals(sent, channel.requests.size());
+        assertEquals(evaluated, evaluations.get());
     }
 }
