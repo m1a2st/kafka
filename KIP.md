@@ -231,7 +231,7 @@ This single ordering fences each holder of per-partition state:
 |--------|--------------------------------------|
 | Clients | Leader epochs keep increasing across the recreation, so cached metadata is replaced rather than rejected as stale. Fetch and offset validation requests carrying an old epoch are fenced with the existing leader-epoch errors. |
 | Replicas | A local log whose latest leader epoch is below `StartLeaderEpoch` is never adopted. A broker that observes the recreation in a delta or snapshot deletes the old replica first; at startup such a log is set aside as `.stray`. |
-| Group coordinator | An offset commit records the `StartLeaderEpoch` of the partition it was committed for. Offsets of a removed incarnation are not returned by OffsetFetch and are tombstoned. |
+| Group coordinator | A commit whose committed leader epoch is below `StartLeaderEpoch` is rejected. An accepted commit records the `StartLeaderEpoch` that the coordinator's metadata held when it was written. Offsets of a removed incarnation are not returned by OffsetFetch and are tombstoned. See Offset Commit Attribution for commits without a leader epoch. |
 | Share coordinator | Share state is initialized at `StartLeaderEpoch`. State with a lower leader epoch is neither readable nor writable and is tombstoned. The group coordinator drops the ID from its share initialization state when it observes the removal or the recreation, and then initializes the new incarnation. Its initialization record does not store the incarnation, so a shard that observes neither event, because it was unloaded for the whole interval, keeps treating the ID as initialized until the share group offsets are reset. |
 | Remote storage | Segments of the removed incarnation lie outside the leader epoch lineage of the new leader and are reclaimed as unreferenced segments. A broker that observes a recreation does not issue a remote delete for the partition, which could also remove segments of the new incarnation. |
 
@@ -366,15 +366,62 @@ When partitions are removed, the group coordinator writes tombstones for committ
 offsets. The durable partition ID high watermark identifies previously allocated IDs missing from the current
 metadata image. Shard loading and metadata updates reconcile these deleted IDs, and scheduled cleanup retries
 failed writes. The same reconciliation covers an ID that was removed and created again before its offsets
-were tombstoned: each `OffsetCommitValue` records the `StartLeaderEpoch` of the partition incarnation it was
-committed for, and an offset recorded for an earlier incarnation is hidden from OffsetFetch and tombstoned.
-A commit that carries a leader epoch of the current incarnation is kept even if the coordinator's metadata
-lagged when it was written; legacy records with an expiration timestamp cannot store the incarnation and
+were tombstoned: each `OffsetCommitValue` records the `StartLeaderEpoch` that the coordinator's metadata held
+for the partition when the commit was written, and an offset recorded for an earlier incarnation is hidden
+from OffsetFetch and tombstoned. Legacy records with an expiration timestamp cannot store the incarnation and
 expire on their own. If a shard loads before usable metadata is available, reconciliation waits for the first usable
 image. An empty image or an unknown topic alone is not evidence of individual partition deletion; UUID checks
 respect the recorded topic UUID when one is present, preventing cleanup against a different topic incarnation.
 Offsets remain until tombstones replay successfully.
 Retention alone is insufficient: offsets for actively subscribed groups may never expire.
+
+#### Offset Commit Attribution
+
+Only the client knows which incarnation an offset was read from. The coordinator knows only the
+`StartLeaderEpoch` in its own metadata image, which says what the partition is now, not what the client
+consumed. The committed leader epoch carried by `OffsetCommit` (v6+) and `TxnOffsetCommit` (v2+) is the one
+piece of the request that identifies the incarnation, so the coordinator uses it wherever it is present.
+Let `S` be the `StartLeaderEpoch` of the partition in the coordinator's image and `E` the committed leader
+epoch of the request.
+
+| Request | Coordinator action |
+|---------|--------------------|
+| `E` present and `E < S` | The offset was read from a removed incarnation. The partition is rejected and nothing is written. `OffsetCommit` returns `UNKNOWN_TOPIC_OR_PARTITION`. `TxnOffsetCommit` returns `TRANSACTION_ABORTABLE` in v4 and above, and `UNKNOWN_TOPIC_OR_PARTITION` in v2 and v3. |
+| `E` present and `E >= S` | Accepted and recorded with `partitionStartLeaderEpoch = S`. |
+| `E` absent | Accepted and recorded with `partitionStartLeaderEpoch = S`. The request does not identify an incarnation, so the offset is attributed to the one in the coordinator's image. |
+
+Other partitions in the same request are unaffected. Both error codes are already part of these RPCs, so no
+request or response version changes. A consumer that receives `UNKNOWN_TOPIC_OR_PARTITION` for such a commit
+holds a position on a partition that no longer exists; it loses the partition through the normal assignment
+reconciliation and resumes the new incarnation from the offsets committed for it, or from `auto.offset.reset`.
+A transactional producer aborts the transaction, since the input it consumed has been deleted.
+
+The coordinator's image may lag behind the client. This is resolved when the offset is read or cleaned up
+rather than when it is written, using the image of that time:
+
+- A commit for the current incarnation written under a stale image is recorded with a lower
+  `partitionStartLeaderEpoch`. It is kept if its committed leader epoch is at least the current
+  `StartLeaderEpoch`.
+- A commit for a removed incarnation written under a stale image passes the check above. Its recorded
+  `partitionStartLeaderEpoch` and committed leader epoch are both below the current `StartLeaderEpoch` once
+  the image catches up, so it is hidden from OffsetFetch and tombstoned.
+
+Commits without a leader epoch cannot be attributed reliably. This covers `OffsetCommit` below v6,
+`TxnOffsetCommit` below v2, offsets that an application passes to `commitSync`, `commitAsync` or
+`sendOffsetsToTransaction` without a leader epoch, and `Admin.alterConsumerGroupOffsets`. Two outcomes
+remain possible for them around the recreation of an ID:
+
+- A client that still holds a position on the removed incarnation commits after the coordinator has seen
+  the recreation. The offset is attributed to the new incarnation. A consumer resuming from it skips the
+  records below that offset, or resets through `auto.offset.reset` if the offset is beyond the new log.
+- A client commits for the new incarnation while the coordinator's image still shows the old one. The offset
+  is later treated as belonging to the removed incarnation and is tombstoned, and the consumer falls back to
+  `auto.offset.reset`.
+
+Both need a commit that races with the removal and recreation of the same ID. Offsets that the Java consumer
+commits from its fetch positions carry a leader epoch and are not affected. Operators who recreate removed
+IDs for groups that commit without leader epochs should stop those groups, or reset their offsets for the
+recreated partitions, after the recreation.
 
 #### Transaction Handling
 
@@ -1130,7 +1177,7 @@ permanently removed creates that ID again as a new, empty incarnation; this RPC 
 | Produce | Reject new application data with `NOT_LEADER_OR_FOLLOWER`; already-appended data keeps its normal acknowledgement path. | Existing unknown-partition error paths apply. Updated routing affects newly selected partitions; assigned batches and explicit IDs retain their selected partition and may fail. |
 | Fetch, ListOffsets | Retained draining partitions remain discoverable and readable under existing isolation and retention rules; follower replication continues. | Brokers stop serving removed replicas through the existing unknown-partition paths, including incremental fetch sessions. |
 | WriteTxnMarkers | Coordinator transaction markers bypass the drain data-write fence and retain `acks=all` and normal minimum-ISR requirements. | A removed ID returns the existing unknown-partition error; transaction-coordinator metadata retries converge. Force may discard unresolved data. |
-| OffsetCommit, TxnOffsetCommit, OffsetFetch | Existing commit/fetch semantics continue for retained draining IDs. | Committed and pending transactional offsets are removed only when durable cleanup tombstones replay. Existing coordinator validation/errors remain; no new cleanup-completion field or instantaneous disappearance is promised. |
+| OffsetCommit, TxnOffsetCommit, OffsetFetch | Existing commit/fetch semantics continue for retained draining IDs. | Committed and pending transactional offsets are removed only when durable cleanup tombstones replay. A commit whose committed leader epoch is below the partition's `StartLeaderEpoch` is rejected as described in Offset Commit Attribution; other coordinator validation and errors remain. No new cleanup-completion field or instantaneous disappearance is promised. |
 | AlterPartitionReassignments | Return `PARTITION_OPERATION_IN_PROGRESS` for a targeted draining ID, including reassignment cancellation requests. Conversely, DeletePartitions rejects targeted in-progress reassignments. | Removed IDs use the existing unknown-partition error. Retained active partitions remain eligible for normal reassignment. |
 | JoinGroup, SyncGroup, ConsumerGroupHeartbeat | Assignment includes retained draining partitions. Classic client assignors and server assignors must reconcile the current retained set. | Removed ownership is revoked and no longer appears in new target assignments. Existing revoke/acknowledgement sequencing remains; older classic Sticky/CooperativeSticky clients need the compatibility upgrade. |
 | ShareGroupHeartbeat | Retained draining IDs remain assignable; initialization and assignment state use current topic identity. | Durable initialization cleanup and assignment reconciliation remove deleted IDs, fence late callbacks, and avoid repeated rebalances after convergence. |
@@ -1231,8 +1278,9 @@ again after removal. `PartitionChangeRecord` never changes it.
 ##### OffsetCommitValue
 
 The group coordinator record `OffsetCommitValue` gains the tagged int32 field `partitionStartLeaderEpoch`
-(tag 1, default 0) in version 4 and above: the `StartLeaderEpoch` of the partition incarnation the offset was
-committed for.
+(tag 1, default 0) in version 4 and above: the `StartLeaderEpoch` that the coordinator's metadata image held
+for the partition when the commit was written. It is the coordinator's view rather than the client's, so
+readers combine it with the committed leader epoch as described in Offset Commit Attribution.
 
 ##### PartitionDrainingRecord (Record ID 29)
 
@@ -1321,6 +1369,8 @@ or an explicit force override applies. Permanently removes the partition from al
 | Code | Name | Retriable | Returned By | Condition |
 |:----:|------|:---------:|-------------|-----------|
 | 3 | `UNKNOWN_TOPIC_OR_PARTITION` | Yes | `DeletePartitions`, `Produce`, `Fetch` | Topic does not exist, or partition removed |
+| 3 | `UNKNOWN_TOPIC_OR_PARTITION` | Yes | `OffsetCommit`, `TxnOffsetCommit` v2–v3 | Committed leader epoch is below the partition's `StartLeaderEpoch`: the offset belongs to a removed incarnation |
+| 120 | `TRANSACTION_ABORTABLE` | No | `TxnOffsetCommit` v4+ | Committed leader epoch is below the partition's `StartLeaderEpoch`: the offset belongs to a removed incarnation |
 | 6 | `NOT_LEADER_OR_FOLLOWER` | Yes | `Produce` | Produce request targets a draining partition |
 | 29 | `TOPIC_AUTHORIZATION_FAILED` | No | `DeletePartitions` | Caller lacks ALTER permission on topic |
 | 37 | `INVALID_PARTITIONS` | No | `CreatePartitions` | Target does not increase the active count |
@@ -1774,6 +1824,7 @@ CreatePartitions/NewPartitions signatures remain, with the active-target semanti
   controller; an unconfirmed normal drain keeps waiting for its leader
 - Broker restart during/after drain: correct state restored
 - Multiple replicas (RF=3): all brokers clean up log dirs on removal
+- Offset commit attribution after recreation: `OffsetCommit` and `TxnOffsetCommit` whose committed leader epoch is below `StartLeaderEpoch` are rejected per partition with the version-appropriate error and write nothing; commits at or above it, and commits without a leader epoch, are accepted; commits written under a lagging coordinator image are kept or tombstoned once the image catches up
 - Partition ID recreation: delete → CreatePartitions creates the removed IDs again as empty incarnations above the removed leader epochs, including after snapshot restore; replicas, offsets and share state of the removed incarnation are discarded
 - drain timeout = 0: no minimum wait, transaction safety still required
 - Internal topic protection
