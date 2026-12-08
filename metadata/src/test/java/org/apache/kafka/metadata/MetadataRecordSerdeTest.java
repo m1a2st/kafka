@@ -17,7 +17,11 @@
 package org.apache.kafka.metadata;
 
 import org.apache.kafka.common.Uuid;
+import org.apache.kafka.common.metadata.MetadataRecordType;
+import org.apache.kafka.common.metadata.PartitionDrainingRecord;
+import org.apache.kafka.common.metadata.PartitionRecord;
 import org.apache.kafka.common.metadata.RegisterBrokerRecord;
+import org.apache.kafka.common.metadata.RemovePartitionRecord;
 import org.apache.kafka.common.metadata.TopicRecord;
 import org.apache.kafka.common.protocol.ByteBufferAccessor;
 import org.apache.kafka.common.protocol.ObjectSerializationCache;
@@ -28,6 +32,7 @@ import org.apache.kafka.server.common.serialization.MetadataParseException;
 import org.junit.jupiter.api.Test;
 
 import java.nio.ByteBuffer;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -214,4 +219,48 @@ class MetadataRecordSerdeTest {
                 "Expected string '" + str + "' to start with '" + prefix + "'");
     }
 
+    private static void assertRoundTrip(ApiMessageAndVersion messageAndVersion) {
+        ObjectSerializationCache cache = new ObjectSerializationCache();
+        int size = MetadataRecordSerde.INSTANCE.recordSize(messageAndVersion, cache);
+        ByteBuffer buffer = ByteBuffer.allocate(size);
+        ByteBufferAccessor bufferAccessor = new ByteBufferAccessor(buffer);
+        MetadataRecordSerde.INSTANCE.write(messageAndVersion, cache, bufferAccessor);
+        buffer.flip();
+        assertEquals(size, buffer.remaining());
+        assertEquals(messageAndVersion, MetadataRecordSerde.INSTANCE.read(bufferAccessor, size));
+    }
+
+    @Test
+    public void testPartitionDeletionRecordTypes() {
+        assertEquals(MetadataRecordType.PARTITION_DRAINING_RECORD, MetadataRecordType.fromId((short) 30));
+        assertEquals(MetadataRecordType.REMOVE_PARTITION_RECORD, MetadataRecordType.fromId((short) 31));
+        assertEquals(30, new PartitionDrainingRecord().apiKey());
+        assertEquals(31, new RemovePartitionRecord().apiKey());
+        assertEquals(0, MetadataRecordType.PARTITION_DRAINING_RECORD.highestSupportedVersion());
+        assertEquals(0, MetadataRecordType.REMOVE_PARTITION_RECORD.highestSupportedVersion());
+        assertEquals(1, MetadataRecordType.TOPIC_RECORD.highestSupportedVersion());
+        assertEquals(3, MetadataRecordType.PARTITION_RECORD.highestSupportedVersion());
+    }
+
+    @Test
+    public void testPartitionDeletionRecordsSerde() {
+        Uuid topicId = Uuid.randomUuid();
+        assertRoundTrip(new ApiMessageAndVersion(new PartitionDrainingRecord().setTopicId(topicId).setPartitionId(3).
+            setDeadlineMs(4_200_000L).setWriteFenceMs(600_000L), (short) 0));
+        assertRoundTrip(new ApiMessageAndVersion(new PartitionDrainingRecord().setTopicId(topicId).setPartitionId(3).
+            setDeadlineMs(Long.MAX_VALUE).setWriteFenceMs(Long.MAX_VALUE).setWritesFenced(true).
+            setConfirmedPartitionEpoch(0).setSealed(true).setFinalOffset(0L), (short) 0));
+        assertRoundTrip(new ApiMessageAndVersion(new PartitionDrainingRecord().setTopicId(topicId).setPartitionId(3).
+            setDeadlineMs(-1L).setWriteFenceMs(-1L), (short) 0));
+        assertRoundTrip(new ApiMessageAndVersion(new RemovePartitionRecord().setTopicId(topicId).setPartitionId(3).
+            setFinalOffset(123456789L), (short) 0));
+
+        TopicRecord topicRecord = new TopicRecord().setName("foo").setTopicId(topicId);
+        topicRecord.removedPartitions().add(new TopicRecord.RemovedPartition().
+            setPartitionId(3).setFinalOffset(123456789L).setFinalLeaderEpoch(5));
+        assertRoundTrip(new ApiMessageAndVersion(topicRecord, (short) 1));
+        assertRoundTrip(new ApiMessageAndVersion(new PartitionRecord().setTopicId(topicId).setPartitionId(3).
+            setReplicas(List.of(0, 1)).setIsr(List.of(0, 1)).setLeader(0).
+            setLeaderEpoch(6).setStartLeaderEpoch(6).setStartOffset(123456789L), (short) 3));
+    }
 }

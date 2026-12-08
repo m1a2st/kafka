@@ -21,8 +21,13 @@ import org.apache.kafka.common.TopicIdPartition;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.Uuid;
 import org.apache.kafka.common.metadata.PartitionChangeRecord;
+import org.apache.kafka.common.metadata.PartitionDrainingRecord;
 import org.apache.kafka.common.metadata.PartitionRecord;
+import org.apache.kafka.common.metadata.RemovePartitionRecord;
+import org.apache.kafka.common.metadata.TopicRecord;
+import org.apache.kafka.metadata.PartitionDrain;
 import org.apache.kafka.metadata.PartitionRegistration;
+import org.apache.kafka.metadata.RemovedPartition;
 import org.apache.kafka.metadata.Replicas;
 
 import java.util.HashMap;
@@ -41,20 +46,35 @@ public final class TopicDelta {
     private final Map<Integer, PartitionRegistration> partitionChanges = new HashMap<>();
     private final Set<Integer> removedPartitions = new HashSet<>();
     private final Map<Integer, PartitionRegistration> removedPartitionRegistrations = new HashMap<>();
+    private final Map<Integer, Long> removedPartitionFinalOffsets = new HashMap<>();
     private final Set<Integer> resumedPartitions = new HashSet<>();
     private final Set<Integer> recreatedPartitions = new HashSet<>();
-    private int partitionIdHighWatermark;
-    private int recreationLeaderEpoch;
-    private final Map<Integer, Long> drainingPartitionDeadlines = new HashMap<>();
-    private final Set<Integer> forcedDrainingPartitions = new HashSet<>();
-    private final Map<Integer, Integer> drainConfirmedPartitionEpochs = new HashMap<>();
+    /**
+     * The drain state of the partitions for which this delta replayed a drain record that is not a cancellation.
+     */
+    private final Map<Integer, PartitionDrain> drainChanges = new HashMap<>();
+    /**
+     * Where each removed partition ID ended, for the IDs that have not been created again.
+     */
+    private final Map<Integer, RemovedPartition> removedPartitionEntries;
+    private boolean fromSnapshot = false;
     private final Map<Integer, Integer> partitionToUncleanLeaderElectionCount = new HashMap<>();
     private final Map<Integer, Integer> partitionToElrElectionCount = new HashMap<>();
 
     public TopicDelta(TopicImage image) {
         this.image = image;
-        this.partitionIdHighWatermark = image.partitionIdHighWatermark();
-        this.recreationLeaderEpoch = image.recreationLeaderEpoch();
+        this.removedPartitionEntries = new HashMap<>(image.removedPartitions());
+    }
+
+    /**
+     * The delta for a topic that a TopicRecord creates, or that a snapshot describes from scratch.
+     */
+    static TopicDelta fromRecord(TopicRecord record) {
+        Map<Integer, RemovedPartition> removed = new HashMap<>();
+        for (TopicRecord.RemovedPartition entry : record.removedPartitions()) {
+            removed.put(entry.partitionId(), new RemovedPartition(entry.finalOffset(), entry.finalLeaderEpoch()));
+        }
+        return new TopicDelta(new TopicImage(record.name(), record.topicId(), Map.of(), Map.of(), removed));
     }
 
     public TopicImage image() {
@@ -70,29 +90,39 @@ public final class TopicDelta {
     }
 
     /**
-     * Partition IDs that are present in both the previous and the new image but as different
-     * incarnations: the ID was removed and created again, either explicitly within this delta or
-     * between the previous image and a loaded snapshot. State kept for the previous incarnation,
-     * such as the local replica, must be discarded rather than carried over.
+     * Partition IDs that are present in both the previous and the new image but were removed and created again
+     * in between, either explicitly within this delta or between the previous image and a loaded snapshot.
+     * State kept for the removed data, such as the local replica, must be discarded rather than carried over.
      */
     public Set<Integer> recreatedPartitions() {
         return recreatedPartitions;
     }
 
     /**
-     * Returns the registration immediately before an explicit removal, including the removal of
-     * the previous incarnation of a recreated ID, or null for a snapshot omission.
+     * Returns the registration immediately before an explicit removal, including the removal that preceded the
+     * recreation of an ID, or null for a snapshot omission.
      */
     public PartitionRegistration partitionBeforeRemoval(int partitionId) {
         return removedPartitionRegistrations.get(partitionId);
     }
 
-    public void replayRemovePartition(int partitionId) {
+    /**
+     * Returns the final offset of a partition that this delta removed, including a partition whose ID was
+     * created again afterwards, or null if the delta holds no final offset for the ID. For a snapshot omission
+     * the offset comes from the list of removed partitions, and is unknown once the ID has been created again.
+     */
+    public Long removedPartitionFinalOffset(int partitionId) {
+        return removedPartitionFinalOffsets.get(partitionId);
+    }
+
+    public void replay(RemovePartitionRecord record) {
+        int partitionId = record.partitionId();
         PartitionRegistration previous = partitionChanges.getOrDefault(partitionId, image.partitions().get(partitionId));
         if (previous != null) {
             removedPartitionRegistrations.put(partitionId, previous);
-            // Every later incarnation of an ID in this topic starts above the epochs of this one.
-            recreationLeaderEpoch = Math.max(recreationLeaderEpoch, previous.leaderEpoch + 1);
+            // An ID that is created again continues after this partition: above its leader epochs, at its end.
+            removedPartitionEntries.put(partitionId, new RemovedPartition(record.finalOffset(), previous.leaderEpoch));
+            removedPartitionFinalOffsets.put(partitionId, record.finalOffset());
         }
         removePartition(partitionId);
     }
@@ -100,18 +130,22 @@ public final class TopicDelta {
     private void removePartition(int partitionId) {
         partitionChanges.remove(partitionId);
         removedPartitions.add(partitionId);
-        drainingPartitionDeadlines.remove(partitionId);
-        forcedDrainingPartitions.remove(partitionId);
-        drainConfirmedPartitionEpochs.remove(partitionId);
+        drainChanges.remove(partitionId);
         resumedPartitions.remove(partitionId);
         recreatedPartitions.remove(partitionId);
     }
 
     void finishSnapshot(TopicImage previousImage) {
+        fromSnapshot = true;
         previousImage.partitions().forEach((partitionId, previous) -> {
             PartitionRegistration current = partitionChanges.get(partitionId);
             if (current == null) {
-                // A snapshot cannot tell us who led this partition immediately before its removal.
+                // A snapshot cannot tell us who led this partition immediately before its removal. Where it
+                // ended is known as long as the ID has not been created again.
+                RemovedPartition removed = removedPartitionEntries.get(partitionId);
+                if (removed != null) {
+                    removedPartitionFinalOffsets.put(partitionId, removed.finalOffset());
+                }
                 removePartition(partitionId);
             } else if (current.startLeaderEpoch != previous.startLeaderEpoch) {
                 // The snapshot skipped over the removal and recreation of this ID.
@@ -120,41 +154,32 @@ public final class TopicDelta {
         });
     }
 
-    public void replayPartitionDraining(int partitionId, long deadlineMs) {
-        replayPartitionDraining(partitionId, deadlineMs, false);
-    }
-
-    public void replayPartitionDraining(int partitionId, long deadlineMs, boolean force) {
-        replayPartitionDraining(partitionId, deadlineMs, force, -1);
-    }
-
-    public void replayPartitionDraining(int partitionId, long deadlineMs, boolean force, int confirmedPartitionEpoch) {
-        // Each record replaces the whole drain state of the partition, including a previous confirmation.
-        if (deadlineMs < 0) {
-            drainingPartitionDeadlines.remove(partitionId);
-            forcedDrainingPartitions.remove(partitionId);
-            drainConfirmedPartitionEpochs.remove(partitionId);
-            resumedPartitions.add(partitionId);
-        } else {
-            drainingPartitionDeadlines.put(partitionId, deadlineMs);
-            if (force) {
-                forcedDrainingPartitions.add(partitionId);
-            } else {
-                forcedDrainingPartitions.remove(partitionId);
-            }
-            if (confirmedPartitionEpoch >= 0) {
-                drainConfirmedPartitionEpochs.put(partitionId, confirmedPartitionEpoch);
-            } else {
-                drainConfirmedPartitionEpochs.remove(partitionId);
-            }
+    public void replay(PartitionDrainingRecord record) {
+        int partitionId = record.partitionId();
+        // Each record replaces the whole drain state of the partition.
+        if (PartitionDrain.isDrain(record)) {
+            drainChanges.put(partitionId, PartitionDrain.fromRecord(record));
             resumedPartitions.remove(partitionId);
+        } else {
+            drainChanges.remove(partitionId);
+            resumedPartitions.add(partitionId);
         }
     }
 
+    /**
+     * The partitions for which this delta replayed a drain record that is not a cancellation.
+     */
     public Set<Integer> drainingPartitions() {
-        return drainingPartitionDeadlines.keySet();
+        return drainChanges.keySet();
     }
 
+    public Map<Integer, PartitionDrain> drainChanges() {
+        return drainChanges;
+    }
+
+    /**
+     * The partitions whose drain this delta cancelled.
+     */
     public Set<Integer> resumedPartitions() {
         return resumedPartitions;
     }
@@ -184,11 +209,12 @@ public final class TopicDelta {
 
     public void replay(PartitionRecord record) {
         int partitionId = record.partitionId();
-        partitionIdHighWatermark = Math.max(partitionIdHighWatermark, partitionId + 1);
+        // The ID exists again, so where it ended before now lives in its registration.
+        removedPartitionEntries.remove(partitionId);
         PartitionRegistration imagePartition = image.partitions().get(partitionId);
         if (removedPartitions.remove(partitionId)) {
-            // The ID was removed earlier in this delta and is now created again as a new incarnation.
-            // Keep the removed registration so that replicas of the old incarnation can be cleaned up.
+            // The ID was removed earlier in this delta and is now created again. Keep the removed registration
+            // so that replicas which hold the removed data can be cleaned up.
             resumedPartitions.add(partitionId);
             if (imagePartition != null) {
                 recreatedPartitions.add(partitionId);
@@ -258,6 +284,17 @@ public final class TopicDelta {
         }
     }
 
+    /**
+     * The drain state of a retained partition after this delta, or null if it is not draining.
+     */
+    private PartitionDrain drainAfter(int partitionId) {
+        if (removedPartitions.contains(partitionId) || resumedPartitions.contains(partitionId)) {
+            return null;
+        }
+        PartitionDrain changed = drainChanges.get(partitionId);
+        return changed != null ? changed : image.drains().get(partitionId);
+    }
+
     public TopicImage apply() {
         Map<Integer, PartitionRegistration> newPartitions = new HashMap<>();
         for (Entry<Integer, PartitionRegistration> entry : image.partitions().entrySet()) {
@@ -277,21 +314,11 @@ public final class TopicDelta {
                 newPartitions.put(entry.getKey(), entry.getValue());
             }
         }
-        Map<Integer, Long> newDraining = new HashMap<>(image.drainingPartitionDeadlines());
-        newDraining.putAll(drainingPartitionDeadlines);
-        newDraining.keySet().removeAll(resumedPartitions);
-        newDraining.keySet().removeAll(removedPartitions);
-        Set<Integer> newForcedDraining = new HashSet<>(image.forcedDrainingPartitions());
-        // A new drain record replaces the previous override, including when force is false.
-        newForcedDraining.removeAll(drainingPartitionDeadlines.keySet());
-        newForcedDraining.addAll(forcedDrainingPartitions);
-        newForcedDraining.retainAll(newDraining.keySet());
-        Map<Integer, Integer> newDrainConfirmed = new HashMap<>(image.drainConfirmedPartitionEpochs());
-        newDrainConfirmed.keySet().removeAll(drainingPartitionDeadlines.keySet());
-        newDrainConfirmed.putAll(drainConfirmedPartitionEpochs);
-        newDrainConfirmed.keySet().retainAll(newDraining.keySet());
-        return new TopicImage(image.name(), image.id(), newPartitions, newDraining, partitionIdHighWatermark,
-            newForcedDraining, recreationLeaderEpoch, newDrainConfirmed);
+        Map<Integer, PartitionDrain> newDrains = new HashMap<>(image.drains());
+        newDrains.putAll(drainChanges);
+        newDrains.keySet().removeAll(resumedPartitions);
+        newDrains.keySet().removeAll(removedPartitions);
+        return new TopicImage(image.name(), image.id(), newPartitions, newDrains, removedPartitionEntries);
     }
 
     /**
@@ -305,6 +332,7 @@ public final class TopicDelta {
      *   <li>followers: partitions for which the broker is now a follower or follower with isr or replica updates (partition epoch bump on follower)</li>
      *   <li>topicIds: a map of topic names to topic IDs in leaders and followers changes</li>
      *   <li>directoryIds: partitions for which directory id changes or newly added to the broker</li>
+     *   <li>writeStates: local replicas whose write fence or seal may have changed</li>
      * </ul>
      * <p>
      * Leader epoch bumps are a strict subset of all partition epoch bumps, so all partitions in electedLeaders will be in leaders.
@@ -322,8 +350,8 @@ public final class TopicDelta {
         Map<TopicIdPartition, Uuid> directoryIds = new HashMap<>();
 
         Set<Integer> discardedPartitions = new HashSet<>(removedPartitions);
-        // A recreated ID is a new incarnation: delete the replica hosted for the previous one, then
-        // treat the new registration below as a partition this broker has never seen.
+        // A recreated ID continues after data that has been deleted: delete the replica that holds the removed
+        // data, then treat the new registration below as a partition this broker has never seen.
         discardedPartitions.addAll(recreatedPartitions);
         for (int discardedId : discardedPartitions) {
             PartitionRegistration prevPartition = image.partitions().get(discardedId);
@@ -342,7 +370,7 @@ public final class TopicDelta {
                     deletes.add(new TopicPartition(name(), entry.getKey()));
                 }
             } else if (entry.getValue().leader == brokerId) {
-                PartitionRegistration prevPartition = previousIncarnationAwarePartition(entry.getKey());
+                PartitionRegistration prevPartition = previousRegistrationUnlessRecreated(entry.getKey());
                 if (prevPartition == null || prevPartition.partitionEpoch != entry.getValue().partitionEpoch) {
                     TopicPartition tp = new TopicPartition(name(), entry.getKey());
                     LocalReplicaChanges.PartitionInfo partitionInfo = new LocalReplicaChanges.PartitionInfo(id(), entry.getValue());
@@ -353,7 +381,7 @@ public final class TopicDelta {
                     topicIds.putIfAbsent(name(), id());
                 }
             } else {
-                PartitionRegistration prevPartition = previousIncarnationAwarePartition(entry.getKey());
+                PartitionRegistration prevPartition = previousRegistrationUnlessRecreated(entry.getKey());
                 if (prevPartition == null || prevPartition.partitionEpoch != entry.getValue().partitionEpoch) {
                     followers.put(
                         new TopicPartition(name(), entry.getKey()),
@@ -364,7 +392,7 @@ public final class TopicDelta {
             }
 
             try {
-                PartitionRegistration prevPartition = previousIncarnationAwarePartition(entry.getKey());
+                PartitionRegistration prevPartition = previousRegistrationUnlessRecreated(entry.getKey());
                 if (prevPartition == null || prevPartition.directory(brokerId) != entry.getValue().directory(brokerId)) {
                     directoryIds.put(
                         new TopicIdPartition(id(), new TopicPartition(name(), entry.getKey())),
@@ -376,36 +404,38 @@ public final class TopicDelta {
             }
         }
 
-        Set<TopicPartition> draining = new HashSet<>();
-        Set<TopicPartition> resumed = new HashSet<>();
-        Set<Integer> changedState = new HashSet<>(partitionChanges.keySet());
-        changedState.addAll(drainingPartitionDeadlines.keySet());
-        changedState.addAll(resumedPartitions);
-        for (int partitionId : changedState) {
+        // The write fence and the seal of a local replica follow the drain state. They can only have changed
+        // for a partition whose drain record this delta replayed or cancelled. A replica that this delta
+        // registers or changes is included when its partition is draining, so that a replica which is new to
+        // this broker starts with the fence that its partition already has. A snapshot may have skipped a
+        // cancellation, so every partition that it describes is reconciled.
+        Map<TopicPartition, LocalReplicaChanges.WriteState> writeStates = new HashMap<>();
+        Set<Integer> candidates = new HashSet<>(drainChanges.keySet());
+        candidates.addAll(resumedPartitions);
+        for (int partitionId : partitionChanges.keySet()) {
+            if (fromSnapshot || drainAfter(partitionId) != null) {
+                candidates.add(partitionId);
+            }
+        }
+        for (int partitionId : candidates) {
             if (removedPartitions.contains(partitionId)) {
                 continue;
             }
             PartitionRegistration partition = partitionChanges.getOrDefault(partitionId, image.partitions().get(partitionId));
             if (partition != null && Replicas.contains(partition.replicas, brokerId)) {
-                TopicPartition topicPartition = new TopicPartition(name(), partitionId);
-                if (!resumedPartitions.contains(partitionId) &&
-                        (drainingPartitionDeadlines.containsKey(partitionId) || image.drainingPartitions().contains(partitionId))) {
-                    draining.add(topicPartition);
-                } else {
-                    // Full snapshots omit canceled drains; reconcile active state for every touched replica.
-                    resumed.add(topicPartition);
-                }
+                writeStates.put(new TopicPartition(name(), partitionId),
+                    LocalReplicaChanges.WriteState.of(drainAfter(partitionId)));
             }
         }
 
-        return new LocalReplicaChanges(deletes, electedLeaders, leaders, followers, topicIds, directoryIds, draining, resumed);
+        return new LocalReplicaChanges(deletes, electedLeaders, leaders, followers, topicIds, directoryIds, writeStates);
     }
 
     /**
-     * The registration in the previous image that the changed partition continues, or null when
-     * the partition is new or a new incarnation of a recreated ID.
+     * The registration in the previous image that the changed partition continues, or null when the partition
+     * is new or its ID was removed and created again.
      */
-    private PartitionRegistration previousIncarnationAwarePartition(int partitionId) {
+    private PartitionRegistration previousRegistrationUnlessRecreated(int partitionId) {
         return recreatedPartitions.contains(partitionId) ? null : image.partitions().get(partitionId);
     }
 

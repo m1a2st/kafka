@@ -201,7 +201,6 @@ public class KRaftMetadataCache implements MetadataCache {
         List<DescribeTopicPartitionsResponsePartition> result = new ArrayList<>();
         final Set<Integer> partitions = topic.partitions().keySet();
         final int upperIndex = Math.min(topic.partitions().size(), startIndex + maxCount);
-        Set<Integer> draining = topic.drainingPartitions();
         for (int partitionId = startIndex; partitionId < upperIndex; partitionId++) {
             PartitionRegistration partition = topic.partitions().get(partitionId);
             if (partition == null) {
@@ -212,6 +211,7 @@ public class KRaftMetadataCache implements MetadataCache {
             List<Integer> filteredIsr = maybeFilterAliveReplicas(image, partition.isr, listenerName, false);
             List<Integer> offlineReplicas = getOfflineReplicas(image, partition, listenerName);
             Optional<Node> maybeLeader = getAliveEndpoint(image, partition.leader, listenerName);
+            PartitionDrain drain = topic.drains().get(partitionId);
             result.add(new DescribeTopicPartitionsResponsePartition()
                 .setPartitionIndex(partitionId)
                 .setLeaderId(maybeLeader.map(Node::id).orElse(MetadataResponse.NO_LEADER_ID))
@@ -221,8 +221,9 @@ public class KRaftMetadataCache implements MetadataCache {
                 .setOfflineReplicas(offlineReplicas)
                 .setEligibleLeaderReplicas(Replicas.toList(partition.elr))
                 .setLastKnownElr(Replicas.toList(partition.lastKnownElr))
-                .setIsDraining(draining.contains(partitionId))
-                .setDrainDeadlineMs(topic.drainingPartitionDeadlines().getOrDefault(partitionId, -1L)));
+                .setDrainState(topic.drainState(partitionId).id())
+                .setDrainWriteFenceMs(drain == null ? -1L : drain.writeFenceMs())
+                .setDrainDeadlineMs(drain == null ? -1L : drain.deadlineMs()));
         }
         return Map.entry(Optional.of(result), (upperIndex < partitions.size()) ? upperIndex : -1);
     }
@@ -409,6 +410,12 @@ public class KRaftMetadataCache implements MetadataCache {
         return currentImage.cluster().brokers().values().stream()
             .flatMap(broker -> broker.node(listenerName.value()).stream())
             .collect(Collectors.toList());
+    }
+
+    @Override
+    public boolean isPartitionRemoved(String topicName, int partitionId) {
+        TopicImage topic = currentImage.topics().getTopic(topicName);
+        return topic != null && topic.isPartitionRemoved(partitionId);
     }
 
     @Override

@@ -18,10 +18,14 @@
 package org.apache.kafka.controller.metrics;
 
 import org.apache.kafka.common.Uuid;
+import org.apache.kafka.common.metadata.PartitionChangeRecord;
 import org.apache.kafka.common.metadata.PartitionDrainingRecord;
+import org.apache.kafka.common.metadata.PartitionRecord;
 import org.apache.kafka.common.metadata.RemovePartitionRecord;
 import org.apache.kafka.common.metadata.RemoveTopicRecord;
+import org.apache.kafka.common.metadata.TopicRecord;
 import org.apache.kafka.common.protocol.ApiMessage;
+import org.apache.kafka.common.utils.MockTime;
 import org.apache.kafka.image.AclsImage;
 import org.apache.kafka.image.ClientQuotasImage;
 import org.apache.kafka.image.ClusterImage;
@@ -39,6 +43,7 @@ import org.apache.kafka.image.loader.LogDeltaManifest;
 import org.apache.kafka.image.loader.SnapshotManifest;
 import org.apache.kafka.image.writer.ImageReWriter;
 import org.apache.kafka.image.writer.ImageWriterOptions;
+import org.apache.kafka.metadata.PartitionDrain;
 import org.apache.kafka.raft.LeaderAndEpoch;
 import org.apache.kafka.server.common.MetadataVersion;
 import org.apache.kafka.server.fault.MockFaultHandler;
@@ -50,6 +55,7 @@ import com.yammer.metrics.core.MetricsRegistry;
 
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
 
@@ -63,12 +69,15 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 
 public class ControllerMetadataMetricsPublisherTest {
+    private static final long NOW = 10_000L;
+
     static class TestEnv implements AutoCloseable {
         MockFaultHandler faultHandler =
                 new MockFaultHandler("ControllerMetadataMetricsPublisher");
         MetricsRegistry registry = new MetricsRegistry();
+        MockTime time = new MockTime(0, NOW, 0L);
         ControllerMetadataMetrics metrics =
-                new ControllerMetadataMetrics(Optional.of(registry));
+                new ControllerMetadataMetrics(Optional.of(registry), time);
         ControllerMetadataMetricsPublisher publisher;
 
         TestEnv() {
@@ -182,48 +191,48 @@ public class ControllerMetadataMetricsPublisherTest {
             assertEquals(0, env.metrics.metadataErrorCount());
         }
     }
-    @Test
-    public void testDrainingMetricsAfterSnapshotResumeAndRemoval() {
-        try (TestEnv env = new TestEnv()) {
-            Uuid topicId = TOPICS_IMAGE1.getTopic("bar").id();
-            MetadataDelta draining = new MetadataDelta.Builder().setImage(IMAGE1).build();
-            draining.replay(new PartitionDrainingRecord().setTopicId(topicId).setPartitionId(2).setDeadlineMs(1000));
-            MetadataImage drainingImage = draining.apply(MetadataProvenance.EMPTY);
-            env.publisher.onMetadataUpdate(draining, drainingImage, fakeManifest(true));
-            assertEquals(1, env.metrics.drainingPartitionCount());
 
-            MetadataDelta resume = new MetadataDelta.Builder().setImage(drainingImage).build();
-            resume.replay(new PartitionDrainingRecord().setTopicId(topicId).setPartitionId(2).setDeadlineMs(-1));
-            MetadataImage resumedImage = resume.apply(MetadataProvenance.EMPTY);
-            env.publisher.onMetadataUpdate(resume, resumedImage, fakeManifest(false));
-            assertEquals(0, env.metrics.drainingPartitionCount());
-            assertEquals(7, env.metrics.globalPartitionCount());
-
-            MetadataDelta removed = new MetadataDelta.Builder().setImage(resumedImage).build();
-            removed.replay(new PartitionDrainingRecord().setTopicId(topicId).setPartitionId(2).setDeadlineMs(2000));
-            removed.replay(new RemovePartitionRecord().setTopicId(topicId).setPartitionId(2));
-            env.publisher.onMetadataUpdate(removed, removed.apply(MetadataProvenance.EMPTY), fakeManifest(false));
-            assertEquals(0, env.metrics.drainingPartitionCount());
-            assertEquals(6, env.metrics.globalPartitionCount());
-        }
-    }
+    // ---- partition drains
 
     private static final Uuid BAR_ID = TOPICS_IMAGE1.getTopic("bar").id();
+    private static final Uuid FOO_ID = TOPICS_IMAGE1.getTopic("foo").id();
 
-    private static MetadataImage drainingImage(int... partitionIds) {
-        MetadataDelta delta = new MetadataDelta.Builder().setImage(IMAGE1).build();
-        for (int partitionId : partitionIds) {
-            delta.replay(drainRecord(partitionId, 1000));
-        }
-        return delta.apply(MetadataProvenance.EMPTY);
+    /**
+     * A drain record of a partition of topic bar in its write grace period.
+     */
+    private static PartitionDrainingRecord graceRecord(int partitionId, long writeFenceMs, long deadlineMs) {
+        return new PartitionDrain(deadlineMs, writeFenceMs, false, PartitionDrain.NO_CONFIRMATION, false,
+            PartitionDrain.NO_FINAL_OFFSET).toRecord(BAR_ID, partitionId);
     }
 
-    private static PartitionDrainingRecord drainRecord(int partitionId, long deadlineMs) {
-        return new PartitionDrainingRecord().setTopicId(BAR_ID).setPartitionId(partitionId).setDeadlineMs(deadlineMs);
+    /**
+     * A drain record of a partition of topic bar whose writes are fenced.
+     */
+    private static PartitionDrainingRecord fencedRecord(int partitionId, long deadlineMs) {
+        return fencedDrain(deadlineMs).toRecord(BAR_ID, partitionId);
+    }
+
+    private static PartitionDrain fencedDrain(long deadlineMs) {
+        return new PartitionDrain(deadlineMs, 0L, true, PartitionDrain.NO_CONFIRMATION, false, PartitionDrain.NO_FINAL_OFFSET);
+    }
+
+    private static PartitionDrainingRecord cancelRecord(int partitionId) {
+        return PartitionDrain.cancellation(BAR_ID, partitionId);
     }
 
     private static RemovePartitionRecord removeRecord(int partitionId) {
-        return new RemovePartitionRecord().setTopicId(BAR_ID).setPartitionId(partitionId);
+        return new RemovePartitionRecord().setTopicId(BAR_ID).setPartitionId(partitionId).setFinalOffset(0L);
+    }
+
+    /**
+     * IMAGE1 with the given partitions of topic bar draining, fenced, and past their deadline.
+     */
+    private static MetadataImage drainingImage(int... partitionIds) {
+        MetadataDelta delta = new MetadataDelta.Builder().setImage(IMAGE1).build();
+        for (int partitionId : partitionIds) {
+            delta.replay(fencedRecord(partitionId, NOW - 1));
+        }
+        return delta.apply(MetadataProvenance.EMPTY);
     }
 
     private static void publishSnapshot(TestEnv env, MetadataImage image) {
@@ -253,12 +262,38 @@ public class ControllerMetadataMetricsPublisherTest {
     }
 
     @SuppressWarnings("unchecked")
-    private static void assertDrainGauges(TestEnv env, int expected) {
-        assertEquals(expected, env.metrics.drainingPartitionCount());
-        for (String name : new String[] {"DrainingPartitionCount", "PendingDrainRemovals"}) {
-            Gauge<Integer> gauge = (Gauge<Integer>) env.registry.allMetrics().get(drainMetricName(name));
-            assertNotNull(gauge, name + " must be registered");
-            assertEquals(expected, gauge.value(), name);
+    private static int gauge(TestEnv env, String name) {
+        Gauge<Integer> gauge = (Gauge<Integer>) env.registry.allMetrics().get(drainMetricName(name));
+        assertNotNull(gauge, name + " must be registered");
+        return gauge.value();
+    }
+
+    /**
+     * Check both drain gauges, through the metrics object and through the registry.
+     */
+    private static void assertDrainGauges(TestEnv env, int expectedDraining, int expectedPending) {
+        assertEquals(expectedDraining, env.metrics.drainingPartitionCount(), "DrainingPartitionCount");
+        assertEquals(expectedDraining, gauge(env, "DrainingPartitionCount"), "DrainingPartitionCount");
+        assertEquals(expectedPending, env.metrics.pendingDrainRemovals(), "PendingDrainRemovals");
+        assertEquals(expectedPending, gauge(env, "PendingDrainRemovals"), "PendingDrainRemovals");
+    }
+
+    @Test
+    public void testDrainingMetricsAfterSnapshotResumeAndRemoval() {
+        try (TestEnv env = new TestEnv()) {
+            MetadataDelta draining = new MetadataDelta.Builder().setImage(IMAGE1).build();
+            draining.replay(graceRecord(2, NOW + 100, NOW + 200));
+            MetadataImage drainingImage = draining.apply(MetadataProvenance.EMPTY);
+            env.publisher.onMetadataUpdate(draining, drainingImage, fakeManifest(true));
+            assertDrainGauges(env, 1, 0);
+
+            MetadataImage resumedImage = publishLog(env, drainingImage, cancelRecord(2));
+            assertDrainGauges(env, 0, 0);
+            assertEquals(7, env.metrics.globalPartitionCount());
+
+            publishLog(env, resumedImage, fencedRecord(2, NOW - 1), removeRecord(2));
+            assertDrainGauges(env, 0, 0);
+            assertEquals(6, env.metrics.globalPartitionCount());
         }
     }
 
@@ -267,12 +302,12 @@ public class ControllerMetadataMetricsPublisherTest {
         try (TestEnv env = new TestEnv()) {
             env.publisher.onControllerChange(LeaderAndEpoch.UNKNOWN);
             publishSnapshot(env, drainingImage(2));
-            assertDrainGauges(env, 0);
+            assertDrainGauges(env, 0, 0);
             assertEquals(7, env.metrics.globalPartitionCount());
             env.publisher.onControllerChange(new LeaderAndEpoch(OptionalInt.of(0), 2));
-            assertDrainGauges(env, 1);
+            assertDrainGauges(env, 1, 1);
             env.publisher.onControllerChange(new LeaderAndEpoch(OptionalInt.empty(), 3));
-            assertDrainGauges(env, 0);
+            assertDrainGauges(env, 0, 0);
         }
     }
 
@@ -281,11 +316,11 @@ public class ControllerMetadataMetricsPublisherTest {
         try (TestEnv env = new TestEnv(42)) {
             env.publisher.onControllerChange(new LeaderAndEpoch(OptionalInt.of(0), 2));
             publishSnapshot(env, drainingImage(1, 2));
-            assertDrainGauges(env, 0);
+            assertDrainGauges(env, 0, 0);
             env.publisher.onControllerChange(new LeaderAndEpoch(OptionalInt.of(42), 3));
-            assertDrainGauges(env, 2);
+            assertDrainGauges(env, 2, 2);
             env.publisher.onControllerChange(new LeaderAndEpoch(OptionalInt.empty(), 4));
-            assertDrainGauges(env, 0);
+            assertDrainGauges(env, 0, 0);
         }
     }
 
@@ -294,18 +329,19 @@ public class ControllerMetadataMetricsPublisherTest {
         try (TestEnv env = new TestEnv()) {
             env.publisher.onControllerChange(new LeaderAndEpoch(OptionalInt.of(1), 2));
             publishSnapshot(env, IMAGE1);
-            MetadataImage image = publishLog(env, IMAGE1, drainRecord(2, 1000));
-            assertDrainGauges(env, 0);
+            MetadataImage image = publishLog(env, IMAGE1, fencedRecord(2, NOW - 1));
+            assertDrainGauges(env, 0, 0);
             assertEquals(7, env.metrics.globalPartitionCount());
+            // The controller that becomes active reports the committed state at once.
             env.publisher.onControllerChange(new LeaderAndEpoch(OptionalInt.of(0), 3));
-            assertDrainGauges(env, 1);
+            assertDrainGauges(env, 1, 1);
             env.publisher.onControllerChange(new LeaderAndEpoch(OptionalInt.of(0), 4));
-            assertDrainGauges(env, 1);
+            assertDrainGauges(env, 1, 1);
             env.publisher.onControllerChange(new LeaderAndEpoch(OptionalInt.of(1), 5));
-            image = publishLog(env, image, drainRecord(1, 2000));
-            assertDrainGauges(env, 0);
+            image = publishLog(env, image, graceRecord(1, NOW + 100, NOW + 200));
+            assertDrainGauges(env, 0, 0);
             env.publisher.onControllerChange(new LeaderAndEpoch(OptionalInt.of(0), 6));
-            assertDrainGauges(env, 2);
+            assertDrainGauges(env, 2, 1);
             assertEquals(7, env.metrics.globalPartitionCount());
         }
     }
@@ -315,14 +351,14 @@ public class ControllerMetadataMetricsPublisherTest {
         try (TestEnv env = new TestEnv()) {
             MetadataImage image = drainingImage(1, 2);
             publishSnapshot(env, image);
-            assertDrainGauges(env, 2);
+            assertDrainGauges(env, 2, 2);
             assertEquals(0L, completedDrains(env));
-            image = publishLog(env, image, drainRecord(2, -1));
-            assertDrainGauges(env, 1);
+            image = publishLog(env, image, cancelRecord(2));
+            assertDrainGauges(env, 1, 1);
             assertEquals(0L, completedDrains(env));
             assertEquals(7, env.metrics.globalPartitionCount());
             publishLog(env, image, removeRecord(1));
-            assertDrainGauges(env, 0);
+            assertDrainGauges(env, 0, 0);
             assertEquals(1L, completedDrains(env));
             assertEquals(6, env.metrics.globalPartitionCount());
         }
@@ -332,15 +368,15 @@ public class ControllerMetadataMetricsPublisherTest {
     public void testCoalescedDrainAndRemoveRecordsCountEachCompletion() {
         try (TestEnv env = new TestEnv()) {
             publishSnapshot(env, IMAGE1);
-            MetadataImage image = publishLog(env, IMAGE1, drainRecord(2, 1000), removeRecord(2));
-            assertDrainGauges(env, 0);
+            MetadataImage image = publishLog(env, IMAGE1, fencedRecord(2, NOW - 1), removeRecord(2));
+            assertDrainGauges(env, 0, 0);
             assertEquals(1L, completedDrains(env));
-            image = publishLog(env, image, drainRecord(1, 2000), drainRecord(1, -1));
-            assertDrainGauges(env, 0);
+            image = publishLog(env, image, fencedRecord(1, NOW - 1), cancelRecord(1));
+            assertDrainGauges(env, 0, 0);
             assertEquals(1L, completedDrains(env));
-            publishLog(env, image, drainRecord(1, 3000).setForce(true), removeRecord(1),
-                    drainRecord(0, 3000), removeRecord(0));
-            assertDrainGauges(env, 0);
+            publishLog(env, image, fencedRecord(1, NOW - 1), removeRecord(1),
+                    fencedRecord(0, NOW - 1), removeRecord(0));
+            assertDrainGauges(env, 0, 0);
             assertEquals(3L, completedDrains(env));
             assertEquals(4, env.metrics.globalPartitionCount());
         }
@@ -352,7 +388,7 @@ public class ControllerMetadataMetricsPublisherTest {
             MetadataImage image = drainingImage(2);
             publishSnapshot(env, image);
             image = publishLog(env, image, removeRecord(2), removeRecord(2), removeRecord(99));
-            assertDrainGauges(env, 0);
+            assertDrainGauges(env, 0, 0);
             assertEquals(1L, completedDrains(env));
             assertEquals(6, env.metrics.globalPartitionCount());
             publishLog(env, image, removeRecord(2));
@@ -366,8 +402,9 @@ public class ControllerMetadataMetricsPublisherTest {
         try (TestEnv env = new TestEnv()) {
             MetadataImage image = drainingImage(1, 2);
             publishSnapshot(env, image);
+            assertDrainGauges(env, 2, 2);
             publishLog(env, image, new RemoveTopicRecord().setTopicId(BAR_ID));
-            assertDrainGauges(env, 0);
+            assertDrainGauges(env, 0, 0);
             assertEquals(0L, completedDrains(env));
             assertEquals(2, env.metrics.globalTopicCount());
             assertEquals(4, env.metrics.globalPartitionCount());
@@ -380,7 +417,7 @@ public class ControllerMetadataMetricsPublisherTest {
             MetadataImage image = drainingImage(2);
             publishSnapshot(env, image);
             publishLog(env, image, removeRecord(2), new RemoveTopicRecord().setTopicId(BAR_ID));
-            assertDrainGauges(env, 0);
+            assertDrainGauges(env, 0, 0);
             assertEquals(1L, completedDrains(env));
             assertEquals(4, env.metrics.globalPartitionCount());
         }
@@ -392,19 +429,21 @@ public class ControllerMetadataMetricsPublisherTest {
         try (TestEnv env = new TestEnv()) {
             MetadataImage image = drainingImage(2);
             publishSnapshot(env, image);
+            assertDrainGauges(env, 1, 1);
             publishSnapshot(env, IMAGE1);
-            assertDrainGauges(env, 0);
+            assertDrainGauges(env, 0, 0);
             assertEquals(0L, completedDrains(env));
             publishSnapshot(env, image);
+            assertDrainGauges(env, 1, 1);
             removedImage = publishLog(env, image, removeRecord(2));
             assertEquals(1L, completedDrains(env));
             publishSnapshot(env, removedImage);
-            assertDrainGauges(env, 0);
+            assertDrainGauges(env, 0, 0);
             assertEquals(1L, completedDrains(env));
         }
         try (TestEnv restarted = new TestEnv()) {
             publishSnapshot(restarted, removedImage);
-            assertDrainGauges(restarted, 0);
+            assertDrainGauges(restarted, 0, 0);
             assertEquals(0L, completedDrains(restarted));
         }
     }
@@ -416,20 +455,194 @@ public class ControllerMetadataMetricsPublisherTest {
             MetadataImage image = drainingImage(2);
             publishSnapshot(env, image);
             image = publishLog(env, image, removeRecord(2));
-            assertDrainGauges(env, 0);
+            assertDrainGauges(env, 0, 0);
             assertEquals(0L, completedDrains(env));
             env.publisher.onControllerChange(new LeaderAndEpoch(OptionalInt.of(0), 3));
-            assertDrainGauges(env, 0);
+            assertDrainGauges(env, 0, 0);
             assertEquals(0L, completedDrains(env));
-            image = publishLog(env, image, drainRecord(1, 2000), removeRecord(1));
+            image = publishLog(env, image, fencedRecord(1, NOW - 1), removeRecord(1));
             assertEquals(1L, completedDrains(env));
             env.publisher.onControllerChange(new LeaderAndEpoch(OptionalInt.of(1), 4));
-            publishLog(env, image, drainRecord(0, 3000), removeRecord(0));
+            publishLog(env, image, fencedRecord(0, NOW - 1), removeRecord(0));
             assertEquals(1L, completedDrains(env));
             env.publisher.onControllerChange(new LeaderAndEpoch(OptionalInt.of(0), 5));
-            assertDrainGauges(env, 0);
+            assertDrainGauges(env, 0, 0);
             assertEquals(1L, completedDrains(env));
         }
     }
 
+    @Test
+    public void testPendingDrainRemovalsCountsOnlyFencedDrainsAtOrPastTheirDeadline() {
+        try (TestEnv env = new TestEnv()) {
+            publishSnapshot(env, IMAGE1);
+            // Partition 2: in its grace period, with a planned deadline that has already passed.
+            // Partition 1: fenced, deadline in the future. Partition 0: fenced, deadline now.
+            publishLog(env, IMAGE1,
+                graceRecord(2, NOW - 200, NOW - 100),
+                fencedRecord(1, NOW + 1),
+                fencedRecord(0, NOW));
+            assertDrainGauges(env, 3, 1);
+        }
+    }
+
+    @Test
+    public void testPendingDrainRemovalsRisesWithTheClockWithoutAMetadataChange() {
+        try (TestEnv env = new TestEnv()) {
+            publishSnapshot(env, IMAGE1);
+            publishLog(env, IMAGE1, fencedRecord(2, NOW + 1000), fencedRecord(1, NOW + 2000));
+            assertDrainGauges(env, 2, 0);
+            env.time.sleep(999);
+            assertDrainGauges(env, 2, 0);
+            env.time.sleep(1);
+            assertDrainGauges(env, 2, 1);
+            env.time.sleep(1000);
+            assertDrainGauges(env, 2, 2);
+        }
+    }
+
+    @Test
+    public void testPendingDrainRemovalsThroughEveryStepOfADrain() {
+        try (TestEnv env = new TestEnv()) {
+            publishSnapshot(env, IMAGE1);
+            MetadataImage image = publishLog(env, IMAGE1, graceRecord(2, NOW + 100, NOW + 200));
+            assertDrainGauges(env, 1, 0);
+            env.time.sleep(100);
+            image = publishLog(env, image, fencedRecord(2, NOW + 200));
+            assertDrainGauges(env, 1, 0);
+            // The leader confirms before the deadline: still not pending.
+            image = publishLog(env, image, fencedDrain(NOW + 200).confirmed(200).toRecord(BAR_ID, 2));
+            assertDrainGauges(env, 1, 0);
+            env.time.sleep(100);
+            assertDrainGauges(env, 1, 1);
+            image = publishLog(env, image, fencedDrain(NOW + 200).confirmed(200).seal().toRecord(BAR_ID, 2));
+            assertDrainGauges(env, 1, 1);
+            image = publishLog(env, image,
+                fencedDrain(NOW + 200).confirmed(200).seal().withFinalOffset(55L).toRecord(BAR_ID, 2));
+            assertDrainGauges(env, 1, 1);
+            assertEquals(0L, completedDrains(env));
+            publishLog(env, image, removeRecord(2).setFinalOffset(55L));
+            assertDrainGauges(env, 0, 0);
+            assertEquals(1L, completedDrains(env));
+        }
+    }
+
+    @Test
+    public void testLateFenceRecordMovesThePendingDeadline() {
+        try (TestEnv env = new TestEnv()) {
+            publishSnapshot(env, IMAGE1);
+            MetadataImage image = publishLog(env, IMAGE1, graceRecord(2, NOW + 100, NOW + 200));
+            // The controller records the fence 50 ms late, which moves the deadline by 50 ms.
+            env.time.sleep(150);
+            publishLog(env, image, new PartitionDrain(NOW + 250, NOW + 150, true, PartitionDrain.NO_CONFIRMATION, false,
+                PartitionDrain.NO_FINAL_OFFSET).toRecord(BAR_ID, 2));
+            env.time.sleep(50);
+            assertDrainGauges(env, 1, 0);
+            env.time.sleep(49);
+            assertDrainGauges(env, 1, 0);
+            env.time.sleep(1);
+            assertDrainGauges(env, 1, 1);
+        }
+    }
+
+    @Test
+    public void testSnapshotRebuildsThePendingRemovalDeadlines() {
+        try (TestEnv env = new TestEnv()) {
+            MetadataDelta delta = new MetadataDelta.Builder().setImage(IMAGE1).build();
+            delta.replay(graceRecord(2, NOW - 200, NOW - 100));
+            delta.replay(fencedRecord(1, NOW - 1));
+            delta.replay(fencedRecord(0, NOW + 500));
+            delta.replay(fencedDrain(NOW - 1).toRecord(FOO_ID, 0));
+            MetadataImage image = delta.apply(MetadataProvenance.EMPTY);
+            publishSnapshot(env, image);
+            assertDrainGauges(env, 4, 2);
+            env.time.sleep(500);
+            assertDrainGauges(env, 4, 3);
+
+            // A later snapshot in which the drains are gone leaves no deadline behind.
+            publishSnapshot(env, IMAGE1);
+            assertDrainGauges(env, 0, 0);
+        }
+    }
+
+    @Test
+    public void testSnapshotReplacesDeadlinesKnownFromTheLog() {
+        try (TestEnv env = new TestEnv()) {
+            publishSnapshot(env, IMAGE1);
+            MetadataImage image = publishLog(env, IMAGE1, fencedRecord(2, NOW - 1), fencedRecord(1, NOW - 1));
+            assertDrainGauges(env, 2, 2);
+            // The snapshot was taken after partition 2 was removed and the drain of partition 1 was cancelled.
+            MetadataDelta delta = new MetadataDelta.Builder().setImage(image).build();
+            delta.replay(removeRecord(2));
+            delta.replay(cancelRecord(1));
+            publishSnapshot(env, delta.apply(MetadataProvenance.EMPTY));
+            assertDrainGauges(env, 0, 0);
+            // A snapshot is not a removal that this controller committed.
+            assertEquals(0L, completedDrains(env));
+            assertEquals(6, env.metrics.globalPartitionCount());
+        }
+    }
+
+    @Test
+    public void testDrainsOfDifferentTopicsAreCountedTogether() {
+        try (TestEnv env = new TestEnv()) {
+            publishSnapshot(env, IMAGE1);
+            MetadataImage image = publishLog(env, IMAGE1,
+                fencedRecord(2, NOW - 1),
+                fencedDrain(NOW - 1).toRecord(FOO_ID, 0));
+            assertDrainGauges(env, 2, 2);
+            // Deleting one topic leaves the drain of the other one alone.
+            publishLog(env, image, new RemoveTopicRecord().setTopicId(FOO_ID));
+            assertDrainGauges(env, 1, 1);
+            assertEquals(0L, completedDrains(env));
+        }
+    }
+
+    @Test
+    public void testRecreatedPartitionIsNotPending() {
+        try (TestEnv env = new TestEnv()) {
+            MetadataImage image = drainingImage(2);
+            publishSnapshot(env, image);
+            assertDrainGauges(env, 1, 1);
+            // The removal and the recreation of the ID arrive in one delta.
+            image = publishLog(env, image, removeRecord(2), new PartitionRecord().setTopicId(BAR_ID).setPartitionId(2).
+                setReplicas(List.of(0, 1, 2)).setIsr(List.of(0, 1, 2)).setLeader(0).
+                setLeaderEpoch(101).setStartLeaderEpoch(101).setStartOffset(9L));
+            assertDrainGauges(env, 0, 0);
+            assertEquals(1L, completedDrains(env));
+            assertEquals(7, env.metrics.globalPartitionCount());
+
+            // The recreated partition drains like any other.
+            publishLog(env, image, fencedRecord(2, NOW + 100));
+            assertDrainGauges(env, 1, 0);
+        }
+    }
+
+    @Test
+    public void testPartitionChangeOfADrainingPartitionKeepsTheGauges() {
+        try (TestEnv env = new TestEnv()) {
+            MetadataImage image = drainingImage(2);
+            publishSnapshot(env, image);
+            publishLog(env, image, new PartitionChangeRecord().setTopicId(BAR_ID).setPartitionId(2).setLeader(0));
+            assertDrainGauges(env, 1, 1);
+            assertEquals(7, env.metrics.globalPartitionCount());
+        }
+    }
+
+    @Test
+    public void testTopicCreatedAndDrainedInOneDelta() {
+        try (TestEnv env = new TestEnv()) {
+            publishSnapshot(env, IMAGE1);
+            Uuid newId = Uuid.fromString("Xx3rE6PoRxWUW7ZVjCdxQQ");
+            publishLog(env, IMAGE1,
+                new TopicRecord().setName("new").setTopicId(newId),
+                new PartitionRecord().setTopicId(newId).setPartitionId(0).
+                    setReplicas(List.of(0)).setIsr(List.of(0)).setLeader(0),
+                new PartitionRecord().setTopicId(newId).setPartitionId(1).
+                    setReplicas(List.of(0)).setIsr(List.of(0)).setLeader(0),
+                fencedDrain(NOW - 1).toRecord(newId, 1));
+            assertDrainGauges(env, 1, 1);
+            assertEquals(4, env.metrics.globalTopicCount());
+            assertEquals(9, env.metrics.globalPartitionCount());
+        }
+    }
 }

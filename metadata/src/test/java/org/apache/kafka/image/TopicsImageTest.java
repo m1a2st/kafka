@@ -30,8 +30,10 @@ import org.apache.kafka.common.metadata.TopicRecord;
 import org.apache.kafka.image.writer.ImageWriterOptions;
 import org.apache.kafka.image.writer.RecordListWriter;
 import org.apache.kafka.metadata.LeaderRecoveryState;
+import org.apache.kafka.metadata.PartitionDrain;
 import org.apache.kafka.metadata.PartitionRegistration;
 import org.apache.kafka.metadata.RecordTestUtils;
+import org.apache.kafka.metadata.RemovedPartition;
 import org.apache.kafka.server.common.ApiMessageAndVersion;
 import org.apache.kafka.server.common.MetadataVersion;
 
@@ -705,18 +707,21 @@ public class TopicsImageTest {
         testToImage(finalImage, Optional.of(imageRecords));
     }
 
+    private static final PartitionDrain FOO_DRAIN = new PartitionDrain(1234567890123L, 1234567000000L, true,
+        PartitionDrain.NO_CONFIRMATION, false, PartitionDrain.NO_FINAL_OFFSET);
+    private static final PartitionDrain BAR_DRAIN = new PartitionDrain(1234567890456L, 1234567000456L, false,
+        PartitionDrain.NO_CONFIRMATION, false, PartitionDrain.NO_FINAL_OFFSET);
+
     @Test
-    public void testDrainingDeadlinesSurviveSnapshotRoundTrip() {
+    public void testDrainStateSurvivesSnapshotRoundTrip() {
         TopicsDelta delta = new TopicsDelta(IMAGE1);
-        PartitionDrainingRecord fooDraining = new PartitionDrainingRecord()
-            .setTopicId(FOO_UUID).setPartitionId(0).setDeadlineMs(1234567890123L).setForce(true);
-        PartitionDrainingRecord barDraining = new PartitionDrainingRecord()
-            .setTopicId(BAR_UUID).setPartitionId(0).setDeadlineMs(1234567890456L);
+        PartitionDrainingRecord fooDraining = FOO_DRAIN.toRecord(FOO_UUID, 0);
+        PartitionDrainingRecord barDraining = BAR_DRAIN.toRecord(BAR_UUID, 0);
         delta.replay(fooDraining);
         delta.replay(barDraining);
 
         TopicsImage image = delta.apply();
-        List<ApiMessageAndVersion> snapshotRecords = getImageRecords(image);
+        List<ApiMessageAndVersion> snapshotRecords = getDeletionImageRecords(image);
         Set<PartitionDrainingRecord> drainingRecords = new HashSet<>();
         for (ApiMessageAndVersion record : snapshotRecords) {
             if (record.message() instanceof PartitionDrainingRecord drainingRecord) {
@@ -728,88 +733,126 @@ public class TopicsImageTest {
         TopicsDelta restoredDelta = new TopicsDelta(TopicsImage.EMPTY);
         RecordTestUtils.replayAll(restoredDelta, snapshotRecords);
         assertEquals(image, restoredDelta.apply());
+        testToImage(image, snapshotRecords);
     }
 
     @Test
-    public void testDrainingDeadlineSurvivesSubsequentTopicDelta() {
+    public void testDrainStateSurvivesSubsequentTopicDelta() {
         TopicsDelta delta = new TopicsDelta(IMAGE1);
-        PartitionDrainingRecord drainingRecord = new PartitionDrainingRecord()
-            .setTopicId(FOO_UUID).setPartitionId(0).setDeadlineMs(1234567890123L).setForce(true);
+        PartitionDrainingRecord drainingRecord = FOO_DRAIN.toRecord(FOO_UUID, 0);
         delta.replay(drainingRecord);
 
         TopicsDelta subsequentDelta = new TopicsDelta(delta.apply());
         subsequentDelta.replay(new PartitionChangeRecord()
             .setTopicId(FOO_UUID).setPartitionId(0).setLeader(3));
 
-        List<PartitionDrainingRecord> drainingRecords = getImageRecords(subsequentDelta.apply()).stream()
-            .map(ApiMessageAndVersion::message)
-            .filter(PartitionDrainingRecord.class::isInstance)
-            .map(PartitionDrainingRecord.class::cast)
-            .toList();
-        assertEquals(List.of(drainingRecord), drainingRecords);
+        assertEquals(List.of(drainingRecord), getDrainingRecords(subsequentDelta.apply()));
     }
 
     @Test
-    public void testCancelClearsForcedDrainingState() {
+    public void testCancelClearsDrainState() {
         TopicsDelta draining = new TopicsDelta(IMAGE1);
-        PartitionDrainingRecord drainingRecord = new PartitionDrainingRecord()
-            .setTopicId(FOO_UUID).setPartitionId(0).setDeadlineMs(1000L).setForce(true);
+        PartitionDrainingRecord drainingRecord = FOO_DRAIN.seal().withFinalOffset(5L).toRecord(FOO_UUID, 0);
         draining.replay(drainingRecord);
         TopicsImage drainingImage = draining.apply();
         assertEquals(List.of(drainingRecord), getDrainingRecords(drainingImage));
 
         TopicsDelta resumed = new TopicsDelta(drainingImage);
-        resumed.replay(new PartitionDrainingRecord()
-            .setTopicId(FOO_UUID).setPartitionId(0).setDeadlineMs(-1L).setForce(true));
+        resumed.replay(PartitionDrain.cancellation(FOO_UUID, 0));
         TopicsImage resumedImage = resumed.apply();
         assertEquals(List.of(), getDrainingRecords(resumedImage));
         assertEquals(IMAGE1.getTopic(FOO_UUID).partitions(), resumedImage.getTopic(FOO_UUID).partitions());
+        // Nothing is left of the drain: the image is the one from before it started.
+        assertEquals(IMAGE1, resumedImage);
         testToImage(resumedImage);
 
+        // A later drain starts from an empty state.
         TopicsDelta redraining = new TopicsDelta(resumedImage);
-        PartitionDrainingRecord normalDrain = new PartitionDrainingRecord()
-            .setTopicId(FOO_UUID).setPartitionId(0).setDeadlineMs(2000L);
-        redraining.replay(normalDrain);
-        assertEquals(List.of(normalDrain), getDrainingRecords(redraining.apply()));
+        PartitionDrainingRecord newDrain = BAR_DRAIN.toRecord(FOO_UUID, 0);
+        redraining.replay(newDrain);
+        assertEquals(List.of(newDrain), getDrainingRecords(redraining.apply()));
     }
 
     @Test
-    public void testRemoveClearsForcedDrainingState() {
+    public void testRemoveClearsDrainStateAndListsThePartitionAsRemoved() {
         TopicsDelta draining = new TopicsDelta(IMAGE1);
-        PartitionDrainingRecord drainingRecord = new PartitionDrainingRecord()
-            .setTopicId(FOO_UUID).setPartitionId(0).setDeadlineMs(1000L).setForce(true);
+        PartitionDrainingRecord drainingRecord = FOO_DRAIN.seal().withFinalOffset(5L).toRecord(FOO_UUID, 1);
         draining.replay(drainingRecord);
         TopicsImage drainingImage = draining.apply();
         assertEquals(List.of(drainingRecord), getDrainingRecords(drainingImage));
+        int removedLeaderEpoch = drainingImage.getTopic(FOO_UUID).partitions().get(1).leaderEpoch;
 
         TopicsDelta removed = new TopicsDelta(drainingImage);
-        removed.replay(new RemovePartitionRecord().setTopicId(FOO_UUID).setPartitionId(0));
+        removed.replay(new RemovePartitionRecord().setTopicId(FOO_UUID).setPartitionId(1).setFinalOffset(5L));
         TopicsImage removedImage = removed.apply();
         assertEquals(List.of(), getDrainingRecords(removedImage));
-        assertFalse(removedImage.getTopic(FOO_UUID).partitions().containsKey(0));
-        testToImage(removedImage);
+        assertFalse(removedImage.getTopic(FOO_UUID).partitions().containsKey(1));
+        assertEquals(Map.of(1, new RemovedPartition(5L, removedLeaderEpoch)), removedImage.getTopic(FOO_UUID).removedPartitions());
+
+        // The snapshot of the image carries the removed ID in the topic record, and reloads to the same image.
+        List<ApiMessageAndVersion> snapshotRecords = getDeletionImageRecords(removedImage);
+        TopicRecord fooRecord = snapshotRecords.stream()
+            .filter(record -> record.message() instanceof TopicRecord topic && topic.topicId().equals(FOO_UUID))
+            .map(record -> (TopicRecord) record.message()).findFirst().orElseThrow();
+        assertEquals(List.of(new TopicRecord.RemovedPartition().setPartitionId(1).setFinalOffset(5L)
+            .setFinalLeaderEpoch(removedLeaderEpoch)), fooRecord.removedPartitions());
+        testToImage(removedImage, snapshotRecords);
     }
 
     @Test
-    public void testNormalDrainReplacesInheritedForceOverride() {
+    public void testLaterDrainRecordReplacesInheritedDrainState() {
         TopicsDelta draining = new TopicsDelta(IMAGE1);
-        PartitionDrainingRecord forcedDrain = new PartitionDrainingRecord()
-            .setTopicId(FOO_UUID).setPartitionId(0).setDeadlineMs(1000L).setForce(true);
-        draining.replay(forcedDrain);
+        PartitionDrainingRecord firstDrain = BAR_DRAIN.toRecord(FOO_UUID, 0);
+        draining.replay(firstDrain);
         TopicsImage drainingImage = draining.apply();
-        assertEquals(List.of(forcedDrain), getDrainingRecords(drainingImage));
+        assertEquals(List.of(firstDrain), getDrainingRecords(drainingImage));
 
-        TopicsDelta redraining = new TopicsDelta(drainingImage);
-        PartitionDrainingRecord normalDrain = new PartitionDrainingRecord()
-            .setTopicId(FOO_UUID).setPartitionId(0).setDeadlineMs(2000L);
-        redraining.replay(normalDrain);
-        TopicsImage redrainingImage = redraining.apply();
-        assertEquals(List.of(normalDrain), getDrainingRecords(redrainingImage));
-        testToImage(redrainingImage);
+        TopicsDelta advancing = new TopicsDelta(drainingImage);
+        PartitionDrainingRecord fenced = BAR_DRAIN.fenced(1234567000456L).toRecord(FOO_UUID, 0);
+        advancing.replay(fenced);
+        TopicsImage advancedImage = advancing.apply();
+        assertEquals(List.of(fenced), getDrainingRecords(advancedImage));
+        testToImage(advancedImage, getDeletionImageRecords(advancedImage));
+    }
+
+    @Test
+    public void testDrainAndRemovalRecordsThroughAllIntermediateImages() {
+        // Every way of cutting the records of a whole lifecycle into deltas leads to the same image.
+        List<ApiMessageAndVersion> records = new ArrayList<>(getImageRecords(IMAGE1));
+        PartitionDrain grace = BAR_DRAIN;
+        PartitionDrain fenced = grace.fenced(1234567000456L);
+        PartitionDrain sealed = fenced.confirmed(1).seal();
+        for (PartitionDrain drain : List.of(grace, fenced, fenced.confirmed(1), sealed, sealed.withFinalOffset(9L))) {
+            records.add(new ApiMessageAndVersion(drain.toRecord(FOO_UUID, 1), (short) 0));
+        }
+        records.add(new ApiMessageAndVersion(grace.toRecord(FOO_UUID, 0), (short) 0));
+        records.add(new ApiMessageAndVersion(
+            new RemovePartitionRecord().setTopicId(FOO_UUID).setPartitionId(1).setFinalOffset(9L), (short) 0));
+        records.add(new ApiMessageAndVersion(PartitionDrain.cancellation(FOO_UUID, 0), (short) 0));
+        int removedLeaderEpoch = IMAGE1.getTopic(FOO_UUID).partitions().get(1).leaderEpoch;
+        records.add(new ApiMessageAndVersion(new PartitionRecord().setTopicId(FOO_UUID).setPartitionId(1)
+            .setReplicas(List.of(0, 1)).setIsr(List.of(0, 1)).setLeader(0)
+            .setLeaderEpoch(removedLeaderEpoch + 1).setStartLeaderEpoch(removedLeaderEpoch + 1).setStartOffset(9L), (short) 3));
+
+        TopicsDelta delta = new TopicsDelta(TopicsImage.EMPTY);
+        RecordTestUtils.replayAll(delta, records);
+        TopicsImage finalImage = delta.apply();
+        TopicImage foo = finalImage.getTopic(FOO_UUID);
+        assertTrue(foo.drains().isEmpty());
+        assertTrue(foo.removedPartitions().isEmpty());
+        assertEquals(9L, foo.partitions().get(1).startOffset);
+        assertEquals(removedLeaderEpoch + 1, foo.partitions().get(1).startLeaderEpoch);
+        testToImage(finalImage, records);
+    }
+
+    private static List<ApiMessageAndVersion> getDeletionImageRecords(TopicsImage image) {
+        RecordListWriter writer = new RecordListWriter();
+        image.write(writer, new ImageWriterOptions.Builder(MetadataVersion.IBP_4_5_IV2).build());
+        return writer.records();
     }
 
     private static List<PartitionDrainingRecord> getDrainingRecords(TopicsImage image) {
-        return getImageRecords(image).stream()
+        return getDeletionImageRecords(image).stream()
             .map(ApiMessageAndVersion::message)
             .filter(PartitionDrainingRecord.class::isInstance)
             .map(PartitionDrainingRecord.class::cast)

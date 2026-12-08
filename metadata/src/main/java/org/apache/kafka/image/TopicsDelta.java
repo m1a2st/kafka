@@ -83,9 +83,7 @@ public final class TopicsDelta {
     }
 
     public void replay(TopicRecord record) {
-        TopicDelta delta = new TopicDelta(
-            new TopicImage(record.name(), record.topicId(), Map.of(), Map.of(), record.partitionIdHighWatermark(),
-                Set.of(), record.recreationLeaderEpoch()));
+        TopicDelta delta = TopicDelta.fromRecord(record);
         changedTopics.put(record.topicId(), delta);
         createdTopics.put(record.name(), record.topicId());
     }
@@ -111,8 +109,7 @@ public final class TopicsDelta {
 
     public void replay(PartitionDrainingRecord record) {
         TopicDelta topicDelta = getOrCreateTopicDelta(record.topicId());
-        topicDelta.replayPartitionDraining(record.partitionId(), record.deadlineMs(), record.force(),
-            record.confirmedPartitionEpoch());
+        topicDelta.replay(record);
     }
 
     public void replay(RemovePartitionRecord record) {
@@ -120,7 +117,7 @@ public final class TopicsDelta {
         boolean wasPresent = !topicDelta.removedPartitions().contains(record.partitionId()) &&
                 (topicDelta.partitionChanges().containsKey(record.partitionId()) ||
                         topicDelta.image().partitions().containsKey(record.partitionId()));
-        topicDelta.replayRemovePartition(record.partitionId());
+        topicDelta.replay(record);
         if (wasPresent) {
             numPartitionRemovals++;
         }
@@ -273,8 +270,7 @@ public final class TopicsDelta {
         Map<TopicPartition, LocalReplicaChanges.PartitionInfo> followers = new HashMap<>();
         Map<String, Uuid> topicIds = new HashMap<>();
         Map<TopicIdPartition, Uuid> directoryIds = new HashMap<>();
-        Set<TopicPartition> drainingPartitions = new HashSet<>();
-        Set<TopicPartition> resumedPartitions = new HashSet<>();
+        Map<TopicPartition, LocalReplicaChanges.WriteState> writeStates = new HashMap<>();
 
         for (TopicDelta delta : changedTopics.values()) {
             LocalReplicaChanges changes = delta.localChanges(brokerId);
@@ -283,7 +279,7 @@ public final class TopicsDelta {
             TopicImage previousTopic = image.getTopic(delta.id());
             if (previousTopic != null) {
                 Set<Integer> discardedPartitions = new HashSet<>(delta.removedPartitions());
-                // A recreated ID is a new incarnation: the replica hosted for the previous one is deleted first.
+                // A recreated ID continues after deleted data: the replica that holds the removed data is deleted first.
                 discardedPartitions.addAll(delta.recreatedPartitions());
                 for (int partitionId : discardedPartitions) {
                     PartitionRegistration previous = previousTopic.partitions().get(partitionId);
@@ -297,8 +293,7 @@ public final class TopicsDelta {
             followers.putAll(changes.followers());
             topicIds.putAll(changes.topicIds());
             directoryIds.putAll(changes.directoryIds());
-            drainingPartitions.addAll(changes.drainingPartitions());
-            resumedPartitions.addAll(changes.resumedPartitions());
+            writeStates.putAll(changes.writeStates());
         }
 
         // Add all of the removed topic partitions to the set of locally removed partitions
@@ -311,7 +306,7 @@ public final class TopicsDelta {
             });
         });
 
-        return new LocalReplicaChanges(deletes, electedLeaders, leaders, followers, topicIds, directoryIds, drainingPartitions, resumedPartitions);
+        return new LocalReplicaChanges(deletes, electedLeaders, leaders, followers, topicIds, directoryIds, writeStates);
     }
 
     @Override

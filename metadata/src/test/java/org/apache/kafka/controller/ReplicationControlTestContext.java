@@ -37,6 +37,7 @@ import org.apache.kafka.common.message.CreateTopicsResponseData.CreatableTopicRe
 import org.apache.kafka.common.metadata.BrokerRegistrationChangeRecord;
 import org.apache.kafka.common.metadata.ConfigRecord;
 import org.apache.kafka.common.metadata.FeatureLevelRecord;
+import org.apache.kafka.common.metadata.PartitionDrainingRecord;
 import org.apache.kafka.common.metadata.RegisterBrokerRecord;
 import org.apache.kafka.common.metadata.RemoveTopicRecord;
 import org.apache.kafka.common.protocol.ApiKeys;
@@ -49,6 +50,7 @@ import org.apache.kafka.metadata.BrokerHeartbeatReply;
 import org.apache.kafka.metadata.BrokerRegistration;
 import org.apache.kafka.metadata.BrokerRegistrationInControlledShutdownChange;
 import org.apache.kafka.metadata.FakeKafkaConfigSchema;
+import org.apache.kafka.metadata.KafkaConfigSchema;
 import org.apache.kafka.metadata.LeaderRecoveryState;
 import org.apache.kafka.metadata.PartitionRegistration;
 import org.apache.kafka.metadata.RecordTestUtils;
@@ -90,6 +92,12 @@ class ReplicationControlTestContext {
         private boolean isElrEnabled = false;
         private int maxRecordsPerBatch = KRaftConfigs.CONTROLLER_MAX_RECORDS_PER_BATCH_DEFAULT;
         private final Map<String, Object> staticConfig = new HashMap<>();
+        private KafkaConfigSchema configSchema = FakeKafkaConfigSchema.INSTANCE;
+
+        Builder setConfigSchema(KafkaConfigSchema configSchema) {
+            this.configSchema = configSchema;
+            return this;
+        }
 
         Builder setCreateTopicPolicy(CreateTopicPolicy createTopicPolicy) {
             this.createTopicPolicy = Optional.of(createTopicPolicy);
@@ -127,7 +135,8 @@ class ReplicationControlTestContext {
                 mockTime,
                 isElrEnabled,
                 maxRecordsPerBatch,
-                staticConfig);
+                staticConfig,
+                configSchema);
         }
     }
 
@@ -140,11 +149,41 @@ class ReplicationControlTestContext {
     final ConfigurationControlManager configurationControl;
     final ReplicationControlManager replicationControl;
     final OffsetControlManager offsetControlManager;
+    /**
+     * The metadata log offset of the record that was replayed last. Every replayed record gets the next offset,
+     * as it would in the metadata log, so that requests which name a metadata offset can be checked against it.
+     */
+    private long lastReplayedOffset = -1L;
+    private final List<ApiMessageAndVersion> replayedRecords = new ArrayList<>();
 
     void replay(List<ApiMessageAndVersion> records) {
+        replayedRecords.addAll(records);
         RecordTestUtils.replayAll(clusterControl, records);
         RecordTestUtils.replayAll(configurationControl, records);
-        RecordTestUtils.replayAll(replicationControl, records);
+        for (ApiMessageAndVersion record : records) {
+            lastReplayedOffset++;
+            if (record.message() instanceof PartitionDrainingRecord drainingRecord) {
+                // The controller remembers the offsets of the records that fence and seal a partition.
+                replicationControl.replay(drainingRecord, lastReplayedOffset);
+            } else {
+                RecordTestUtils.replayAll(replicationControl, List.of(record));
+            }
+        }
+    }
+
+    /**
+     * The offset of the last record that this context replayed: the metadata offset that a broker which has
+     * applied everything would report.
+     */
+    long lastReplayedOffset() {
+        return lastReplayedOffset;
+    }
+
+    /**
+     * Every record that this context replayed, in order: the metadata log that a broker would have applied.
+     */
+    List<ApiMessageAndVersion> replayedRecords() {
+        return replayedRecords;
     }
 
     private ReplicationControlTestContext(
@@ -153,7 +192,8 @@ class ReplicationControlTestContext {
         MockTime time,
         boolean isElrEnabled,
         int maxRecordsPerBatch,
-        Map<String, Object> staticConfig
+        Map<String, Object> staticConfig,
+        KafkaConfigSchema configSchema
     ) {
         this.time = time;
         this.featureControl = new FeatureControlManager.Builder().
@@ -185,7 +225,7 @@ class ReplicationControlTestContext {
             setSnapshotRegistry(snapshotRegistry).
             setFeatureControl(featureControl).
             setStaticConfig(staticConfig).
-            setKafkaConfigSchema(FakeKafkaConfigSchema.INSTANCE).
+            setKafkaConfigSchema(configSchema).
             setMaxRecordsPerBatch(KRaftConfigs.CONTROLLER_MAX_RECORDS_PER_BATCH_DEFAULT).
             build();
         this.offsetControlManager = new OffsetControlManager.Builder().
@@ -200,6 +240,7 @@ class ReplicationControlTestContext {
             setClusterControl(clusterControl).
             setCreateTopicPolicy(createTopicPolicy).
             setFeatureControl(featureControl).
+            setTime(time).
             build();
         clusterControl.activate();
     }

@@ -21,9 +21,13 @@ import org.apache.kafka.image.TopicDelta;
 import org.apache.kafka.image.TopicImage;
 import org.apache.kafka.metadata.BrokerRegistration;
 import org.apache.kafka.metadata.PartitionRegistration;
+import org.apache.kafka.server.common.TopicIdPartition;
 
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Map.Entry;
+import java.util.OptionalLong;
 import java.util.Set;
 
 
@@ -52,6 +56,11 @@ class ControllerMetricsChanges {
     private int offlinePartitionsChange = 0;
     private int partitionsWithoutPreferredLeaderChange = 0;
     private int drainingPartitionsChange = 0;
+    /**
+     * The new removal deadline of each partition whose drain changed, or empty if the partition no longer has one:
+     * it is not draining, its writes are not fenced, or it is gone.
+     */
+    private final Map<TopicIdPartition, OptionalLong> drainRemovalDeadlineChanges = new HashMap<>();
     private int uncleanLeaderElection = 0;
     private int electionFromElr = 0;
 
@@ -123,6 +132,8 @@ class ControllerMetricsChanges {
     void handleDeletedTopic(TopicImage deletedTopic) {
         deletedTopic.partitions().values().forEach(prev -> handlePartitionChange(prev, null));
         drainingPartitionsChange -= deletedTopic.drainingPartitions().size();
+        deletedTopic.drains().keySet().forEach(partitionId ->
+            drainRemovalDeadlineChanges.put(new TopicIdPartition(deletedTopic.id(), partitionId), OptionalLong.empty()));
         globalTopicsChange--;
     }
 
@@ -154,6 +165,15 @@ class ControllerMetricsChanges {
                 (wasDraining || topicDelta.drainingPartitions().contains(partitionId));
             drainingPartitionsChange += delta(wasDraining, isDraining);
         }
+        // A removal deadline counts once the write fence is recorded; until then a late fence can still move it.
+        Set<Integer> noLongerFenced = new HashSet<>(topicDelta.removedPartitions());
+        noLongerFenced.addAll(topicDelta.resumedPartitions());
+        noLongerFenced.addAll(topicDelta.recreatedPartitions());
+        noLongerFenced.forEach(partitionId ->
+            drainRemovalDeadlineChanges.put(new TopicIdPartition(topicDelta.id(), partitionId), OptionalLong.empty()));
+        topicDelta.drainChanges().forEach((partitionId, drain) ->
+            drainRemovalDeadlineChanges.put(new TopicIdPartition(topicDelta.id(), partitionId),
+                drain.writesFenced() ? OptionalLong.of(drain.deadlineMs()) : OptionalLong.empty()));
         topicDelta.partitionToUncleanLeaderElectionCount().forEach((partitionId, count) -> uncleanLeaderElection += count);
         topicDelta.partitionToElrElectionCount().forEach((partitionId, count) -> electionFromElr += count);
     }
@@ -208,6 +228,13 @@ class ControllerMetricsChanges {
         if (drainingPartitionsChange != 0) {
             metrics.addToDrainingPartitionCount(drainingPartitionsChange);
         }
+        drainRemovalDeadlineChanges.forEach((partition, deadlineMs) -> {
+            if (deadlineMs.isPresent()) {
+                metrics.setDrainRemovalDeadline(partition.topicId(), partition.partitionId(), deadlineMs.getAsLong());
+            } else {
+                metrics.clearDrainRemovalDeadline(partition.topicId(), partition.partitionId());
+            }
+        });
         if (uncleanLeaderElection > 0) {
             metrics.updateUncleanLeaderElection(uncleanLeaderElection);
             uncleanLeaderElection = 0;

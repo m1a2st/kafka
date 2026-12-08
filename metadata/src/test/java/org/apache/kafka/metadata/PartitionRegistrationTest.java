@@ -33,6 +33,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import java.nio.ByteBuffer;
@@ -478,5 +479,138 @@ public class PartitionRegistrationTest {
                 setPartitionEpoch(0);
         PartitionRegistration registration = new PartitionRegistration(record);
         assertArrayEquals(new Uuid[]{DirectoryId.MIGRATING, DirectoryId.MIGRATING}, registration.directories);
+    }
+
+    private static PartitionRegistration.Builder recreatedBuilder() {
+        return new PartitionRegistration.Builder().
+            setReplicas(new int[] {1, 2, 3}).
+            setDirectories(DirectoryId.migratingArray(3)).
+            setIsr(new int[] {1, 2}).
+            setLeader(1).
+            setLeaderRecoveryState(LeaderRecoveryState.RECOVERED).
+            setLeaderEpoch(8).
+            setPartitionEpoch(0);
+    }
+
+    @Test
+    public void testStartLeaderEpochAndStartOffsetDefaultToZero() {
+        PartitionRegistration registration = recreatedBuilder().build();
+        assertEquals(0, registration.startLeaderEpoch);
+        assertEquals(0L, registration.startOffset);
+        assertEquals(0, new PartitionRegistration(new PartitionRecord().
+            setReplicas(List.of(0)).setIsr(List.of(0)).setLeader(0)).startLeaderEpoch);
+        assertEquals(0L, new PartitionRegistration(new PartitionRecord().
+            setReplicas(List.of(0)).setIsr(List.of(0)).setLeader(0)).startOffset);
+    }
+
+    @Test
+    public void testRecreatedPartitionRecordRoundTrip() {
+        PartitionRegistration registration = recreatedBuilder().setStartLeaderEpoch(8).setStartOffset(12345L).build();
+        assertEquals(8, registration.startLeaderEpoch);
+        assertEquals(12345L, registration.startOffset);
+        Uuid topicId = Uuid.fromString("OGdAI5nxT_m-ds3rJMqPLA");
+
+        ApiMessageAndVersion record = registration.toRecord(topicId, 4,
+            new ImageWriterOptions.Builder(MetadataVersion.IBP_4_5_IV2).build());
+        assertEquals(3, record.version());
+        PartitionRecord partitionRecord = (PartitionRecord) record.message();
+        assertEquals(8, partitionRecord.startLeaderEpoch());
+        assertEquals(12345L, partitionRecord.startOffset());
+        assertEquals(registration, new PartitionRegistration(partitionRecord));
+
+        // The record survives serialization at the version that it was written with.
+        ObjectSerializationCache cache = new ObjectSerializationCache();
+        ByteBuffer buffer = ByteBuffer.allocate(partitionRecord.size(cache, record.version()));
+        partitionRecord.write(new ByteBufferAccessor(buffer), cache, record.version());
+        buffer.flip();
+        assertEquals(registration, new PartitionRegistration(new PartitionRecord(new ByteBufferAccessor(buffer), record.version())));
+    }
+
+    @Test
+    public void testPartitionRecordVersionThreeWithoutAStart() {
+        PartitionRegistration registration = recreatedBuilder().build();
+        ApiMessageAndVersion record = registration.toRecord(Uuid.fromString("OGdAI5nxT_m-ds3rJMqPLA"), 4,
+            new ImageWriterOptions.Builder(MetadataVersion.IBP_4_5_IV2).build());
+        assertEquals(3, record.version());
+        assertEquals(0, ((PartitionRecord) record.message()).startLeaderEpoch());
+        assertEquals(0L, ((PartitionRecord) record.message()).startOffset());
+        assertEquals(registration, new PartitionRegistration((PartitionRecord) record.message()));
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = MetadataVersion.class, names = {"IBP_3_7_IV0", "IBP_4_0_IV1", "IBP_4_4_IV2", "IBP_4_5_IV1", "IBP_4_5_IV2"})
+    public void testStartOfARecreatedPartitionNeedsTheMetadataVersionThatSupportsDeletion(MetadataVersion metadataVersion) {
+        PartitionRegistration registration = recreatedBuilder().setStartLeaderEpoch(8).setStartOffset(12345L).build();
+        List<UnwritableMetadataException> exceptions = new ArrayList<>();
+        ImageWriterOptions options = new ImageWriterOptions.Builder(metadataVersion).
+            setEligibleLeaderReplicasEnabled(metadataVersion.isElrSupported()).
+            setLossHandler(exceptions::add).
+            build();
+        ApiMessageAndVersion record = registration.toRecord(Uuid.fromString("OGdAI5nxT_m-ds3rJMqPLA"), 4, options);
+        PartitionRecord partitionRecord = (PartitionRecord) record.message();
+        assertEquals(metadataVersion.partitionRecordVersion(), record.version());
+        if (metadataVersion.isDeletePartitionsSupported()) {
+            assertEquals(3, record.version());
+            assertEquals(8, partitionRecord.startLeaderEpoch());
+            assertEquals(12345L, partitionRecord.startOffset());
+            assertTrue(exceptions.isEmpty());
+        } else {
+            // The start cannot be represented: the loss is reported, and the record is writable at its version.
+            assertTrue(record.version() < 3);
+            assertEquals(0, partitionRecord.startLeaderEpoch());
+            assertEquals(0L, partitionRecord.startOffset());
+            assertEquals(1, exceptions.size());
+            assertEquals("the start leader epoch and start offset of one or more recreated partitions", exceptions.get(0).loss());
+            assertEquals(metadataVersion, exceptions.get(0).metadataVersion());
+            partitionRecord.size(new ObjectSerializationCache(), record.version());
+        }
+    }
+
+    @Test
+    public void testStartOfARecreatedPartitionCannotBeDroppedSilently() {
+        PartitionRegistration registration = recreatedBuilder().setStartLeaderEpoch(8).setStartOffset(12345L).build();
+        assertThrows(UnwritableMetadataException.class, () -> registration.toRecord(
+            Uuid.fromString("OGdAI5nxT_m-ds3rJMqPLA"), 4, new ImageWriterOptions.Builder(MetadataVersion.IBP_4_5_IV1).build()));
+        // Either of the two values alone marks a recreated partition.
+        assertThrows(UnwritableMetadataException.class, () -> recreatedBuilder().setStartLeaderEpoch(8).build().toRecord(
+            Uuid.fromString("OGdAI5nxT_m-ds3rJMqPLA"), 4, new ImageWriterOptions.Builder(MetadataVersion.IBP_4_5_IV1).build()));
+        assertThrows(UnwritableMetadataException.class, () -> recreatedBuilder().setStartOffset(1L).build().toRecord(
+            Uuid.fromString("OGdAI5nxT_m-ds3rJMqPLA"), 4, new ImageWriterOptions.Builder(MetadataVersion.IBP_4_5_IV1).build()));
+    }
+
+    @Test
+    public void testPartitionChangeKeepsTheStartOfARecreatedPartition() {
+        PartitionRegistration registration = recreatedBuilder().setStartLeaderEpoch(8).setStartOffset(12345L).build();
+        // Leader changes, ISR changes and reassignments move the epochs and never the start.
+        PartitionRegistration changed = registration.
+            merge(new PartitionChangeRecord().setLeader(2).setIsr(List.of(2))).
+            merge(new PartitionChangeRecord().setIsr(List.of(2, 1))).
+            merge(new PartitionChangeRecord().setReplicas(List.of(1, 2, 3, 4)).setAddingReplicas(List.of(4)).
+                setDirectories(List.of(DirectoryId.UNASSIGNED, DirectoryId.UNASSIGNED, DirectoryId.UNASSIGNED, DirectoryId.UNASSIGNED)));
+        assertEquals(9, changed.leaderEpoch);
+        assertEquals(3, changed.partitionEpoch);
+        assertEquals(8, changed.startLeaderEpoch);
+        assertEquals(12345L, changed.startOffset);
+        assertTrue(changed.leaderEpoch >= changed.startLeaderEpoch);
+    }
+
+    @Test
+    public void testStartIsPartOfEqualsHashCodeAndToString() {
+        PartitionRegistration plain = recreatedBuilder().build();
+        PartitionRegistration recreated = recreatedBuilder().setStartLeaderEpoch(8).setStartOffset(12345L).build();
+        PartitionRegistration otherEpoch = recreatedBuilder().setStartLeaderEpoch(7).setStartOffset(12345L).build();
+        PartitionRegistration otherOffset = recreatedBuilder().setStartLeaderEpoch(8).setStartOffset(12346L).build();
+        assertNotEquals(plain, recreated);
+        assertNotEquals(recreated, otherEpoch);
+        assertNotEquals(recreated, otherOffset);
+        assertEquals(recreated, recreatedBuilder().setStartLeaderEpoch(8).setStartOffset(12345L).build());
+        assertEquals(recreated.hashCode(), recreatedBuilder().setStartLeaderEpoch(8).setStartOffset(12345L).build().hashCode());
+        assertNotEquals(plain.hashCode(), recreated.hashCode());
+
+        // A partition that was never removed prints as it always did.
+        assertFalse(plain.toString().contains("startLeaderEpoch"));
+        assertFalse(plain.toString().contains("startOffset"));
+        assertTrue(recreated.toString().contains("startLeaderEpoch=8"));
+        assertTrue(recreated.toString().contains("startOffset=12345"));
     }
 }

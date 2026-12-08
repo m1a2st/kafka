@@ -99,6 +99,19 @@ public interface MetadataCache extends ConfigRepository {
     Optional<LeaderAndIsr> getLeaderAndIsr(String topic, int partitionId);
 
     /**
+     * Whether the partition ID was removed from the topic and has not been created again. Unlike an ID that the
+     * topic never had, a removed ID can still be named by requests that are valid for it, such as the offset
+     * commit of a group member that is giving the partition up.
+     *
+     * @param topic       The topic name.
+     * @param partitionId The partition ID.
+     * @return true if the topic exists and lists the ID as removed.
+     */
+    default boolean isPartitionRemoved(String topic, int partitionId) {
+        return false;
+    }
+
+    /**
      * Return the number of partitions in the given topic, or None if the given topic does not exist.
      */
     Optional<Integer> numPartitions(String topic);

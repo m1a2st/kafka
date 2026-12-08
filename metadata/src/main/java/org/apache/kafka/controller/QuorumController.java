@@ -182,6 +182,11 @@ import static org.apache.kafka.controller.QuorumController.ControllerOperationFl
  */
 public final class QuorumController implements Controller {
     /**
+     * The default interval of the periodic check of draining partitions.
+     */
+    public static final long DEFAULT_PARTITION_DRAIN_CHECK_INTERVAL_MS = 30_000L;
+
+    /**
      * A builder class which creates the QuorumController.
      */
     public static class Builder {
@@ -218,6 +223,7 @@ public final class QuorumController implements Controller {
         private long delegationTokenExpiryTimeMs;
         private long delegationTokenExpiryCheckIntervalMs = TimeUnit.MINUTES.toMillis(5);
         private long uncleanLeaderElectionCheckIntervalMs = TimeUnit.MINUTES.toMillis(5);
+        private long partitionDrainCheckIntervalMs = DEFAULT_PARTITION_DRAIN_CHECK_INTERVAL_MS;
 
         public Builder(int nodeId, String clusterId) {
             this.nodeId = nodeId;
@@ -383,6 +389,11 @@ public final class QuorumController implements Controller {
             return this;
         }
 
+        public Builder setPartitionDrainCheckIntervalMs(long partitionDrainCheckIntervalMs) {
+            this.partitionDrainCheckIntervalMs = partitionDrainCheckIntervalMs;
+            return this;
+        }
+
 
         public QuorumController build() throws Exception {
             if (raftClient == null) {
@@ -451,6 +462,7 @@ public final class QuorumController implements Controller {
                     delegationTokenExpiryTimeMs,
                     delegationTokenExpiryCheckIntervalMs,
                     uncleanLeaderElectionCheckIntervalMs,
+                    partitionDrainCheckIntervalMs,
                     controllerPerformanceSamplePeriodMs,
                     controllerPerformanceAlwaysLogThresholdMs
                 );
@@ -1542,6 +1554,7 @@ public final class QuorumController implements Controller {
         long delegationTokenExpiryTimeMs,
         long delegationTokenExpiryCheckIntervalMs,
         long uncleanLeaderElectionCheckIntervalMs,
+        long partitionDrainCheckIntervalMs,
         long controllerPerformanceSamplePeriodMs,
         long controllerPerformanceAlwaysLogThresholdMs
     ) {
@@ -1616,6 +1629,7 @@ public final class QuorumController implements Controller {
             setClusterControl(clusterControl).
             setCreateTopicPolicy(createTopicPolicy).
             setFeatureControl(featureControl).
+            setTime(time).
             build();
         this.scramControlManager = new ScramControlManager.Builder().
             setLogContext(logContext).
@@ -1658,7 +1672,7 @@ public final class QuorumController implements Controller {
         }
         registerElectUnclean(TimeUnit.MILLISECONDS.toNanos(uncleanLeaderElectionCheckIntervalMs));
         registerExpireDelegationTokens(MILLISECONDS.toNanos(delegationTokenExpiryCheckIntervalMs));
-        registerRemoveExpiredDrainingPartitions();
+        registerAdvancePartitionDrains(MILLISECONDS.toNanos(partitionDrainCheckIntervalMs));
         registerGeneratePeriodicPerformanceMessage();
         // OffsetControlManager must be initialized last, because its constructor will take the
         // initial in-memory snapshot of all extant timeline data structures.
@@ -1774,10 +1788,18 @@ public final class QuorumController implements Controller {
             EnumSet.of(PeriodicTaskFlag.VERBOSE)));
     }
 
-    private void registerRemoveExpiredDrainingPartitions() {
-        periodicControl.registerTask(new PeriodicTask("removeExpiredDrainingPartitions",
-            replicationControl::maybeRemoveExpiredDrainingPartitions,
-            MILLISECONDS.toNanos(30000),
+    /**
+     * Register the advancePartitionDrains task.
+     *
+     * This task periodically records the write fence of draining partitions whose write grace period has ended,
+     * seals the partitions that are ready for removal and removes sealed partitions whose final offset is known.
+     *
+     * @param checkIntervalNs       The check interval in nanoseconds.
+     */
+    private void registerAdvancePartitionDrains(long checkIntervalNs) {
+        periodicControl.registerTask(new PeriodicTask("advancePartitionDrains",
+            replicationControl::maybeAdvancePartitionDrains,
+            checkIntervalNs,
             EnumSet.noneOf(PeriodicTaskFlag.class)));
     }
 

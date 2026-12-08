@@ -26,14 +26,12 @@ import org.apache.kafka.common.config.ConfigResource;
 import org.apache.kafka.common.config.TopicConfig;
 import org.apache.kafka.common.errors.ApiException;
 import org.apache.kafka.common.errors.BrokerIdNotRegisteredException;
-import org.apache.kafka.common.errors.InvalidDeletePartitionCountException;
 import org.apache.kafka.common.errors.InvalidPartitionsException;
 import org.apache.kafka.common.errors.InvalidReplicaAssignmentException;
 import org.apache.kafka.common.errors.InvalidReplicationFactorException;
 import org.apache.kafka.common.errors.InvalidRequestException;
 import org.apache.kafka.common.errors.InvalidTopicException;
 import org.apache.kafka.common.errors.NoReassignmentInProgressException;
-import org.apache.kafka.common.errors.PartitionOperationInProgressException;
 import org.apache.kafka.common.errors.PolicyViolationException;
 import org.apache.kafka.common.errors.ThrottlingQuotaExceededException;
 import org.apache.kafka.common.errors.UnknownServerException;
@@ -87,6 +85,7 @@ import org.apache.kafka.common.metadata.UnregisterBrokerRecord;
 import org.apache.kafka.common.protocol.Errors;
 import org.apache.kafka.common.requests.AlterPartitionRequest;
 import org.apache.kafka.common.requests.ApiError;
+import org.apache.kafka.common.utils.Time;
 import org.apache.kafka.common.utils.internals.LogContext;
 import org.apache.kafka.image.writer.ImageWriterOptions;
 import org.apache.kafka.metadata.BrokerHeartbeatReply;
@@ -95,7 +94,9 @@ import org.apache.kafka.metadata.BrokerRegistrationFencingChange;
 import org.apache.kafka.metadata.BrokerRegistrationInControlledShutdownChange;
 import org.apache.kafka.metadata.KafkaConfigSchema;
 import org.apache.kafka.metadata.LeaderRecoveryState;
+import org.apache.kafka.metadata.PartitionDrain;
 import org.apache.kafka.metadata.PartitionRegistration;
+import org.apache.kafka.metadata.RemovedPartition;
 import org.apache.kafka.metadata.Replicas;
 import org.apache.kafka.metadata.placement.ClusterDescriber;
 import org.apache.kafka.metadata.placement.PartitionAssignment;
@@ -105,11 +106,11 @@ import org.apache.kafka.metadata.placement.UsableBroker;
 import org.apache.kafka.server.common.ApiMessageAndVersion;
 import org.apache.kafka.server.common.TopicIdPartition;
 import org.apache.kafka.server.mutable.BoundedList;
+import org.apache.kafka.server.mutable.BoundedListTooLongException;
 import org.apache.kafka.server.policy.CreateTopicPolicy;
 import org.apache.kafka.timeline.SnapshotRegistry;
 import org.apache.kafka.timeline.TimelineHashMap;
 import org.apache.kafka.timeline.TimelineHashSet;
-import org.apache.kafka.timeline.TimelineInteger;
 
 import org.slf4j.Logger;
 
@@ -129,6 +130,8 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.function.IntPredicate;
 import java.util.function.Supplier;
 
@@ -174,6 +177,12 @@ public class ReplicationControlManager {
         private ClusterControlManager clusterControl = null;
         private Optional<CreateTopicPolicy> createTopicPolicy = Optional.empty();
         private FeatureControlManager featureControl = null;
+        private Time time = Time.SYSTEM;
+
+        Builder setTime(Time time) {
+            this.time = time;
+            return this;
+        }
 
         Builder setSnapshotRegistry(SnapshotRegistry snapshotRegistry) {
             this.snapshotRegistry = snapshotRegistry;
@@ -247,7 +256,8 @@ public class ReplicationControlManager {
                 configurationControl,
                 clusterControl,
                 createTopicPolicy,
-                featureControl);
+                featureControl,
+                time);
         }
     }
 
@@ -271,19 +281,17 @@ public class ReplicationControlManager {
         private final String name;
         private final Uuid id;
         private final TimelineHashMap<Integer, PartitionRegistration> parts;
-        private final TimelineInteger partitionIdHighWatermark;
         /**
-         * The start leader epoch for a recreated partition ID: above every leader epoch of the
-         * partitions removed from this topic, so that a new incarnation never shares an epoch with an old one.
+         * Where each partition ID ended that was removed from this topic and has not been created again. An ID
+         * that is created again continues after the removed data: above its leader epochs and at its final offset.
          */
-        private final TimelineInteger recreationLeaderEpoch;
+        private final TimelineHashMap<Integer, RemovedPartition> removedPartitions;
 
         TopicControlInfo(String name, SnapshotRegistry snapshotRegistry, Uuid id) {
             this.name = name;
             this.id = id;
             this.parts = new TimelineHashMap<>(snapshotRegistry, 0);
-            this.partitionIdHighWatermark = new TimelineInteger(snapshotRegistry);
-            this.recreationLeaderEpoch = new TimelineInteger(snapshotRegistry);
+            this.removedPartitions = new TimelineHashMap<>(snapshotRegistry, 0);
         }
 
         public String name() {
@@ -408,20 +416,35 @@ public class ReplicationControlManager {
     private final TimelineHashMap<Uuid, TimelineHashSet<TopicIdPartition>> directoriesToPartitions;
 
     /**
-     * Partitions currently in DRAINING state, mapped to their wall-clock deadline (epoch ms).
+     * The topics from which partitions cannot be deleted. Kafka locates state in each of them by hashing a key
+     * modulo the partition count of the topic, so removing partitions would make existing state unreachable.
      */
-    private final TimelineHashMap<TopicIdPartition, Long> drainingPartitions;
-    private final TimelineHashMap<TopicIdPartition, Long> partitionDrainOffsets;
-    private final TimelineHashSet<TopicIdPartition> forcedDrainingPartitions;
-
+    static final String REMOTE_LOG_METADATA_TOPIC_NAME = "__remote_log_metadata";
 
     /**
-     * The partition epoch at which the leader of a draining partition confirmed that removal is safe.
-     * A confirmation only applies while the partition is still at that epoch.
+     * The drain state of each draining partition.
      */
-    private final TimelineHashMap<TopicIdPartition, Integer> partitionDrainConfirmations;
+    private final TimelineHashMap<TopicIdPartition, PartitionDrain> partitionDrains;
 
+    /**
+     * The metadata offset of the record that fenced the writes of each draining partition. A leader can only
+     * confirm that removal is safe with metadata that includes this record.
+     */
+    private final TimelineHashMap<TopicIdPartition, Long> drainFenceOffsets;
+
+    /**
+     * The metadata offset of the record that sealed each draining partition. A leader can only report its final
+     * offset with metadata that includes this record.
+     */
+    private final TimelineHashMap<TopicIdPartition, Long> drainSealOffsets;
+
+    /**
+     * Why each partition that is past its deadline has not advanced, as last logged. This is not replicated state:
+     * it only keeps the active controller from logging the same reason on every check.
+     */
     private final Map<TopicIdPartition, String> partitionDrainBlockers = new HashMap<>();
+
+    private final Time time;
 
     /**
      * A ClusterDescriber which supplies cluster information to our ReplicaPlacer.
@@ -438,8 +461,10 @@ public class ReplicationControlManager {
         ConfigurationControlManager configurationControl,
         ClusterControlManager clusterControl,
         Optional<CreateTopicPolicy> createTopicPolicy,
-        FeatureControlManager featureControl
+        FeatureControlManager featureControl,
+        Time time
     ) {
+        this.time = time;
         this.snapshotRegistry = snapshotRegistry;
         this.log = logContext.logger(ReplicationControlManager.class);
         this.defaultReplicationFactor = defaultReplicationFactor;
@@ -458,10 +483,9 @@ public class ReplicationControlManager {
         this.reassigningTopics = new TimelineHashMap<>(snapshotRegistry, 0);
         this.imbalancedPartitions = new TimelineHashSet<>(snapshotRegistry, 0);
         this.directoriesToPartitions = new TimelineHashMap<>(snapshotRegistry, 0);
-        this.drainingPartitions = new TimelineHashMap<>(snapshotRegistry, 0);
-        this.partitionDrainOffsets = new TimelineHashMap<>(snapshotRegistry, 0);
-        this.forcedDrainingPartitions = new TimelineHashSet<>(snapshotRegistry, 0);
-        this.partitionDrainConfirmations = new TimelineHashMap<>(snapshotRegistry, 0);
+        this.partitionDrains = new TimelineHashMap<>(snapshotRegistry, 0);
+        this.drainFenceOffsets = new TimelineHashMap<>(snapshotRegistry, 0);
+        this.drainSealOffsets = new TimelineHashMap<>(snapshotRegistry, 0);
     }
 
     public void replay(TopicRecord record) {
@@ -488,8 +512,10 @@ public class ReplicationControlManager {
             topicNames.add(record.name());
         }
         TopicControlInfo topicInfo = new TopicControlInfo(record.name(), snapshotRegistry, record.topicId());
-        topicInfo.partitionIdHighWatermark.set(record.partitionIdHighWatermark());
-        topicInfo.recreationLeaderEpoch.set(record.recreationLeaderEpoch());
+        for (TopicRecord.RemovedPartition removed : record.removedPartitions()) {
+            topicInfo.removedPartitions.put(removed.partitionId(),
+                new RemovedPartition(removed.finalOffset(), removed.finalLeaderEpoch()));
+        }
         topics.put(record.topicId(), topicInfo);
         log.info("Replayed TopicRecord for topic {} with topic ID {}.", record.name(), record.topicId());
     }
@@ -500,7 +526,8 @@ public class ReplicationControlManager {
             throw new RuntimeException("Tried to create partition " + record.topicId() +
                 ":" + record.partitionId() + ", but no topic with that ID was found.");
         }
-        topicInfo.partitionIdHighWatermark.set(Math.max(topicInfo.partitionIdHighWatermark.get(), record.partitionId() + 1));
+        // The ID exists again, so where it ended before now lives in its registration.
+        topicInfo.removedPartitions.remove(record.partitionId());
         PartitionRegistration newPartInfo = new PartitionRegistration(record);
         PartitionRegistration prevPartInfo = topicInfo.parts.get(record.partitionId());
         String description = topicInfo.name + "-" + record.partitionId() +
@@ -926,13 +953,14 @@ public class ReplicationControlManager {
         PartitionAssignment partitionAssignment,
         List<Integer> isr
     ) {
-        return buildPartitionRegistration(partitionAssignment, isr, 0);
+        return buildPartitionRegistration(partitionAssignment, isr, 0, 0L);
     }
 
     private static PartitionRegistration buildPartitionRegistration(
         PartitionAssignment partitionAssignment,
         List<Integer> isr,
-        int startLeaderEpoch
+        int startLeaderEpoch,
+        long startOffset
     ) {
         return new PartitionRegistration.Builder().
             setReplicas(Replicas.toArray(partitionAssignment.replicas())).
@@ -942,6 +970,7 @@ public class ReplicationControlManager {
             setLeaderRecoveryState(LeaderRecoveryState.RECOVERED).
             setLeaderEpoch(startLeaderEpoch).
             setStartLeaderEpoch(startLeaderEpoch).
+            setStartOffset(startOffset).
             setPartitionEpoch(0).
             build();
     }
@@ -1120,8 +1149,8 @@ public class ReplicationControlManager {
         ControllerRequestContext context,
         List<DeletePartitionsTopic> topics
     ) {
-        List<ApiMessageAndVersion> records = BoundedList.newArrayBacked(MAX_RECORDS_PER_USER_OP);
-        List<DeletePartitionsTopicResult> results = BoundedList.newArrayBacked(MAX_RECORDS_PER_USER_OP);
+        List<ApiMessageAndVersion> records = BoundedList.newArrayBacked(maxRecordsPerBatch);
+        List<DeletePartitionsTopicResult> results = BoundedList.newArrayBacked(maxRecordsPerBatch);
         for (DeletePartitionsTopic topic : topics) {
             ApiError apiError = ApiError.NONE;
             try {
@@ -1147,9 +1176,9 @@ public class ReplicationControlManager {
             throw new UnsupportedVersionException("The cluster does not support " +
                 "partition deletion. Upgrade to the latest MetadataVersion first.");
         }
-        if (Topic.isInternal(topic.name())) {
-            throw new InvalidRequestException("Cannot delete partitions from internal topic '" +
-                topic.name() + "'.");
+        if (isProtectedFromPartitionDeletion(topic.name())) {
+            throw new InvalidTopicException("Cannot delete partitions of the internal topic '" + topic.name() +
+                "': its partition count determines where existing state is stored.");
         }
         Uuid topicId = topicsByName.get(topic.name());
         if (topicId == null) {
@@ -1159,68 +1188,115 @@ public class ReplicationControlManager {
         if (topicInfo == null) {
             throw new UnknownTopicOrPartitionException();
         }
-        int currentCount = topicInfo.parts.size();
+        if (!topic.allowCompacted()) {
+            String cleanupPolicy = effectiveTopicConfig(topic.name(), TopicConfig.CLEANUP_POLICY_CONFIG);
+            // A list configuration is parsed with the whitespace around its commas removed.
+            if (cleanupPolicy != null && Arrays.stream(cleanupPolicy.split(",")).
+                    map(String::trim).anyMatch(TopicConfig.CLEANUP_POLICY_COMPACT::equals)) {
+                throw new InvalidRequestException("Topic '" + topic.name() + "' has cleanup.policy=" + cleanupPolicy +
+                    ". Deleting partitions permanently removes the latest value of the keys stored in them. " +
+                    "Set AllowCompacted to delete them anyway.");
+            }
+        }
+        int retainedCount = topicInfo.parts.size();
+        int activeCount = activePartitionCount(topicId, topicInfo);
         int newCount = topic.count();
         if (newCount <= 0) {
-            throw new InvalidDeletePartitionCountException("The requested partition count " +
+            throw new InvalidPartitionsException("The requested partition count " +
                 newCount + " is not valid. Use DeleteTopics to remove all partitions.");
         }
-        if (newCount >= currentCount) {
-            throw new InvalidDeletePartitionCountException("The topic " + topic.name() +
-                " currently has " + currentCount + " partition(s); " + newCount +
-                " would not be a decrease.");
+        if (newCount >= retainedCount) {
+            throw new InvalidPartitionsException("Topic '" + topic.name() + "' has " + activeCount +
+                " active partitions; a target of " + newCount + " would not be a decrease.");
         }
-        List<Integer> partitionsToDelete = topicInfo.parts.keySet().stream()
-            .filter(partitionId -> partitionId >= newCount).sorted().toList();
-        int numToDelete = partitionsToDelete.size();
-        if (numToDelete != currentCount - newCount) {
-            throw new InvalidDeletePartitionCountException("The topic " + topic.name() +
-                " has a missing partition below the requested count " + newCount + ".");
+        if (newCount > activeCount) {
+            throw new InvalidPartitionsException("Topic '" + topic.name() + "' has " + activeCount +
+                " active partitions and " + (retainedCount - activeCount) + " draining partitions; a target of " +
+                newCount + " would reopen draining partitions. Use CreatePartitions to reopen them.");
         }
-        for (int i : partitionsToDelete) {
-            TopicIdPartition tp = new TopicIdPartition(topicId, i);
-            if (drainingPartitions.containsKey(tp) && !topic.force()) {
-                throw new PartitionOperationInProgressException("Partition " + topic.name() +
-                    "-" + i + " is already being drained.");
+        if (newCount == activeCount) {
+            // The request names the target that the drain in progress already has. A request that is sent again
+            // after a lost response succeeds without any further effect.
+            return;
+        }
+        List<Integer> partitionsToDrain = new ArrayList<>(activeCount - newCount);
+        for (int partitionId = newCount; partitionId < retainedCount; partitionId++) {
+            boolean draining = partitionDrains.containsKey(new TopicIdPartition(topicId, partitionId));
+            if (!topicInfo.parts.containsKey(partitionId) || (partitionId < activeCount) == draining) {
+                throw new InvalidPartitionsException("The topic " + topic.name() +
+                    " does not have a contiguous prefix of active partitions below ID " + activeCount + ".");
             }
-            PartitionRegistration partition = topicInfo.parts.get(i);
-            if (partition != null && (partition.removingReplicas.length > 0 ||
-                    partition.addingReplicas.length > 0)) {
-                throw new PartitionOperationInProgressException("Partition " + topic.name() +
-                    "-" + i + " is currently being reassigned.");
+            if (!draining) {
+                partitionsToDrain.add(partitionId);
             }
+        }
+        // A topic is accepted as a whole or not at all. A topic whose records do not fit into what this request
+        // may still write is rejected before it is charged against the mutation quota.
+        if (records.size() + partitionsToDrain.size() > maxRecordsPerBatch) {
+            throw new BoundedListTooLongException("Cannot drain " + partitionsToDrain.size() + " partition(s) of topic " +
+                topic.name() + ": the request would write more than " + maxRecordsPerBatch + " records.");
         }
         try {
-            context.applyPartitionChangeQuota(numToDelete);
+            context.applyPartitionChangeQuota(partitionsToDrain.size());
         } catch (ThrottlingQuotaExceededException e) {
             log.debug("Partition deletion of {} partitions not allowed because quota is violated. Delay time: {}",
-                numToDelete, e.throttleTimeMs());
+                partitionsToDrain.size(), e.throttleTimeMs());
             throw e;
         }
-        long drainTimeoutMs;
-        try {
-            drainTimeoutMs = Long.parseLong(
-                configurationControl.getTopicConfig(topic.name(),
-                    TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_CONFIG).value());
-        } catch (Exception e) {
-            drainTimeoutMs = TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_DEFAULT;
+        // Both intervals are read when the drain is accepted. The partitions that are already draining keep the
+        // times that they were given.
+        long writeGraceMs = effectiveTopicConfigMs(topic.name(),
+            TopicConfig.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG, TopicConfig.PARTITION_DRAIN_WRITE_GRACE_MS_DEFAULT);
+        long drainTimeoutMs = effectiveTopicConfigMs(topic.name(),
+            TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_CONFIG, TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_DEFAULT);
+        PartitionDrain drain = PartitionDrain.start(time.milliseconds(), writeGraceMs, drainTimeoutMs);
+        List<ApiMessageAndVersion> newRecords = new ArrayList<>(partitionsToDrain.size());
+        for (int partitionId : partitionsToDrain) {
+            newRecords.add(new ApiMessageAndVersion(drain.toRecord(topicId, partitionId), (short) 0));
         }
-        long nowMs = System.currentTimeMillis();
-        long deadlineMs = nowMs > Long.MAX_VALUE - drainTimeoutMs ? Long.MAX_VALUE : nowMs + drainTimeoutMs;
-        List<ApiMessageAndVersion> newRecords = new ArrayList<>();
-        for (int i : partitionsToDelete) {
-            TopicIdPartition tp = new TopicIdPartition(topicId, i);
-            // Force may upgrade a blocked drain, without restarting its consumer grace period.
-            if (forcedDrainingPartitions.contains(tp)) {
-                continue;
-            }
-            newRecords.add(new ApiMessageAndVersion(new PartitionDrainingRecord().
-                setTopicId(topicId).
-                setPartitionId(i).
-                setDeadlineMs(drainingPartitions.getOrDefault(tp, deadlineMs)).
-                setForce(topic.force()), (short) 0));
-        }
+        // All of the topic's records are added or none, so that an error never leaves a topic partially draining.
         records.addAll(newRecords);
+    }
+
+    static boolean isProtectedFromPartitionDeletion(String topicName) {
+        return Topic.isInternal(topicName) || REMOTE_LOG_METADATA_TOPIC_NAME.equals(topicName);
+    }
+
+    /**
+     * The number of partitions of a topic that are not draining.
+     */
+    private int activePartitionCount(Uuid topicId, TopicControlInfo topicInfo) {
+        int activeCount = 0;
+        for (int partitionId : topicInfo.parts.keySet()) {
+            if (!partitionDrains.containsKey(new TopicIdPartition(topicId, partitionId))) {
+                activeCount++;
+            }
+        }
+        return activeCount;
+    }
+
+    /**
+     * The effective value of a topic configuration: the topic's own setting or the broker-level default.
+     * Returns null if the configuration is not defined.
+     */
+    private String effectiveTopicConfig(String topicName, String configName) {
+        try {
+            return configurationControl.getTopicConfig(topicName, configName).value();
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    private long effectiveTopicConfigMs(String topicName, String configName, long defaultValue) {
+        String value = effectiveTopicConfig(topicName, configName);
+        if (value == null || value.isEmpty()) {
+            return defaultValue;
+        }
+        try {
+            return Math.max(0L, Long.parseLong(value));
+        } catch (NumberFormatException e) {
+            return defaultValue;
+        }
     }
 
     public void replay(PartitionDrainingRecord record) {
@@ -1234,26 +1310,28 @@ public class ReplicationControlManager {
                 " for partition draining.");
         }
         TopicIdPartition tp = new TopicIdPartition(record.topicId(), record.partitionId());
-        Long previousDrainOffset = partitionDrainOffsets.get(tp);
-        clearPartitionDrain(tp);
-        if (record.deadlineMs() >= 0) {
-            drainingPartitions.put(tp, record.deadlineMs());
-            if (record.force()) {
-                forcedDrainingPartitions.add(tp);
-            }
-            if (record.confirmedPartitionEpoch() >= 0) {
-                partitionDrainConfirmations.put(tp, record.confirmedPartitionEpoch());
-            }
-            // A confirmation continues the drain that it confirms, so that drain keeps its starting offset.
-            if (record.confirmedPartitionEpoch() >= 0 && previousDrainOffset != null) {
-                partitionDrainOffsets.put(tp, previousDrainOffset);
-            } else {
-                partitionDrainOffsets.put(tp, offset);
-            }
+        if (!PartitionDrain.isDrain(record)) {
+            clearPartitionDrain(tp);
+            log.info("Replayed PartitionDrainingRecord that cancels the drain of topic {} partition {}.",
+                topicInfo.name, record.partitionId());
+            return;
         }
-        log.info("Replayed PartitionDrainingRecord for topic {} partition {} with deadline {}, force={} and " +
-            "confirmedPartitionEpoch={}.", topicInfo.name, record.partitionId(), record.deadlineMs(), record.force(),
-            record.confirmedPartitionEpoch());
+        // Each record replaces the whole drain state of the partition.
+        PartitionDrain previous = partitionDrains.get(tp);
+        PartitionDrain drain = PartitionDrain.fromRecord(record);
+        partitionDrains.put(tp, drain);
+        if (!drain.writesFenced()) {
+            drainFenceOffsets.remove(tp);
+        } else if (previous == null || !previous.writesFenced()) {
+            drainFenceOffsets.put(tp, offset);
+        }
+        if (!drain.sealed()) {
+            drainSealOffsets.remove(tp);
+        } else if (previous == null || !previous.sealed()) {
+            drainSealOffsets.put(tp, offset);
+        }
+        log.info("Replayed PartitionDrainingRecord for topic {} partition {}: {}.",
+            topicInfo.name, record.partitionId(), drain);
     }
 
     /**
@@ -1264,10 +1342,9 @@ public class ReplicationControlManager {
     }
 
     private void clearPartitionDrain(TopicIdPartition tp) {
-        drainingPartitions.remove(tp);
-        partitionDrainOffsets.remove(tp);
-        forcedDrainingPartitions.remove(tp);
-        partitionDrainConfirmations.remove(tp);
+        partitionDrains.remove(tp);
+        drainFenceOffsets.remove(tp);
+        drainSealOffsets.remove(tp);
         partitionDrainBlockers.remove(tp);
     }
 
@@ -1282,17 +1359,31 @@ public class ReplicationControlManager {
             throw new RuntimeException("Unable to find partition " + record.topicId() +
                 ":" + record.partitionId() + " to remove.");
         }
-        topicInfo.recreationLeaderEpoch.set(
-            Math.max(topicInfo.recreationLeaderEpoch.get(), partition.leaderEpoch + 1));
+        topicInfo.removedPartitions.put(record.partitionId(),
+            new RemovedPartition(record.finalOffset(), partition.leaderEpoch));
         brokersToIsrs.update(record.topicId(), record.partitionId(), partition.isr, null,
             partition.leader, NO_LEADER);
         brokersToElrs.update(record.topicId(), record.partitionId(), partition.elr, null);
         updatePartitionDirectories(record.topicId(), record.partitionId(), partition.directories, null);
+        // Removal ends any reassignment of the partition.
+        updateReassigningTopicsIfNeeded(record.topicId(), record.partitionId(),
+            isReassignmentInProgress(partition), false);
         TopicIdPartition tp = new TopicIdPartition(record.topicId(), record.partitionId());
         imbalancedPartitions.remove(tp);
         clearPartitionDrain(tp);
-        log.info("Replayed RemovePartitionRecord for topic {} partition {}.",
-            topicInfo.name, record.partitionId());
+        log.info("Replayed RemovePartitionRecord for topic {} partition {} with final offset {}.",
+            topicInfo.name, record.partitionId(), record.finalOffset());
+    }
+
+    // VisibleForTesting
+    PartitionDrain getPartitionDrain(Uuid topicId, int partitionId) {
+        return partitionDrains.get(new TopicIdPartition(topicId, partitionId));
+    }
+
+    // VisibleForTesting
+    RemovedPartition getRemovedPartition(Uuid topicId, int partitionId) {
+        TopicControlInfo topic = topics.get(topicId);
+        return topic == null ? null : topic.removedPartitions.get(partitionId);
     }
 
     // VisibleForTesting
@@ -2185,30 +2276,18 @@ public class ReplicationControlManager {
             partition.leaderEpoch);
     }
 
-    private String partitionDrainBlocker(TopicIdPartition tp) {
-        PartitionRegistration partition = getPartition(tp.topicId(), tp.partitionId());
-        if (partition == null || partition.leader == NO_LEADER) {
-            return "the partition has no leader to confirm transaction safety";
-        }
-        Integer confirmedPartitionEpoch = partitionDrainConfirmations.get(tp);
-        if (confirmedPartitionEpoch == null || confirmedPartitionEpoch != partition.partitionEpoch) {
-            return "awaiting transaction-safety confirmation from leader " + partition.leader +
-                " at partition epoch " + partition.partitionEpoch;
-        }
-        return null;
-    }
-
     /**
-     * Handle a leader's confirmation that draining partitions are safe to remove. The confirmation is written to
-     * the metadata log, so it survives controller failover, and it applies only to the partition epoch at which
-     * the leader evaluated the partition.
+     * Handle a request in which a leader confirms that fenced draining partitions are safe to remove, or reports
+     * the final offset of sealed ones. Both are written to the metadata log, so they survive controller failover.
+     * A confirmation applies only to the partition epoch at which the leader evaluated the partition.
      */
     ControllerResult<ConfirmPartitionDrainResponseData> confirmPartitionDrain(ConfirmPartitionDrainRequestData request) {
         int brokerId = request.brokerId();
         clusterControl.checkBrokerEpoch(brokerId, request.brokerEpoch());
         List<ApiMessageAndVersion> records = new ArrayList<>();
         ConfirmPartitionDrainResponseData response = new ConfirmPartitionDrainResponseData();
-        Set<TopicIdPartition> newlyConfirmed = new HashSet<>();
+        Set<TopicIdPartition> handled = new HashSet<>();
+        Map<Uuid, Map<Integer, Long>> newFinalOffsets = new HashMap<>();
         for (ConfirmPartitionDrainRequestData.TopicData topicData : request.topics()) {
             TopicControlInfo topic = topics.get(topicData.topicId());
             ConfirmPartitionDrainResponseData.TopicData responseTopic =
@@ -2216,27 +2295,37 @@ public class ReplicationControlManager {
             response.topics().add(responseTopic);
             for (ConfirmPartitionDrainRequestData.PartitionData partitionData : topicData.partitions()) {
                 Errors error = topic == null ? UNKNOWN_TOPIC_ID :
-                    validatePartitionDrainConfirmation(brokerId, topic, partitionData);
+                    validatePartitionDrainReport(brokerId, topic, partitionData);
                 TopicIdPartition tp = new TopicIdPartition(topicData.topicId(), partitionData.partitionIndex());
-                Integer confirmedPartitionEpoch = partitionDrainConfirmations.get(tp);
-                if (error == NONE && newlyConfirmed.add(tp) &&
-                        (confirmedPartitionEpoch == null || confirmedPartitionEpoch != partitionData.partitionEpoch())) {
-                    records.add(new ApiMessageAndVersion(new PartitionDrainingRecord().
-                        setTopicId(tp.topicId()).
-                        setPartitionId(tp.partitionId()).
-                        setDeadlineMs(drainingPartitions.get(tp)).
-                        setForce(forcedDrainingPartitions.contains(tp)).
-                        setConfirmedPartitionEpoch(partitionData.partitionEpoch()), (short) 0));
+                if (error == NONE && handled.add(tp)) {
+                    PartitionDrain drain = partitionDrains.get(tp);
+                    if (partitionData.logEndOffset() < 0) {
+                        // A sealed partition needs no confirmation any more. Repeating a confirmation that is
+                        // already recorded writes no further record.
+                        if (!drain.sealed() && !drain.isConfirmedAt(partitionData.partitionEpoch())) {
+                            records.add(new ApiMessageAndVersion(
+                                drain.confirmed(partitionData.partitionEpoch()).toRecord(tp.topicId(), tp.partitionId()), (short) 0));
+                        }
+                    } else if (!drain.hasFinalOffset()) {
+                        records.add(new ApiMessageAndVersion(
+                            drain.withFinalOffset(partitionData.logEndOffset()).toRecord(tp.topicId(), tp.partitionId()), (short) 0));
+                        newFinalOffsets.computeIfAbsent(tp.topicId(), __ -> new HashMap<>()).
+                            put(tp.partitionId(), partitionData.logEndOffset());
+                    }
                 }
                 responseTopic.partitions().add(new ConfirmPartitionDrainResponseData.PartitionData().
                     setPartitionIndex(partitionData.partitionIndex()).
                     setErrorCode(error.code()));
             }
         }
+        // A final offset is what a sealed partition was waiting for. Remove what can be removed now instead of
+        // waiting for the next periodic check.
+        newFinalOffsets.forEach((topicId, finalOffsets) ->
+            appendTailRemovals(topicId, topics.get(topicId), finalOffsets, records));
         return ControllerResult.of(records, response);
     }
 
-    private Errors validatePartitionDrainConfirmation(
+    private Errors validatePartitionDrainReport(
         int brokerId,
         TopicControlInfo topic,
         ConfirmPartitionDrainRequestData.PartitionData partitionData
@@ -2261,63 +2350,171 @@ public class ReplicationControlManager {
             return INVALID_UPDATE_VERSION;
         }
         TopicIdPartition tp = new TopicIdPartition(topic.id, partitionId);
-        if (!drainingPartitions.containsKey(tp)) {
-            log.info("Rejecting drain confirmation from broker {} for {}-{} because the partition is not draining.",
+        PartitionDrain drain = partitionDrains.get(tp);
+        if (drain == null) {
+            log.info("Rejecting drain report from broker {} for {}-{} because the partition is not draining.",
                 brokerId, topic.name, partitionId);
             return INVALID_REQUEST;
         }
-        if (partitionData.metadataOffset() < partitionDrainOffsets.get(tp)) {
-            // The leader evaluated the partition before it had applied the record that started this drain.
-            log.info("Rejecting drain confirmation from broker {} for {}-{} because it was evaluated at metadata " +
-                "offset {}, before the drain started at offset {}.", brokerId, topic.name, partitionId,
-                partitionData.metadataOffset(), partitionDrainOffsets.get(tp));
+        boolean isFinalOffset = partitionData.logEndOffset() >= 0;
+        if (isFinalOffset ? !drain.sealed() : !drain.writesFenced()) {
+            log.info("Rejecting {} from broker {} for {}-{} because the partition is not {}.",
+                isFinalOffset ? "final offset" : "drain confirmation", brokerId, topic.name, partitionId,
+                isFinalOffset ? "sealed" : "fenced");
+            return INVALID_REQUEST;
+        }
+        // The leader must have evaluated the partition with metadata that includes the record on which the
+        // report depends: the record that fenced the writes for a confirmation, the seal for a final offset.
+        Long requiredOffset = isFinalOffset ? drainSealOffsets.get(tp) : drainFenceOffsets.get(tp);
+        if (requiredOffset != null && partitionData.metadataOffset() < requiredOffset) {
+            log.info("Rejecting {} from broker {} for {}-{} because it was evaluated at metadata offset {}, " +
+                "before the record at offset {} that it depends on.",
+                isFinalOffset ? "final offset" : "drain confirmation", brokerId, topic.name, partitionId,
+                partitionData.metadataOffset(), requiredOffset);
             return INVALID_UPDATE_VERSION;
         }
         return NONE;
     }
 
-    ControllerResult<Boolean> maybeRemoveExpiredDrainingPartitions() {
-        long nowMs = System.currentTimeMillis();
-        List<ApiMessageAndVersion> records = new ArrayList<>();
-        Map<Uuid, List<Integer>> drainingByTopic = new HashMap<>();
-        for (TopicIdPartition tp : drainingPartitions.keySet()) {
-            drainingByTopic.computeIfAbsent(tp.topicId(), __ -> new ArrayList<>()).add(tp.partitionId());
+    /**
+     * Append the removal of every sealed partition at the tail of a topic whose final offset is known, from the
+     * highest retained ID down. A partition is only removed once every higher retained ID has been removed.
+     *
+     * @param newFinalOffsets final offsets that are being recorded in the same batch and are not replayed yet.
+     */
+    private void appendTailRemovals(
+        Uuid topicId,
+        TopicControlInfo topic,
+        Map<Integer, Long> newFinalOffsets,
+        List<ApiMessageAndVersion> records
+    ) {
+        if (topic == null || topic.parts.isEmpty()) {
+            return;
         }
-        for (Map.Entry<Uuid, List<Integer>> entry : drainingByTopic.entrySet()) {
-            List<Integer> partitionIds = entry.getValue();
-            partitionIds.sort(Collections.reverseOrder());
-            int nextTailId = Collections.max(topics.get(entry.getKey()).parts.keySet());
-            for (int partitionId : partitionIds) {
-                TopicIdPartition tp = new TopicIdPartition(entry.getKey(), partitionId);
-                // Preserve a contiguous physical tail even when transactions finish in a different order.
-                if (partitionId != nextTailId || drainingPartitions.get(tp) > nowMs) {
-                    break;
+        for (int partitionId = Collections.max(topic.parts.keySet()); partitionId >= 0; partitionId--) {
+            PartitionDrain drain = partitionDrains.get(new TopicIdPartition(topicId, partitionId));
+            if (drain == null || !drain.sealed() || !topic.parts.containsKey(partitionId)) {
+                return;
+            }
+            Long finalOffset = newFinalOffsets.get(partitionId);
+            if (finalOffset == null) {
+                if (!drain.hasFinalOffset()) {
+                    return;
                 }
-                if (!forcedDrainingPartitions.contains(tp)) {
-                    String blocker = partitionDrainBlocker(tp);
-                    if (blocker != null) {
-                        if (!blocker.equals(partitionDrainBlockers.put(tp, blocker))) {
-                            log.info("Keeping expired partition {} draining: {}.", tp, blocker);
-                        }
-                        break;
-                    }
-                }
-                partitionDrainBlockers.remove(tp);
-                records.add(new ApiMessageAndVersion(new RemovePartitionRecord().
-                    setTopicId(tp.topicId()).setPartitionId(partitionId), (short) 0));
-                nextTailId--;
-                if (records.size() >= MAX_PARTITIONS_PER_BATCH) {
-                    break;
+                finalOffset = drain.finalOffset();
+            }
+            records.add(new ApiMessageAndVersion(new RemovePartitionRecord().
+                setTopicId(topicId).
+                setPartitionId(partitionId).
+                setFinalOffset(finalOffset), (short) 0));
+        }
+    }
+
+    /**
+     * The periodic check of the draining partitions. It records the write fence of the partitions whose grace
+     * period has ended, seals the eligible tail of each topic, and removes sealed partitions whose final offset
+     * is recorded. Only this check compares the recorded times with a clock.
+     *
+     * @return the records, and whether the check should run again soon because it reached the record limit.
+     */
+    ControllerResult<Boolean> maybeAdvancePartitionDrains() {
+        long nowMs = time.milliseconds();
+        List<ApiMessageAndVersion> records = new ArrayList<>();
+        Map<Uuid, TreeSet<Integer>> drainingByTopic = new TreeMap<>();
+        for (TopicIdPartition tp : partitionDrains.keySet()) {
+            drainingByTopic.computeIfAbsent(tp.topicId(), __ -> new TreeSet<>()).add(tp.partitionId());
+        }
+        for (Map.Entry<Uuid, TreeSet<Integer>> entry : drainingByTopic.entrySet()) {
+            Uuid topicId = entry.getKey();
+            TopicControlInfo topic = topics.get(topicId);
+            if (topic == null || topic.parts.isEmpty()) {
+                continue;
+            }
+            // The write fence. A fence that is recorded late moves the deadline later by the same amount.
+            Set<Integer> fencedNow = new HashSet<>();
+            for (int partitionId : entry.getValue()) {
+                PartitionDrain drain = partitionDrains.get(new TopicIdPartition(topicId, partitionId));
+                if (!drain.writesFenced() && nowMs >= drain.writeFenceMs()) {
+                    records.add(new ApiMessageAndVersion(drain.fenced(nowMs).toRecord(topicId, partitionId), (short) 0));
+                    fencedNow.add(partitionId);
                 }
             }
-            if (records.size() >= MAX_PARTITIONS_PER_BATCH) {
+            // The tail. Retained partition IDs stay a contiguous prefix: a partition is sealed only if every
+            // higher retained ID is eligible as well, and removed only after every higher retained ID.
+            int nextTailId = Collections.max(topic.parts.keySet());
+            boolean higherIdsRemoved = true;
+            for (int partitionId : entry.getValue().descendingSet()) {
+                TopicIdPartition tp = new TopicIdPartition(topicId, partitionId);
+                PartitionDrain drain = partitionDrains.get(tp);
+                if (partitionId != nextTailId || fencedNow.contains(partitionId) ||
+                        !drain.writesFenced() || nowMs < drain.deadlineMs()) {
+                    break;
+                }
+                PartitionRegistration partition = topic.parts.get(partitionId);
+                if (!drain.sealed()) {
+                    String blocker = sealBlocker(partition, drain);
+                    if (blocker != null) {
+                        logDrainBlocker(tp, topic, blocker);
+                        break;
+                    }
+                    records.add(new ApiMessageAndVersion(drain.seal().toRecord(topicId, partitionId), (short) 0));
+                    higherIdsRemoved = false;
+                } else if (!drain.hasFinalOffset()) {
+                    logDrainBlocker(tp, topic, partition.leader == NO_LEADER ?
+                        "the sealed partition has no leader to report its final offset" :
+                        "awaiting the final offset from leader " + partition.leader);
+                    higherIdsRemoved = false;
+                } else if (higherIdsRemoved) {
+                    partitionDrainBlockers.remove(tp);
+                    records.add(new ApiMessageAndVersion(new RemovePartitionRecord().
+                        setTopicId(topicId).
+                        setPartitionId(partitionId).
+                        setFinalOffset(drain.finalOffset()), (short) 0));
+                }
+                nextTailId--;
+            }
+            if (records.size() >= maxRecordsPerBatch) {
                 break;
             }
         }
         if (!records.isEmpty()) {
-            log.info("Removing {} expired draining partition(s).", records.size());
+            log.info("Advancing partition drains with {} record(s).", records.size());
         }
-        return ControllerResult.of(records, records.size() >= MAX_PARTITIONS_PER_BATCH);
+        return ControllerResult.of(records, records.size() >= maxRecordsPerBatch);
+    }
+
+    /**
+     * Why a fenced partition that is past its deadline cannot be sealed, or null if it can.
+     */
+    private static String sealBlocker(PartitionRegistration partition, PartitionDrain drain) {
+        if (partition.leader == NO_LEADER) {
+            return "the partition has no leader to confirm transaction safety";
+        }
+        if (!drain.isConfirmedAt(partition.partitionEpoch)) {
+            return "awaiting transaction-safety confirmation from leader " + partition.leader +
+                " at partition epoch " + partition.partitionEpoch;
+        }
+        return null;
+    }
+
+    private void logDrainBlocker(TopicIdPartition tp, TopicControlInfo topic, String blocker) {
+        if (!blocker.equals(partitionDrainBlockers.put(tp, blocker))) {
+            log.info("Keeping partition {}-{} draining past its deadline: {}.", topic.name, tp.partitionId(), blocker);
+        }
+    }
+
+    /**
+     * The number of draining partitions whose deadline has passed and that have not been removed.
+     */
+    int numPendingDrainRemovals() {
+        long nowMs = time.milliseconds();
+        int pending = 0;
+        for (PartitionDrain drain : partitionDrains.values()) {
+            if (drain.writesFenced() && nowMs >= drain.deadlineMs()) {
+                pending++;
+            }
+        }
+        return pending;
     }
 
     ControllerResult<List<CreatePartitionsTopicResult>> createPartitions(
@@ -2357,8 +2554,7 @@ public class ReplicationControlManager {
             throw new UnknownTopicOrPartitionException();
         }
         int physicalCount = topicInfo.parts.size();
-        int activeCount = (int) topicInfo.parts.keySet().stream()
-            .filter(id -> !drainingPartitions.containsKey(new TopicIdPartition(topicId, id))).count();
+        int activeCount = activePartitionCount(topicId, topicInfo);
         if (topic.count() == activeCount) {
             throw new InvalidPartitionsException("Topic already has " + activeCount + " partition(s).");
         } else if (topic.count() < activeCount) {
@@ -2384,9 +2580,9 @@ public class ReplicationControlManager {
         }
         List<ApiMessageAndVersion> newRecords = new ArrayList<>();
         for (int id = 0; id < Math.min(topic.count(), physicalCount); id++) {
-            if (drainingPartitions.containsKey(new TopicIdPartition(topicId, id))) {
-                newRecords.add(new ApiMessageAndVersion(new PartitionDrainingRecord()
-                    .setTopicId(topicId).setPartitionId(id).setDeadlineMs(-1L), (short) 0));
+            if (partitionDrains.containsKey(new TopicIdPartition(topicId, id))) {
+                // Reopen the partition: it keeps its log, and the write fence and the seal are lifted.
+                newRecords.add(new ApiMessageAndVersion(PartitionDrain.cancellation(topicId, id), (short) 0));
             }
         }
         if (additional == 0) {
@@ -2445,11 +2641,13 @@ public class ReplicationControlManager {
                     "Unable to replicate the partition " + replicationFactor +
                         " time(s): All brokers are currently fenced or in controlled shutdown.");
             }
-            // A removed ID is recreated as a new incarnation. Its leader epochs start above those of
-            // every removed partition, which fences replicas, clients and coordinator state of the old one.
-            int startLeaderEpoch = partitionId < topicInfo.partitionIdHighWatermark.get() ?
-                topicInfo.recreationLeaderEpoch.get() : 0;
-            newRecords.add(buildPartitionRegistration(partitionAssignment, isr, startLeaderEpoch)
+            // An ID that was removed is the same partition continuing after all of its earlier data was deleted:
+            // its leader epochs continue above those of the removed partition and its log starts at the offset
+            // at which the removed partition ended.
+            RemovedPartition removed = topicInfo.removedPartitions.get(partitionId);
+            int startLeaderEpoch = removed == null ? 0 : removed.nextStartLeaderEpoch();
+            long startOffset = removed == null ? 0L : removed.finalOffset();
+            newRecords.add(buildPartitionRegistration(partitionAssignment, isr, startLeaderEpoch, startOffset)
                 .toRecord(topicId, partitionId, new ImageWriterOptions.Builder(featureControl.metadataVersionOrThrow()).
                         setEligibleLeaderReplicasEnabled(featureControl.isElrFeatureEnabled()).
                         build()));
@@ -2647,10 +2845,6 @@ public class ReplicationControlManager {
         if (part == null) {
             throw new UnknownTopicOrPartitionException("Unable to find partition " +
                 topicName + ":" + target.partitionIndex() + ".");
-        }
-        if (drainingPartitions.containsKey(tp)) {
-            throw new PartitionOperationInProgressException("Partition " + topicName +
-                "-" + target.partitionIndex() + " is being drained and cannot be reassigned.");
         }
         Optional<ApiMessageAndVersion> record;
         if (target.replicas() == null) {

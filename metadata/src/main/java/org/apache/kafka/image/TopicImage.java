@@ -18,68 +18,66 @@
 package org.apache.kafka.image;
 
 import org.apache.kafka.common.Uuid;
-import org.apache.kafka.common.metadata.PartitionDrainingRecord;
 import org.apache.kafka.common.metadata.TopicRecord;
 import org.apache.kafka.image.node.TopicImageNode;
 import org.apache.kafka.image.writer.ImageWriter;
 import org.apache.kafka.image.writer.ImageWriterOptions;
+import org.apache.kafka.metadata.PartitionDrain;
 import org.apache.kafka.metadata.PartitionRegistration;
+import org.apache.kafka.metadata.RemovedPartition;
 
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Set;
+import java.util.TreeMap;
 
 
 /**
  * Represents a topic in the metadata image.
  *
  * This class is thread-safe.
+ *
+ * @param name              The topic name.
+ * @param id                The topic ID.
+ * @param partitions        The retained partitions of the topic, active and draining.
+ * @param drains            The drain state of each draining partition.
+ * @param removedPartitions Where each partition ID ended that was removed from the topic and has not been
+ *                          created again.
  */
 public record TopicImage(String name, Uuid id, Map<Integer, PartitionRegistration> partitions,
-                         Map<Integer, Long> drainingPartitionDeadlines, int partitionIdHighWatermark,
-                         Set<Integer> forcedDrainingPartitions, int recreationLeaderEpoch,
-                         Map<Integer, Integer> drainConfirmedPartitionEpochs) {
+                         Map<Integer, PartitionDrain> drains,
+                         Map<Integer, RemovedPartition> removedPartitions) {
     public TopicImage(String name, Uuid id, Map<Integer, PartitionRegistration> partitions) {
-        this(name, id, partitions, Map.of(), 0, Set.of());
+        this(name, id, partitions, Map.of(), Map.of());
     }
 
     public TopicImage(String name, Uuid id, Map<Integer, PartitionRegistration> partitions,
-                      Map<Integer, Long> drainingPartitionDeadlines, int partitionIdHighWatermark,
-                      Set<Integer> forcedDrainingPartitions) {
-        this(name, id, partitions, drainingPartitionDeadlines, partitionIdHighWatermark, forcedDrainingPartitions, 0);
-    }
-
-    public TopicImage(String name, Uuid id, Map<Integer, PartitionRegistration> partitions,
-                      Map<Integer, Long> drainingPartitionDeadlines, int partitionIdHighWatermark,
-                      Set<Integer> forcedDrainingPartitions, int recreationLeaderEpoch) {
-        this(name, id, partitions, drainingPartitionDeadlines, partitionIdHighWatermark, forcedDrainingPartitions,
-            recreationLeaderEpoch, Map.of());
-    }
-
-    public TopicImage(String name, Uuid id, Map<Integer, PartitionRegistration> partitions,
-                      Map<Integer, Long> drainingPartitionDeadlines) {
-        this(name, id, partitions, drainingPartitionDeadlines, 0, Set.of());
-    }
-
-    public TopicImage(String name, Uuid id, Map<Integer, PartitionRegistration> partitions,
-                      Map<Integer, Long> drainingPartitionDeadlines, int partitionIdHighWatermark) {
-        this(name, id, partitions, drainingPartitionDeadlines, partitionIdHighWatermark, Set.of());
+                      Map<Integer, PartitionDrain> drains) {
+        this(name, id, partitions, drains, Map.of());
     }
 
     public TopicImage {
-        partitionIdHighWatermark = Math.max(partitionIdHighWatermark,
-            partitions.keySet().stream().mapToInt(idValue -> idValue + 1).max().orElse(0));
         partitions = Collections.unmodifiableMap(partitions);
-        drainingPartitionDeadlines = Map.copyOf(drainingPartitionDeadlines);
-        Set<Integer> forced = new HashSet<>(forcedDrainingPartitions);
-        forced.retainAll(drainingPartitionDeadlines.keySet());
-        forcedDrainingPartitions = Set.copyOf(forced);
-        Map<Integer, Integer> confirmed = new HashMap<>(drainConfirmedPartitionEpochs);
-        confirmed.keySet().retainAll(drainingPartitionDeadlines.keySet());
-        drainConfirmedPartitionEpochs = Map.copyOf(confirmed);
+        // Only a retained partition can be draining, and only an absent ID can be listed as removed.
+        Map<Integer, PartitionDrain> retainedDrains = new HashMap<>(drains);
+        retainedDrains.keySet().retainAll(partitions.keySet());
+        drains = Map.copyOf(retainedDrains);
+        Map<Integer, RemovedPartition> absentRemoved = new HashMap<>(removedPartitions);
+        absentRemoved.keySet().removeAll(partitions.keySet());
+        removedPartitions = Map.copyOf(absentRemoved);
+    }
+
+    public Set<Integer> drainingPartitions() {
+        return drains.keySet();
+    }
+
+    /**
+     * The number of partitions that producers write to: the retained partitions that are not draining.
+     */
+    public int activePartitionCount() {
+        return partitions.size() - drains.size();
     }
 
     /**
@@ -88,38 +86,58 @@ public record TopicImage(String name, Uuid id, Map<Integer, PartitionRegistratio
      */
     public boolean isDrainConfirmed(int partitionId) {
         PartitionRegistration partition = partitions.get(partitionId);
-        Integer confirmedPartitionEpoch = drainConfirmedPartitionEpochs.get(partitionId);
-        return partition != null && confirmedPartitionEpoch != null &&
-            confirmedPartitionEpoch == partition.partitionEpoch;
+        PartitionDrain drain = drains.get(partitionId);
+        return partition != null && drain != null && drain.isConfirmedAt(partition.partitionEpoch);
     }
 
-    public Set<Integer> drainingPartitions() {
-        return drainingPartitionDeadlines.keySet();
+    /**
+     * The step of the drain that a partition has reached.
+     */
+    public PartitionDrain.State drainState(int partitionId) {
+        PartitionRegistration partition = partitions.get(partitionId);
+        PartitionDrain drain = drains.get(partitionId);
+        if (partition == null || drain == null) {
+            return PartitionDrain.State.NOT_DRAINING;
+        }
+        return drain.state(partition.partitionEpoch);
+    }
+
+    /**
+     * True if the partition ID was removed from this topic and has not been created again.
+     */
+    public boolean isPartitionRemoved(int partitionId) {
+        return removedPartitions.containsKey(partitionId);
     }
 
     public void write(ImageWriter writer, ImageWriterOptions options) {
         TopicRecord topicRecord = new TopicRecord().setName(name).setTopicId(id);
-        int currentHighWatermark = partitions.keySet().stream().mapToInt(partitionId -> partitionId + 1).max().orElse(0);
-        if (partitionIdHighWatermark > currentHighWatermark) {
-            topicRecord.setPartitionIdHighWatermark(partitionIdHighWatermark);
+        short topicRecordVersion = options.metadataVersion() == null ? 0 : options.metadataVersion().topicRecordVersion();
+        if (!removedPartitions.isEmpty()) {
+            if (topicRecordVersion >= 1) {
+                // The removed partitions leave no record behind. Keep where they ended, so that an ID that is
+                // created again continues after the removed data.
+                new TreeMap<>(removedPartitions).forEach((partitionId, removed) ->
+                    topicRecord.removedPartitions().add(new TopicRecord.RemovedPartition().
+                        setPartitionId(partitionId).
+                        setFinalOffset(removed.finalOffset()).
+                        setFinalLeaderEpoch(removed.finalLeaderEpoch())));
+            } else {
+                options.handleLoss("the removed partitions of one or more topics");
+            }
         }
-        if (recreationLeaderEpoch > 0) {
-            // Removed partitions leave no record behind; keep the epoch floor for their next incarnation.
-            topicRecord.setRecreationLeaderEpoch(recreationLeaderEpoch);
-        }
-        writer.write(0, topicRecord);
+        writer.write(topicRecordVersion, topicRecord);
         for (Entry<Integer, PartitionRegistration> entry : partitions.entrySet()) {
             int partitionId = entry.getKey();
             PartitionRegistration partition = entry.getValue();
             writer.write(partition.toRecord(id, partitionId, options));
         }
-        for (Entry<Integer, Long> entry : drainingPartitionDeadlines.entrySet()) {
-            writer.write(0, new PartitionDrainingRecord().
-                setTopicId(id).
-                setPartitionId(entry.getKey()).
-                setDeadlineMs(entry.getValue()).
-                setForce(forcedDrainingPartitions.contains(entry.getKey())).
-                setConfirmedPartitionEpoch(drainConfirmedPartitionEpochs.getOrDefault(entry.getKey(), -1)));
+        if (!drains.isEmpty()) {
+            if (options.metadataVersion() != null && options.metadataVersion().isDeletePartitionsSupported()) {
+                new TreeMap<>(drains).forEach((partitionId, drain) ->
+                    writer.write(0, drain.toRecord(id, partitionId)));
+            } else {
+                options.handleLoss("the drain state of one or more partitions");
+            }
         }
     }
 

@@ -1169,7 +1169,7 @@ public class MetadataCacheTest {
     }
 
     @Test
-    public void testDescribeTopicResponseIncludesDrainingDeadline() {
+    public void testDescribeTopicResponseIncludesDrainStateAndTimes() {
         KRaftMetadataCache cache = new KRaftMetadataCache(0, () -> KRaftVersion.KRAFT_VERSION_0);
         Uuid topicId = Uuid.randomUuid();
         updateCache(cache, List.of(
@@ -1179,7 +1179,7 @@ public class MetadataCacheTest {
             new PartitionRecord().setTopicId(topicId).setPartitionId(1)
                 .setLeader(0).setIsr(List.of(0)).setReplicas(List.of(0)),
             new PartitionDrainingRecord().setTopicId(topicId).setPartitionId(1)
-                .setDeadlineMs(1234567890123L)
+                .setWriteFenceMs(1234567890000L).setDeadlineMs(1234567890123L)
         ));
 
         List<DescribeTopicPartitionsResponsePartition> partitions = cache.describeTopicResponse(
@@ -1189,9 +1189,11 @@ public class MetadataCacheTest {
         ).topics().find("test-topic").partitions();
 
         assertEquals(2, partitions.size());
-        assertFalse(partitions.get(0).isDraining());
+        assertEquals(PartitionDrain.State.NOT_DRAINING.id(), partitions.get(0).drainState());
+        assertEquals(-1L, partitions.get(0).drainWriteFenceMs());
         assertEquals(-1L, partitions.get(0).drainDeadlineMs());
-        assertTrue(partitions.get(1).isDraining());
+        assertEquals(PartitionDrain.State.WRITE_GRACE.id(), partitions.get(1).drainState());
+        assertEquals(1234567890000L, partitions.get(1).drainWriteFenceMs());
         assertEquals(1234567890123L, partitions.get(1).drainDeadlineMs());
     }
 

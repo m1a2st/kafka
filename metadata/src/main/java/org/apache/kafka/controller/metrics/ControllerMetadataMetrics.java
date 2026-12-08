@@ -17,7 +17,10 @@
 
 package org.apache.kafka.controller.metrics;
 
+import org.apache.kafka.common.Uuid;
+import org.apache.kafka.common.utils.Time;
 import org.apache.kafka.metadata.BrokerRegistration;
+import org.apache.kafka.server.common.TopicIdPartition;
 import org.apache.kafka.server.metrics.KafkaYammerMetrics;
 
 import com.yammer.metrics.core.Gauge;
@@ -91,6 +94,10 @@ public final class ControllerMetadataMetrics implements AutoCloseable {
     private final AtomicInteger metadataErrorCount = new AtomicInteger(0);
     // Keep the committed count current on standby controllers for the next leadership change.
     private final AtomicInteger drainingPartitionCount = new AtomicInteger(0);
+    // The removal deadline of each draining partition whose writes are fenced. Before the write fence is recorded
+    // the deadline is only planned: a fence that is recorded late moves it.
+    private final Map<TopicIdPartition, Long> drainRemovalDeadlinesMs = new ConcurrentHashMap<>();
+    private final Time time;
     private final AtomicBoolean activeController = new AtomicBoolean(false);
     private Optional<Meter> drainCompletedMeter = Optional.empty();
     private Optional<Meter> uncleanLeaderElectionMeter = Optional.empty();
@@ -103,7 +110,18 @@ public final class ControllerMetadataMetrics implements AutoCloseable {
      * @param registry The metrics registry, or Optional.empty if this is a test and we don't have one.
      */
     public ControllerMetadataMetrics(Optional<MetricsRegistry> registry) {
+        this(registry, Time.SYSTEM);
+    }
+
+    /**
+     * Create a new ControllerMetadataMetrics object.
+     *
+     * @param registry The metrics registry, or Optional.empty if this is a test and we don't have one.
+     * @param time     The clock against which the removal deadlines of draining partitions are compared.
+     */
+    public ControllerMetadataMetrics(Optional<MetricsRegistry> registry, Time time) {
         this.registry = registry;
+        this.time = time;
         registry.ifPresent(r -> r.newGauge(FENCED_BROKER_COUNT, new Gauge<Integer>() {
             @Override
             public Integer value() {
@@ -161,7 +179,7 @@ public final class ControllerMetadataMetrics implements AutoCloseable {
         registry.ifPresent(r -> r.newGauge(PENDING_DRAIN_REMOVALS, new Gauge<Integer>() {
             @Override
             public Integer value() {
-                return drainingPartitionCount();
+                return pendingDrainRemovals();
             }
         }));
         registry.ifPresent(r -> drainCompletedMeter =
@@ -333,6 +351,47 @@ public final class ControllerMetadataMetrics implements AutoCloseable {
 
     public int drainingPartitionCount() {
         return activeController.get() ? drainingPartitionCount.get() : 0;
+    }
+
+    /**
+     * Record the removal deadline of a draining partition whose writes are fenced.
+     */
+    public void setDrainRemovalDeadline(Uuid topicId, int partitionId, long deadlineMs) {
+        drainRemovalDeadlinesMs.put(new TopicIdPartition(topicId, partitionId), deadlineMs);
+    }
+
+    /**
+     * Forget the removal deadline of a partition: it is no longer draining, its writes are not fenced, or it is gone.
+     */
+    public void clearDrainRemovalDeadline(Uuid topicId, int partitionId) {
+        drainRemovalDeadlinesMs.remove(new TopicIdPartition(topicId, partitionId));
+    }
+
+    /**
+     * Replace every removal deadline, as when a snapshot is loaded.
+     */
+    public void setDrainRemovalDeadlines(Map<TopicIdPartition, Long> deadlinesMs) {
+        drainRemovalDeadlinesMs.keySet().retainAll(deadlinesMs.keySet());
+        drainRemovalDeadlinesMs.putAll(deadlinesMs);
+    }
+
+    /**
+     * The number of draining partitions whose deadline has passed and that have not been removed. The deadlines
+     * come from committed metadata and are compared with the clock when the value is read, so the value needs no
+     * metadata change to rise when a deadline passes, and a controller that becomes active reports it at once.
+     */
+    public int pendingDrainRemovals() {
+        if (!activeController.get()) {
+            return 0;
+        }
+        long nowMs = time.milliseconds();
+        int pending = 0;
+        for (long deadlineMs : drainRemovalDeadlinesMs.values()) {
+            if (deadlineMs <= nowMs) {
+                pending++;
+            }
+        }
+        return pending;
     }
 
     public void setActiveController(boolean active) {

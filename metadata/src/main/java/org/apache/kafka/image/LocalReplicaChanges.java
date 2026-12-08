@@ -20,12 +20,40 @@ package org.apache.kafka.image;
 import org.apache.kafka.common.TopicIdPartition;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.Uuid;
+import org.apache.kafka.metadata.PartitionDrain;
 import org.apache.kafka.metadata.PartitionRegistration;
 
 import java.util.Map;
 import java.util.Set;
 
 public final class LocalReplicaChanges {
+    /**
+     * What a replica may append, as determined by the drain state of its partition.
+     */
+    public enum WriteState {
+        /**
+         * The partition is active, or draining in its write grace period: every write is accepted.
+         */
+        OPEN,
+        /**
+         * The writes of the draining partition are fenced: data writes are rejected and transaction markers
+         * are appended.
+         */
+        FENCED,
+        /**
+         * The draining partition is sealed: nothing more is appended. Data writes are rejected and transaction
+         * markers are acknowledged without being written.
+         */
+        SEALED;
+
+        public static WriteState of(PartitionDrain drain) {
+            if (drain == null || !drain.writesFenced()) {
+                return OPEN;
+            }
+            return drain.sealed() ? SEALED : FENCED;
+        }
+    }
+
     // partitions for which the broker is not a replica anymore
     private final Set<TopicPartition> deletes;
     // partitions for which the broker is now a leader (leader epoch bump on the leader)
@@ -38,9 +66,8 @@ public final class LocalReplicaChanges {
     private final Map<String, Uuid> topicIds;
     // partitions for which directory id changes or newly added to the broker
     private final Map<TopicIdPartition, Uuid> directoryIds;
-    // partitions that have entered the DRAINING state (produces should be rejected)
-    private final Set<TopicPartition> drainingPartitions;
-    private final Set<TopicPartition> resumedPartitions;
+    // local replicas whose write fence or seal may have changed, with the state that they have now
+    private final Map<TopicPartition, WriteState> writeStates;
 
     LocalReplicaChanges(
         Set<TopicPartition> deletes,
@@ -50,7 +77,7 @@ public final class LocalReplicaChanges {
         Map<String, Uuid> topicIds,
         Map<TopicIdPartition, Uuid> directoryIds
     ) {
-        this(deletes, electedLeaders, leaders, followers, topicIds, directoryIds, Set.of());
+        this(deletes, electedLeaders, leaders, followers, topicIds, directoryIds, Map.of());
     }
 
     LocalReplicaChanges(
@@ -60,20 +87,7 @@ public final class LocalReplicaChanges {
         Map<TopicPartition, PartitionInfo> followers,
         Map<String, Uuid> topicIds,
         Map<TopicIdPartition, Uuid> directoryIds,
-        Set<TopicPartition> drainingPartitions
-    ) {
-        this(deletes, electedLeaders, leaders, followers, topicIds, directoryIds, drainingPartitions, Set.of());
-    }
-
-    LocalReplicaChanges(
-        Set<TopicPartition> deletes,
-        Map<TopicPartition, PartitionInfo> electedLeaders,
-        Map<TopicPartition, PartitionInfo> leaders,
-        Map<TopicPartition, PartitionInfo> followers,
-        Map<String, Uuid> topicIds,
-        Map<TopicIdPartition, Uuid> directoryIds,
-        Set<TopicPartition> drainingPartitions,
-        Set<TopicPartition> resumedPartitions
+        Map<TopicPartition, WriteState> writeStates
     ) {
         this.deletes = deletes;
         this.electedLeaders = electedLeaders;
@@ -81,8 +95,7 @@ public final class LocalReplicaChanges {
         this.followers = followers;
         this.topicIds = topicIds;
         this.directoryIds = directoryIds;
-        this.drainingPartitions = drainingPartitions;
-        this.resumedPartitions = resumedPartitions;
+        this.writeStates = writeStates;
     }
 
     public Set<TopicPartition> deletes() {
@@ -109,26 +122,21 @@ public final class LocalReplicaChanges {
         return directoryIds;
     }
 
-    public Set<TopicPartition> drainingPartitions() {
-        return drainingPartitions;
-    }
-
-    public Set<TopicPartition> resumedPartitions() {
-        return resumedPartitions;
+    public Map<TopicPartition, WriteState> writeStates() {
+        return writeStates;
     }
 
     @Override
     public String toString() {
         return String.format(
-            "LocalReplicaChanges(deletes = %s, newly elected leaders = %s, leaders = %s, followers = %s, topicIds = %s, directoryIds = %s, drainingPartitions = %s, resumedPartitions = %s)",
+            "LocalReplicaChanges(deletes = %s, newly elected leaders = %s, leaders = %s, followers = %s, topicIds = %s, directoryIds = %s, writeStates = %s)",
             deletes,
             electedLeaders,
             leaders,
             followers,
             topicIds,
             directoryIds,
-            drainingPartitions,
-            resumedPartitions
+            writeStates
         );
     }
 

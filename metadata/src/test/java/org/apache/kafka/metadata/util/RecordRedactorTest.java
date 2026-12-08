@@ -21,6 +21,8 @@ import org.apache.kafka.common.Uuid;
 import org.apache.kafka.common.config.ConfigDef;
 import org.apache.kafka.common.config.ConfigResource;
 import org.apache.kafka.common.metadata.ConfigRecord;
+import org.apache.kafka.common.metadata.PartitionDrainingRecord;
+import org.apache.kafka.common.metadata.RemovePartitionRecord;
 import org.apache.kafka.common.metadata.TopicRecord;
 import org.apache.kafka.common.metadata.UserScramCredentialRecord;
 import org.apache.kafka.metadata.KafkaConfigSchema;
@@ -49,11 +51,46 @@ public final class RecordRedactorTest {
 
     @Test
     public void testTopicRecordToString() {
-        assertEquals("TopicRecord(name='foo', topicId=UOovKkohSU6AGdYW33ZUNg, " +
-                "partitionIdHighWatermark=0, recreationLeaderEpoch=0)",
+        assertEquals("TopicRecord(name='foo', topicId=UOovKkohSU6AGdYW33ZUNg, removedPartitions=[])",
                 REDACTOR.toLoggableString(new TopicRecord().
                     setTopicId(Uuid.fromString("UOovKkohSU6AGdYW33ZUNg")).
                     setName("foo")));
+    }
+
+    @Test
+    public void testTopicRecordWithRemovedPartitionsToString() {
+        TopicRecord record = new TopicRecord().
+            setTopicId(Uuid.fromString("UOovKkohSU6AGdYW33ZUNg")).
+            setName("foo");
+        record.removedPartitions().add(new TopicRecord.RemovedPartition().
+            setPartitionId(3).setFinalOffset(42L).setFinalLeaderEpoch(7));
+        assertEquals("TopicRecord(name='foo', topicId=UOovKkohSU6AGdYW33ZUNg, " +
+                "removedPartitions=[RemovedPartition(partitionId=3, finalOffset=42, finalLeaderEpoch=7)])",
+                REDACTOR.toLoggableString(record));
+    }
+
+    @Test
+    public void testPartitionDrainingRecordToString() {
+        assertEquals("PartitionDrainingRecord(topicId=UOovKkohSU6AGdYW33ZUNg, partitionId=3, deadlineMs=2000, " +
+                "writeFenceMs=1000, writesFenced=true, confirmedPartitionEpoch=5, sealed=true, finalOffset=42)",
+                REDACTOR.toLoggableString(new PartitionDrainingRecord().
+                    setTopicId(Uuid.fromString("UOovKkohSU6AGdYW33ZUNg")).
+                    setPartitionId(3).
+                    setDeadlineMs(2000L).
+                    setWriteFenceMs(1000L).
+                    setWritesFenced(true).
+                    setConfirmedPartitionEpoch(5).
+                    setSealed(true).
+                    setFinalOffset(42L)));
+    }
+
+    @Test
+    public void testRemovePartitionRecordToString() {
+        assertEquals("RemovePartitionRecord(topicId=UOovKkohSU6AGdYW33ZUNg, partitionId=3, finalOffset=42)",
+                REDACTOR.toLoggableString(new RemovePartitionRecord().
+                    setTopicId(Uuid.fromString("UOovKkohSU6AGdYW33ZUNg")).
+                    setPartitionId(3).
+                    setFinalOffset(42L)));
     }
 
     @Test

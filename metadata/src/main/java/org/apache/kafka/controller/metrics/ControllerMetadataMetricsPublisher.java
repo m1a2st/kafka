@@ -27,8 +27,11 @@ import org.apache.kafka.image.publisher.MetadataPublisher;
 import org.apache.kafka.metadata.BrokerRegistration;
 import org.apache.kafka.metadata.PartitionRegistration;
 import org.apache.kafka.raft.LeaderAndEpoch;
+import org.apache.kafka.server.common.TopicIdPartition;
 import org.apache.kafka.server.fault.FaultHandler;
 
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Optional;
 
@@ -151,8 +154,14 @@ public class ControllerMetadataMetricsPublisher implements MetadataPublisher {
         int drainingPartitions = 0;
         int offlinePartitions = 0;
         int partitionsWithoutPreferredLeader = 0;
+        Map<TopicIdPartition, Long> drainRemovalDeadlinesMs = new HashMap<>();
         for (TopicImage topicImage : newImage.topics().topicsById().values()) {
             drainingPartitions += topicImage.drainingPartitions().size();
+            topicImage.drains().forEach((partitionId, drain) -> {
+                if (drain.writesFenced()) {
+                    drainRemovalDeadlinesMs.put(new TopicIdPartition(topicImage.id(), partitionId), drain.deadlineMs());
+                }
+            });
             for (PartitionRegistration partition : topicImage.partitions().values()) {
                 if (!partition.hasLeader()) {
                     offlinePartitions++;
@@ -167,6 +176,7 @@ public class ControllerMetadataMetricsPublisher implements MetadataPublisher {
         metrics.setOfflinePartitionCount(offlinePartitions);
         metrics.setPreferredReplicaImbalanceCount(partitionsWithoutPreferredLeader);
         metrics.setDrainingPartitionCount(drainingPartitions);
+        metrics.setDrainRemovalDeadlines(drainRemovalDeadlinesMs);
     }
 
     @Override

@@ -19,32 +19,31 @@ package org.apache.kafka.controller;
 
 import org.apache.kafka.common.Uuid;
 import org.apache.kafka.common.config.TopicConfig;
-import org.apache.kafka.common.message.ConfirmPartitionDrainRequestData;
-import org.apache.kafka.common.message.CreatePartitionsRequestData.CreatePartitionsTopic;
-import org.apache.kafka.common.message.CreateTopicsRequestData;
-import org.apache.kafka.common.message.CreateTopicsRequestData.CreatableTopic;
-import org.apache.kafka.common.message.DeletePartitionsRequestData.DeletePartitionsTopic;
+import org.apache.kafka.common.message.ConfirmPartitionDrainRequestData.PartitionData;
 import org.apache.kafka.common.metadata.PartitionDrainingRecord;
 import org.apache.kafka.common.metadata.PartitionRecord;
 import org.apache.kafka.common.metadata.RemovePartitionRecord;
 import org.apache.kafka.common.protocol.ApiKeys;
 import org.apache.kafka.common.protocol.Errors;
-import org.apache.kafka.controller.ReplicationControlManagerTest.ReplicationControlTestContext;
 import org.apache.kafka.image.TopicImage;
 import org.apache.kafka.image.TopicsDelta;
 import org.apache.kafka.image.TopicsImage;
 import org.apache.kafka.image.writer.ImageWriterOptions;
 import org.apache.kafka.image.writer.RecordListWriter;
+import org.apache.kafka.metadata.PartitionDrain;
+import org.apache.kafka.metadata.PartitionDrain.State;
 import org.apache.kafka.metadata.PartitionRegistration;
 import org.apache.kafka.metadata.RecordTestUtils;
+import org.apache.kafka.metadata.RemovedPartition;
 import org.apache.kafka.server.common.ApiMessageAndVersion;
+import org.apache.kafka.server.common.MetadataVersion;
 
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -52,6 +51,7 @@ import java.util.Random;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.IntStream;
 
 import static org.apache.kafka.controller.ControllerRequestContextUtil.anonymousContextFor;
@@ -62,38 +62,64 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Drives the controller through long random sequences of partition deletion, forcing, expansion, leader
- * confirmation, broker failure, removal and snapshot loading, and checks every step against a model that is simple
- * enough to be obviously right. The records that the controller writes are also applied to a metadata image, in
- * batches of random size, and the image is checked against the same model.
+ * Drives the controller through long random sequences of partition deletion, expansion, leader confirmation,
+ * final offset reports, periodic checks, clock changes, configuration changes, broker failure, topic deletion,
+ * rollback of uncommitted records and snapshot loading, and checks every step against a model that is simple
+ * enough to be obviously right. The records that the controller writes are also applied to a metadata image,
+ * in batches of random size, and the image is checked against the same model.
  */
-@Timeout(300)
+@Timeout(600)
 class PartitionDeletionModelTest {
-    private static final long EXPIRED = 1L;
-    private static final long NOT_EXPIRED = Long.MAX_VALUE;
     private static final int STEPS = 300;
+    private static final long[] INTERVALS = {0L, 1_000L, 60_000L, 600_000L};
+    private static final long[] CLOCK_STEPS = {1L, 500L, 2_000L, 61_000L, 700_000L, 4_000_000L};
+
+    /**
+     * What the model knows about the drain of one partition.
+     */
+    private static final class ModelDrain {
+        long deadlineMs;
+        long writeFenceMs;
+        boolean writesFenced;
+        // The partition epoch at which its leader confirmed the drain, or -1.
+        int confirmedPartitionEpoch = -1;
+        boolean sealed;
+        long finalOffset = -1L;
+
+        ModelDrain copy() {
+            ModelDrain copy = new ModelDrain();
+            copy.deadlineMs = deadlineMs;
+            copy.writeFenceMs = writeFenceMs;
+            copy.writesFenced = writesFenced;
+            copy.confirmedPartitionEpoch = confirmedPartitionEpoch;
+            copy.sealed = sealed;
+            copy.finalOffset = finalOffset;
+            return copy;
+        }
+
+        PartitionDrain toDrain() {
+            return new PartitionDrain(deadlineMs, writeFenceMs, writesFenced, confirmedPartitionEpoch, sealed, finalOffset);
+        }
+    }
 
     /**
      * What the model knows about one partition. Leaders and epochs are not modelled: they are read from the
      * controller, which is free to change them whenever a broker fails or returns.
      */
     private static final class ModelPartition {
-        boolean draining = false;
-        boolean forced = false;
-        boolean expired = false;
-        // The partition epoch at which its leader confirmed the drain, or -1.
-        int confirmedPartitionEpoch = -1;
+        ModelDrain drain;
         final int startLeaderEpoch;
+        final long startOffset;
 
-        ModelPartition(int startLeaderEpoch) {
+        ModelPartition(int startLeaderEpoch, long startOffset) {
             this.startLeaderEpoch = startLeaderEpoch;
+            this.startOffset = startOffset;
         }
 
-        void stopDraining() {
-            draining = false;
-            forced = false;
-            expired = false;
-            confirmedPartitionEpoch = -1;
+        ModelPartition copy() {
+            ModelPartition copy = new ModelPartition(startLeaderEpoch, startOffset);
+            copy.drain = drain == null ? null : drain.copy();
+            return copy;
         }
     }
 
@@ -101,36 +127,45 @@ class PartitionDeletionModelTest {
         final String name;
         final Uuid id;
         final List<ModelPartition> partitions = new ArrayList<>();
-        // One more than the highest partition ID that has ever existed.
-        int highWatermark = 0;
-        // The leader epoch at which a recreated partition ID starts.
-        int recreationLeaderEpoch = 0;
+        // Where each removed partition ID ended, for the IDs that have not been created again.
+        final Map<Integer, RemovedPartition> removed = new TreeMap<>();
+        long graceMs = TopicConfig.PARTITION_DRAIN_WRITE_GRACE_MS_DEFAULT;
+        long timeoutMs = TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_DEFAULT;
 
-        ModelTopic(String name, Uuid id, int numPartitions) {
+        ModelTopic(String name, Uuid id) {
             this.name = name;
             this.id = id;
-            for (int i = 0; i < numPartitions; i++) {
-                partitions.add(new ModelPartition(0));
-            }
-            highWatermark = numPartitions;
         }
 
         int activeCount() {
-            return (int) partitions.stream().filter(partition -> !partition.draining).count();
+            return (int) partitions.stream().filter(partition -> partition.drain == null).count();
+        }
+
+        ModelTopic copy() {
+            ModelTopic copy = new ModelTopic(name, id);
+            partitions.forEach(partition -> copy.partitions.add(partition.copy()));
+            copy.removed.putAll(removed);
+            copy.graceMs = graceMs;
+            copy.timeoutMs = timeoutMs;
+            return copy;
         }
     }
 
+    // How often each interesting thing happened in any of the walks, to show that the random walks reach it.
+    private static final Map<String, Integer> REACHED = new ConcurrentHashMap<>();
+
     private final Random random = new Random();
     private final List<String> history = new ArrayList<>();
-    private final Map<Uuid, ModelTopic> topics = new LinkedHashMap<>();
-    private ReplicationControlTestContext ctx = new ReplicationControlTestContext.Builder().build();
+    private Map<Uuid, ModelTopic> topics = new LinkedHashMap<>();
+    private PartitionDrainTestContext drains = new PartitionDrainTestContext();
     private TopicsImage image = TopicsImage.EMPTY;
-    private final List<ApiMessageAndVersion> pendingImageRecords = new ArrayList<>();
-    // How often each interesting thing happened, to show that the random walk reaches it.
-    private final Map<String, Integer> reached = new TreeMap<>();
+    // The number of replayed records that have been applied to the image.
+    private int imageRecords = 0;
+    private int topicCounter = 0;
+    private long nextSnapshotEpoch = 1_000L;
 
-    private void reached(String what) {
-        reached.merge(what, 1, Integer::sum);
+    private static void reached(String what) {
+        REACHED.merge(what, 1, Integer::sum);
     }
 
     static IntStream seeds() {
@@ -139,295 +174,363 @@ class PartitionDeletionModelTest {
 
     private String describe(String what) {
         return what + " (" + history.get(0) + ")\nlast steps:\n  " +
-            String.join("\n  ", history.subList(Math.max(1, history.size() - 25), history.size()));
+            String.join("\n  ", history.subList(Math.max(1, history.size() - 30), history.size()));
     }
 
-    /**
-     * Apply records to the controller, and remember them for the image.
-     */
-    private void commit(List<ApiMessageAndVersion> records) {
-        ctx.replay(records);
-        pendingImageRecords.addAll(records);
+    private static long saturatedAdd(long a, long b) {
+        return a > Long.MAX_VALUE - b ? Long.MAX_VALUE : a + b;
     }
 
     private PartitionRegistration registration(ModelTopic topic, int partitionId) {
-        return ctx.replicationControl.getPartition(topic.id, partitionId);
+        return drains.partition(topic.id, partitionId);
     }
 
-    private void createTopic(String name, int numPartitions) {
-        CreateTopicsRequestData request = new CreateTopicsRequestData();
-        request.topics().add(new CreatableTopic()
-            .setName(name).setNumPartitions(numPartitions).setReplicationFactor((short) 2));
-        var result = ctx.replicationControl.createTopics(anonymousContextFor(ApiKeys.CREATE_TOPICS), request, Set.of(name), false);
-        assertEquals(Errors.NONE.code(), result.response().topics().find(name).errorCode());
-        commit(result.records());
-        Uuid id = result.response().topics().find(name).topicId();
-        topics.put(id, new ModelTopic(name, id, numPartitions));
-    }
+    // ---- operations
 
-    private void deletePartitions(ModelTopic topic, int count, boolean force, boolean expired) {
-        history.add("deletePartitions " + topic.name + " to " + count + (force ? " force" : "") + (expired ? " expired" : " not-expired"));
-        int size = topic.partitions.size();
-        Errors expected = Errors.NONE;
-        if (count <= 0 || count >= size) {
-            expected = Errors.INVALID_DELETE_PARTITION_COUNT;
-        } else if (!force && topic.partitions.subList(count, size).stream().anyMatch(partition -> partition.draining)) {
-            expected = Errors.PARTITION_OPERATION_IN_PROGRESS;
+    private void createTopic(int numPartitions) {
+        String name = "topic" + topicCounter++;
+        history.add("createTopic " + name + " with " + numPartitions + " partition(s)");
+        Uuid id = drains.ctx.createTestTopic(name, numPartitions, (short) 2, Errors.NONE.code()).topicId();
+        ModelTopic topic = new ModelTopic(name, id);
+        for (int i = 0; i < numPartitions; i++) {
+            topic.partitions.add(new ModelPartition(0, 0L));
         }
-        long before = System.currentTimeMillis();
-        var result = ctx.replicationControl.deletePartitions(anonymousContextFor(ApiKeys.DELETE_PARTITIONS),
-            List.of(new DeletePartitionsTopic().setName(topic.name).setCount(count).setForce(force)));
-        long after = System.currentTimeMillis();
+        topics.put(id, topic);
+        // Start with short intervals, so that a walk has a chance to see a drain through.
+        setIntervals(topic, 1_000L, 60_000L);
+    }
+
+    private void setIntervals(ModelTopic topic, long graceMs, long timeoutMs) {
+        history.add("configure " + topic.name + " grace=" + graceMs + " timeout=" + timeoutMs);
+        drains.setTopicConfig(topic.name, TopicConfig.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG, Long.toString(graceMs));
+        drains.setTopicConfig(topic.name, TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_CONFIG, Long.toString(timeoutMs));
+        topic.graceMs = graceMs;
+        topic.timeoutMs = timeoutMs;
+    }
+
+    private void deleteTopic(ModelTopic topic) {
+        history.add("deleteTopic " + topic.name);
+        if (topic.partitions.stream().anyMatch(partition -> partition.drain != null)) {
+            reached("topic deleted during a drain");
+        }
+        drains.ctx.deleteTopic(anonymousContextFor(ApiKeys.DELETE_TOPICS), topic.id);
+        topics.remove(topic.id);
+        for (int id = 0; id < 12; id++) {
+            assertNull(drains.partition(topic.id, id), describe("partition of a deleted topic"));
+            assertNull(drains.drain(topic.id, id), describe("drain of a deleted topic"));
+            assertNull(drains.removed(topic.id, id), describe("removed entry of a deleted topic"));
+        }
+    }
+
+    private void deletePartitions(ModelTopic topic, int count) {
+        history.add("deletePartitions " + topic.name + " to " + count + " at " + drains.now());
+        int size = topic.partitions.size();
+        int active = topic.activeCount();
+        Errors expected = count <= 0 || count >= size || count > active ? Errors.INVALID_PARTITIONS : Errors.NONE;
+        long now = drains.now();
+        var result = drains.deletePartitionsResult(PartitionDrainTestContext.topic(topic.name, count));
         assertEquals(expected, Errors.forCode(result.response().get(0).errorCode()), describe("deletePartitions"));
         if (expected != Errors.NONE) {
             assertTrue(result.records().isEmpty(), describe("A rejected deletion wrote records"));
             return;
         }
-        List<Integer> expectedIds = new ArrayList<>();
-        for (int id = count; id < size; id++) {
-            if (!topic.partitions.get(id).forced) {
-                expectedIds.add(id);
+        List<PartitionDrainingRecord> expectedRecords = new ArrayList<>();
+        for (int id = count; id < active; id++) {
+            ModelDrain drain = new ModelDrain();
+            drain.writeFenceMs = saturatedAdd(now, topic.graceMs);
+            drain.deadlineMs = saturatedAdd(drain.writeFenceMs, topic.timeoutMs);
+            drain.writesFenced = topic.graceMs == 0;
+            topic.partitions.get(id).drain = drain;
+            expectedRecords.add(drain.toDrain().toRecord(topic.id, id));
+        }
+        assertEquals(expectedRecords, result.records().stream().map(ApiMessageAndVersion::message).toList(),
+            describe("drain records"));
+        if (expectedRecords.isEmpty()) {
+            reached("repeated deletion request");
+        } else {
+            reached(active < size ? "drain extended" : "drain started");
+        }
+        drains.replay(result.records());
+    }
+
+    private void createPartitions(ModelTopic topic, int count, boolean reopenOnly) {
+        history.add("createPartitions " + topic.name + " to " + count + (reopenOnly ? " (reopen only)" : ""));
+        int size = topic.partitions.size();
+        Errors expected = Errors.NONE;
+        if (count <= topic.activeCount()) {
+            expected = Errors.INVALID_PARTITIONS;
+        } else if (reopenOnly && count > size) {
+            expected = Errors.INVALID_REPLICA_ASSIGNMENT;
+            if (!topic.removed.isEmpty()) {
+                reached("reopen-only request refused because of a removed ID");
             }
         }
-        List<Integer> actualIds = new ArrayList<>();
-        for (ApiMessageAndVersion record : result.records()) {
-            PartitionDrainingRecord draining = (PartitionDrainingRecord) record.message();
-            actualIds.add(draining.partitionId());
-            assertEquals(force, draining.force(), describe("force flag of " + draining));
-            assertEquals(-1, draining.confirmedPartitionEpoch(), describe("A new drain record carried a confirmation"));
-            startOrUpgradeDrain(topic.partitions.get(draining.partitionId()), draining, expired, before, after);
-        }
-        assertEquals(expectedIds, actualIds, describe("partitions with drain records"));
-        reached(force ? "forced deletion accepted" : "deletion accepted");
-        commit(result.records());
-    }
-
-    /**
-     * Check the deadline of a drain record and bring the model up to date with it.
-     */
-    private void startOrUpgradeDrain(ModelPartition partition, PartitionDrainingRecord draining, boolean expired,
-                                     long before, long after) {
-        if (partition.draining) {
-            // A drain that is already under way keeps the deadline that it started with.
-            assertEquals(partition.expired ? EXPIRED : NOT_EXPIRED, draining.deadlineMs(), describe("deadline of " + draining));
-        } else {
-            assertTrue(draining.deadlineMs() >= before + TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_DEFAULT &&
-                draining.deadlineMs() <= after + TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_DEFAULT, describe("deadline of " + draining));
-            // Replace the wall-clock deadline by one that the test controls.
-            draining.setDeadlineMs(expired ? EXPIRED : NOT_EXPIRED);
-            partition.expired = expired;
-        }
-        partition.draining = true;
-        partition.forced = draining.force();
-        partition.confirmedPartitionEpoch = -1;
-    }
-
-    private void createPartitions(ModelTopic topic, int count) {
-        history.add("createPartitions " + topic.name + " to " + count);
-        int size = topic.partitions.size();
-        var result = ctx.replicationControl.createPartitions(anonymousContextFor(ApiKeys.CREATE_PARTITIONS),
-            List.of(new CreatePartitionsTopic().setName(topic.name).setCount(count).setAssignments(null)));
-        Errors expected = count <= topic.activeCount() ? Errors.INVALID_PARTITIONS : Errors.NONE;
+        var result = drains.createPartitionsResult(topic.name, count, reopenOnly ? List.of() : null);
         assertEquals(expected, Errors.forCode(result.response().get(0).errorCode()),
             describe("createPartitions: " + result.response().get(0).errorMessage()));
         if (expected != Errors.NONE) {
             assertTrue(result.records().isEmpty(), describe("A rejected expansion wrote records"));
             return;
         }
-        List<Integer> reopened = new ArrayList<>();
-        List<Integer> created = new ArrayList<>();
+        List<String> expectedRecords = reopen(topic, Math.min(count, size));
+        expectedRecords.addAll(create(topic, count));
+        assertEquals(expectedRecords, PartitionDrainTestContext.describe(result.records()), describe("records of an expansion"));
         for (ApiMessageAndVersion record : result.records()) {
-            if (record.message() instanceof PartitionDrainingRecord draining) {
-                assertEquals(-1L, draining.deadlineMs(), describe("An expansion wrote a drain record that is not a cancellation"));
-                reopened.add(draining.partitionId());
-                reached("partition reopened");
-                topic.partitions.get(draining.partitionId()).stopDraining();
-            } else {
-                PartitionRecord partition = (PartitionRecord) record.message();
-                created.add(partition.partitionId());
-                // An ID that existed before comes back above every leader epoch that the removed partitions reached.
-                int expectedStart = partition.partitionId() < topic.highWatermark ? topic.recreationLeaderEpoch : 0;
-                assertEquals(expectedStart, partition.startLeaderEpoch(), describe("start leader epoch of " + partition));
-                assertEquals(expectedStart, partition.leaderEpoch(), describe("leader epoch of " + partition));
-                reached(expectedStart > 0 ? "partition ID recreated" : "new partition ID created");
-                topic.partitions.add(new ModelPartition(expectedStart));
+            if (record.message() instanceof PartitionRecord partition) {
+                ModelPartition expectedPartition = topic.partitions.get(partition.partitionId());
+                assertEquals(expectedPartition.startLeaderEpoch, partition.startLeaderEpoch(), describe("start leader epoch of " + partition));
+                assertEquals(expectedPartition.startLeaderEpoch, partition.leaderEpoch(), describe("leader epoch of " + partition));
+                assertEquals(expectedPartition.startOffset, partition.startOffset(), describe("start offset of " + partition));
             }
         }
-        List<Integer> expectedReopened = new ArrayList<>();
-        for (int id = 0; id < Math.min(count, size); id++) {
-            if (!reopened.contains(id) && topic.partitions.get(id).draining) {
-                expectedReopened.add(id);
-            }
-        }
-        assertEquals(List.of(), expectedReopened, describe("draining partitions below the new count that were not reopened"));
-        assertEquals(IntStream.range(size, Math.max(size, count)).boxed().toList(), created, describe("created partition IDs"));
-        topic.highWatermark = Math.max(topic.highWatermark, count);
-        commit(result.records());
-    }
-
-    private void confirm(ModelTopic topic, int partitionId) {
-        PartitionRegistration registration = registration(topic, partitionId);
-        if (registration.leader == NO_LEADER) {
-            return;
-        }
-        ModelPartition partition = topic.partitions.get(partitionId);
-        history.add("confirm " + topic.name + "-" + partitionId + " from broker " + registration.leader + " at partition epoch " +
-            registration.partitionEpoch);
-        ConfirmPartitionDrainRequestData request = new ConfirmPartitionDrainRequestData()
-            .setBrokerId(registration.leader).setBrokerEpoch(ctx.currentBrokerEpoch(registration.leader));
-        request.topics().add(new ConfirmPartitionDrainRequestData.TopicData().setTopicId(topic.id).setPartitions(List.of(
-            new ConfirmPartitionDrainRequestData.PartitionData().setPartitionIndex(partitionId)
-                .setLeaderEpoch(registration.leaderEpoch).setPartitionEpoch(registration.partitionEpoch).setMetadataOffset(100L))));
-        var result = ctx.replicationControl.confirmPartitionDrain(request);
-        Errors error = Errors.forCode(result.response().topics().get(0).partitions().get(0).errorCode());
-        assertEquals(partition.draining ? Errors.NONE : Errors.INVALID_REQUEST, error, describe("confirmation"));
-        if (!partition.draining || partition.confirmedPartitionEpoch == registration.partitionEpoch) {
-            assertTrue(result.records().isEmpty(), describe("A confirmation that changes nothing wrote records"));
-            return;
-        }
-        assertEquals(1, result.records().size(), describe("records of a confirmation"));
-        PartitionDrainingRecord record = (PartitionDrainingRecord) result.records().get(0).message();
-        assertEquals(partition.forced, record.force(), describe("A confirmation changed the force flag"));
-        assertEquals(partition.expired ? EXPIRED : NOT_EXPIRED, record.deadlineMs(), describe("A confirmation changed the deadline"));
-        partition.confirmedPartitionEpoch = registration.partitionEpoch;
-        reached(partition.forced ? "forced drain confirmed" : "drain confirmed");
-        commit(result.records());
+        drains.replay(result.records());
     }
 
     /**
-     * The partitions that the model says are removable now, for each topic from the tail downward.
+     * Cancel the drains of the partitions below the given ID in the model, and describe the records for it.
      */
-    private Map<Uuid, List<Integer>> removablePartitions() {
-        Map<Uuid, List<Integer>> removable = new LinkedHashMap<>();
-        for (ModelTopic topic : topics.values()) {
-            List<Integer> ids = new ArrayList<>();
-            for (int id = topic.partitions.size() - 1; id >= 0; id--) {
-                ModelPartition partition = topic.partitions.get(id);
-                PartitionRegistration registration = registration(topic, id);
-                boolean safe = partition.forced ||
-                    registration.leader != NO_LEADER && partition.confirmedPartitionEpoch == registration.partitionEpoch;
-                if (!partition.draining || !partition.expired || !safe) {
-                    if (partition.draining && partition.expired && partition.confirmedPartitionEpoch >= 0) {
-                        reached("expired drain held back by a void confirmation or a missing leader");
-                    }
+    private List<String> reopen(ModelTopic topic, int endId) {
+        List<String> records = new ArrayList<>();
+        for (int id = 0; id < endId; id++) {
+            ModelDrain drain = topic.partitions.get(id).drain;
+            if (drain != null) {
+                records.add("cancel " + id);
+                reached("reopened from " + drain.toDrain().state(registration(topic, id).partitionEpoch));
+                topic.partitions.get(id).drain = null;
+            }
+        }
+        return records;
+    }
+
+    /**
+     * Add partitions to the model up to the given count, and describe the records for it.
+     */
+    private List<String> create(ModelTopic topic, int count) {
+        List<String> records = new ArrayList<>();
+        for (int id = topic.partitions.size(); id < count; id++) {
+            records.add("create " + id);
+            RemovedPartition removed = topic.removed.remove(id);
+            // An ID that was removed continues after the removed data; an ID that never existed starts at zero.
+            int startLeaderEpoch = removed == null ? 0 : removed.finalLeaderEpoch() + 1;
+            long startOffset = removed == null ? 0L : removed.finalOffset();
+            topic.partitions.add(new ModelPartition(startLeaderEpoch, startOffset));
+            reached(removed == null ? "new partition ID created" : "partition ID recreated");
+        }
+        return records;
+    }
+
+    /**
+     * Remove what the model says can be removed once a final offset has been recorded: sealed partitions with a
+     * final offset, from the highest ID down. Returns the descriptions of the removal records.
+     */
+    private List<String> removeTail(ModelTopic topic) {
+        List<String> removals = new ArrayList<>();
+        for (int id = topic.partitions.size() - 1; id >= 0; id--) {
+            ModelDrain drain = topic.partitions.get(id).drain;
+            if (drain == null || !drain.sealed || drain.finalOffset < 0) {
+                break;
+            }
+            removals.add("remove " + id + "@" + drain.finalOffset);
+            topic.removed.put(id, new RemovedPartition(drain.finalOffset, registration(topic, id).leaderEpoch));
+            topic.partitions.remove(id);
+            reached("partition removed");
+        }
+        return removals;
+    }
+
+    private void report(ModelTopic topic, int partitionId, boolean finalOffset) {
+        PartitionRegistration registration = registration(topic, partitionId);
+        ModelDrain drain = topic.partitions.get(partitionId).drain;
+        long logEndOffset = finalOffset ? topic.partitions.get(partitionId).startOffset + random.nextInt(1000) : -1L;
+        int brokerId = registration.leader == NO_LEADER ? registration.replicas[0] : registration.leader;
+        history.add((finalOffset ? "final offset " + logEndOffset + " of " : "confirm ") + topic.name + "-" + partitionId +
+            " from broker " + brokerId + " at partition epoch " + registration.partitionEpoch);
+        PartitionData data = drains.report(topic.id, partitionId).setLogEndOffset(logEndOffset);
+
+        Errors expected = Errors.NONE;
+        List<String> expectedRecords = List.of();
+        if (registration.leader == NO_LEADER) {
+            expected = Errors.INVALID_REQUEST;
+            if (drain != null) {
+                reached("report for a draining partition without a leader refused");
+            }
+        } else if (drain == null || (finalOffset ? !drain.sealed : !drain.writesFenced)) {
+            expected = Errors.INVALID_REQUEST;
+        } else if (finalOffset) {
+            expectedRecords = recordFinalOffset(topic, partitionId, logEndOffset);
+        } else {
+            expectedRecords = recordConfirmation(drain, partitionId, registration.partitionEpoch);
+        }
+        var result = drains.replication.confirmPartitionDrain(drains.request(brokerId, Map.of(topic.id, List.of(data))));
+        assertEquals(expected, Errors.forCode(result.response().topics().get(0).partitions().get(0).errorCode()), describe("report"));
+        assertEquals(expectedRecords, PartitionDrainTestContext.describe(result.records()), describe("records of a report"));
+        drains.replay(result.records());
+    }
+
+    /**
+     * Record a confirmation of a fenced partition in the model, and describe the records for it.
+     */
+    private List<String> recordConfirmation(ModelDrain drain, int partitionId, int partitionEpoch) {
+        // A sealed partition needs no confirmation any more, and a confirmation is recorded once per epoch.
+        if (drain.sealed || drain.confirmedPartitionEpoch == partitionEpoch) {
+            return List.of();
+        }
+        reached(drain.confirmedPartitionEpoch == -1 ? "drain confirmed" : "confirmation renewed");
+        drain.confirmedPartitionEpoch = partitionEpoch;
+        return List.of("confirm " + partitionId + "@" + partitionEpoch);
+    }
+
+    /**
+     * Record the final offset of a sealed partition in the model, and describe the records for it.
+     */
+    private List<String> recordFinalOffset(ModelTopic topic, int partitionId, long logEndOffset) {
+        ModelDrain drain = topic.partitions.get(partitionId).drain;
+        if (drain.finalOffset >= 0) {
+            // A recorded final offset stays valid.
+            return List.of();
+        }
+        drain.finalOffset = logEndOffset;
+        List<String> records = new ArrayList<>();
+        records.add("final " + partitionId + "@" + logEndOffset);
+        reached("final offset recorded");
+        List<String> removals = removeTail(topic);
+        if (removals.isEmpty()) {
+            reached("final offset recorded below a partition that is not removable");
+        }
+        records.addAll(removals);
+        return records;
+    }
+
+    /**
+     * Fence the partitions of the topic whose grace period has ended in the model. Returns their IDs and adds
+     * the descriptions of the records to the list.
+     */
+    private Set<Integer> fenceDue(ModelTopic topic, long now, List<String> records) {
+        Set<Integer> fencedNow = new TreeSet<>();
+        for (int id = 0; id < topic.partitions.size(); id++) {
+            ModelDrain drain = topic.partitions.get(id).drain;
+            if (drain != null && !drain.writesFenced && now >= drain.writeFenceMs) {
+                // A fence that is recorded late moves the deadline by the same amount.
+                long delayMs = now - drain.writeFenceMs;
+                if (delayMs > 0) {
+                    reached("late write fence");
+                }
+                drain.deadlineMs = saturatedAdd(drain.deadlineMs, delayMs);
+                drain.writeFenceMs = now;
+                drain.writesFenced = true;
+                fencedNow.add(id);
+                records.add("fence " + id);
+                reached("writes fenced");
+            }
+        }
+        return fencedNow;
+    }
+
+    /**
+     * Whether the model says that a fenced partition which is past its deadline can be sealed.
+     */
+    private boolean canSeal(ModelDrain drain, PartitionRegistration registration) {
+        if (registration.leader != NO_LEADER && drain.confirmedPartitionEpoch == registration.partitionEpoch) {
+            return true;
+        }
+        reached(drain.confirmedPartitionEpoch >= 0 ?
+            "seal held back by a void confirmation or a missing leader" : "seal held back by a missing confirmation");
+        return false;
+    }
+
+    /**
+     * What the model says the periodic check writes for a topic now.
+     */
+    private List<String> expectedCheck(ModelTopic topic, long now) {
+        List<String> records = new ArrayList<>();
+        Set<Integer> fencedNow = fenceDue(topic, now, records);
+        boolean higherIdsRemoved = true;
+        List<Integer> removedIds = new ArrayList<>();
+        for (int id = topic.partitions.size() - 1; id >= 0; id--) {
+            ModelDrain drain = topic.partitions.get(id).drain;
+            if (drain == null || fencedNow.contains(id) || !drain.writesFenced || now < drain.deadlineMs) {
+                break;
+            }
+            PartitionRegistration registration = registration(topic, id);
+            if (!drain.sealed) {
+                if (!canSeal(drain, registration)) {
                     break;
                 }
-                ids.add(id);
-            }
-            if (!ids.isEmpty()) {
-                removable.put(topic.id, ids);
+                drain.sealed = true;
+                records.add("seal " + id);
+                reached("partition sealed");
+                higherIdsRemoved = false;
+            } else if (drain.finalOffset < 0) {
+                higherIdsRemoved = false;
+            } else if (higherIdsRemoved) {
+                records.add("remove " + id + "@" + drain.finalOffset);
+                topic.removed.put(id, new RemovedPartition(drain.finalOffset, registration.leaderEpoch));
+                removedIds.add(id);
+                reached("partition removed by the periodic check");
             }
         }
-        return removable;
+        removedIds.forEach(id -> topic.partitions.remove((int) id));
+        return records;
     }
 
-    /**
-     * Ask the controller what it would remove, check it against the model, and optionally let it happen.
-     */
-    private void checkRemoval(boolean apply) {
-        Map<Uuid, List<Integer>> expected = removablePartitions();
-        var result = ctx.replicationControl.maybeRemoveExpiredDrainingPartitions();
-        Map<Uuid, List<Integer>> actual = new LinkedHashMap<>();
+    private void check() {
+        long now = drains.now();
+        history.add("periodic check at " + now);
+        Map<Uuid, List<String>> expected = new LinkedHashMap<>();
+        for (ModelTopic topic : topics.values()) {
+            List<String> records = expectedCheck(topic, now);
+            if (!records.isEmpty()) {
+                expected.put(topic.id, records);
+            }
+        }
+        var result = drains.replication.maybeAdvancePartitionDrains();
+        Map<Uuid, List<String>> actual = new LinkedHashMap<>();
         for (ApiMessageAndVersion record : result.records()) {
-            RemovePartitionRecord removal = (RemovePartitionRecord) record.message();
-            actual.computeIfAbsent(removal.topicId(), id -> new ArrayList<>()).add(removal.partitionId());
+            Uuid topicId = record.message() instanceof PartitionDrainingRecord draining ?
+                draining.topicId() : ((RemovePartitionRecord) record.message()).topicId();
+            actual.computeIfAbsent(topicId, id -> new ArrayList<>()).add(PartitionDrainTestContext.describe(record));
         }
-        assertEquals(expected, new LinkedHashMap<>(sortedByModel(actual)), describe("partitions that the controller would remove"));
-        if (!apply || result.records().isEmpty()) {
-            return;
-        }
-        history.add("remove " + expected.values());
-        for (Map.Entry<Uuid, List<Integer>> entry : expected.entrySet()) {
-            ModelTopic topic = topics.get(entry.getKey());
-            for (int id : entry.getValue()) {
-                reached(topic.partitions.get(id).forced ? "forced partition removed" : "confirmed partition removed");
-                topic.recreationLeaderEpoch = Math.max(topic.recreationLeaderEpoch, registration(topic, id).leaderEpoch + 1);
-                topic.partitions.remove(id);
-            }
-        }
-        commit(result.records());
-    }
-
-    private Map<Uuid, List<Integer>> sortedByModel(Map<Uuid, List<Integer>> removals) {
-        Map<Uuid, List<Integer>> sorted = new LinkedHashMap<>();
-        topics.keySet().forEach(id -> {
-            if (removals.containsKey(id)) {
-                sorted.put(id, removals.get(id));
-            }
-        });
-        return sorted;
+        assertEquals(new TreeMap<>(expected), new TreeMap<>(actual), describe("records of the periodic check"));
+        drains.replay(result.records());
     }
 
     private void changeFencedBrokers(Set<Integer> fenced) {
         history.add("fenced brokers become " + fenced);
-        ctx.fenceBrokers(fenced);
-        // Fencing and unfencing change leaders and in-sync replicas through ordinary partition change records.
-        // The test context applies them to the controller without handing them back, so the image is given the
-        // resulting registrations instead.
-        rebuildImageFromController();
+        drains.ctx.fenceBrokers(fenced);
     }
+
+    // ---- the metadata image
 
     /**
-     * Rebuild the image from what the controller and the model hold. Used where the test context applies
-     * records to the controller without handing them back.
-     */
-    private void rebuildImageFromController() {
-        TopicsImage rebuilt = TopicsImage.EMPTY;
-        for (ModelTopic topic : topics.values()) {
-            rebuilt = rebuilt.including(expectedImage(topic));
-        }
-        image = rebuilt;
-    }
-
-    private TopicImage expectedImage(ModelTopic topic) {
-        Map<Integer, PartitionRegistration> partitions = new LinkedHashMap<>();
-        Map<Integer, Long> deadlines = new LinkedHashMap<>();
-        Set<Integer> forced = new HashSet<>();
-        Map<Integer, Integer> confirmed = new LinkedHashMap<>();
-        for (int id = 0; id < topic.partitions.size(); id++) {
-            ModelPartition partition = topic.partitions.get(id);
-            partitions.put(id, registration(topic, id));
-            if (partition.draining) {
-                deadlines.put(id, partition.expired ? EXPIRED : NOT_EXPIRED);
-                if (partition.forced) {
-                    forced.add(id);
-                }
-                if (partition.confirmedPartitionEpoch >= 0) {
-                    confirmed.put(id, partition.confirmedPartitionEpoch);
-                }
-            }
-        }
-        return new TopicImage(topic.name, topic.id, partitions, deadlines, topic.highWatermark, forced,
-            topic.recreationLeaderEpoch, confirmed);
-    }
-
-    /**
-     * Apply the records written since the last flush to the image as one delta, and check the image.
+     * Apply the records that the controller has replayed since the last flush to the image as one delta.
      */
     private void flushImage() {
-        if (!pendingImageRecords.isEmpty()) {
+        List<ApiMessageAndVersion> records = drains.ctx.replayedRecords();
+        if (imageRecords < records.size()) {
             TopicsDelta delta = new TopicsDelta(image);
-            RecordTestUtils.replayAll(delta, pendingImageRecords);
-            history.add("image applies " + pendingImageRecords.size() + " record(s) as one delta");
-            pendingImageRecords.clear();
+            RecordTestUtils.replayAll(delta, records.subList(imageRecords, records.size()));
+            history.add("image applies " + (records.size() - imageRecords) + " record(s) as one delta");
+            imageRecords = records.size();
             image = delta.apply();
         }
+        assertEquals(topics.keySet(), image.topicsById().keySet(), describe("topics in the image"));
         for (ModelTopic topic : topics.values()) {
             TopicImage actual = image.getTopic(topic.id);
-            TopicImage expected = expectedImage(topic);
-            assertEquals(expected.partitions(), actual.partitions(), describe("partitions of " + topic.name + " in the image"));
-            assertEquals(expected.drainingPartitionDeadlines(), actual.drainingPartitionDeadlines(),
-                describe("draining partitions of " + topic.name + " in the image"));
-            assertEquals(expected.forcedDrainingPartitions(), actual.forcedDrainingPartitions(),
-                describe("forced partitions of " + topic.name + " in the image"));
-            assertEquals(expected.partitionIdHighWatermark(), actual.partitionIdHighWatermark(),
-                describe("partition ID high watermark of " + topic.name + " in the image"));
-            assertEquals(expected.recreationLeaderEpoch(), actual.recreationLeaderEpoch(),
-                describe("recreation leader epoch of " + topic.name + " in the image"));
+            Map<Integer, PartitionRegistration> partitions = new TreeMap<>();
+            Map<Integer, PartitionDrain> expectedDrains = new TreeMap<>();
             for (int id = 0; id < topic.partitions.size(); id++) {
-                ModelPartition partition = topic.partitions.get(id);
-                boolean confirmed = partition.draining && partition.confirmedPartitionEpoch == registration(topic, id).partitionEpoch;
-                assertEquals(confirmed, actual.isDrainConfirmed(id), describe("confirmation of " + topic.name + "-" + id + " in the image"));
+                partitions.put(id, registration(topic, id));
+                ModelDrain drain = topic.partitions.get(id).drain;
+                if (drain != null) {
+                    expectedDrains.put(id, drain.toDrain());
+                }
+            }
+            assertEquals(partitions, new TreeMap<>(actual.partitions()), describe("partitions of " + topic.name + " in the image"));
+            assertEquals(expectedDrains, new TreeMap<>(actual.drains()), describe("drains of " + topic.name + " in the image"));
+            assertEquals(topic.removed, new TreeMap<>(actual.removedPartitions()), describe("removed partitions of " + topic.name + " in the image"));
+            assertEquals(topic.activeCount(), actual.activePartitionCount(), describe("active count of " + topic.name + " in the image"));
+            for (int id = 0; id < topic.partitions.size(); id++) {
+                assertEquals(drains.state(topic.id, id), actual.drainState(id), describe("drain state of " + topic.name + "-" + id + " in the image"));
             }
         }
     }
@@ -439,24 +542,32 @@ class PartitionDeletionModelTest {
         flushImage();
         history.add("controller restarts from a snapshot");
         reached("snapshot loaded");
-        Set<Integer> fenced = ctx.fencedBrokerIds();
+        Set<Integer> fenced = drains.ctx.fencedBrokerIds();
         RecordListWriter writer = new RecordListWriter();
-        image.write(writer, new ImageWriterOptions.Builder(ctx.featureControl.metadataVersionOrThrow()).build());
-        ReplicationControlTestContext restored = new ReplicationControlTestContext.Builder().build();
-        restored.registerBrokers(0, 1, 2);
-        for (int brokerId = 0; brokerId < 3; brokerId++) {
-            if (!fenced.contains(brokerId)) {
-                restored.unfenceBrokers(brokerId);
-            }
-        }
+        image.write(writer, new ImageWriterOptions.Builder(MetadataVersion.IBP_4_5_IV2).build());
+        PartitionDrainTestContext restored = new PartitionDrainTestContext.Builder().setTime(drains.time).build();
         restored.replay(writer.records());
-        ctx = restored;
+        // The topic configurations are not part of the topics image.
+        for (ModelTopic topic : topics.values()) {
+            restored.setTopicConfig(topic.name, TopicConfig.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG, Long.toString(topic.graceMs));
+            restored.setTopicConfig(topic.name, TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_CONFIG, Long.toString(topic.timeoutMs));
+        }
+        if (!fenced.isEmpty()) {
+            restored.ctx.fenceBrokers(fenced);
+        }
+        drains = restored;
+        image = TopicsImage.EMPTY;
+        imageRecords = 0;
     }
 
+    // ---- invariants
+
     /**
-     * The structural invariants that hold whatever happened.
+     * What holds whatever happened: the controller and the model agree on everything that the model knows.
      */
     private void checkInvariants() {
+        long now = drains.now();
+        int pending = 0;
         for (ModelTopic topic : topics.values()) {
             int size = topic.partitions.size();
             assertTrue(size >= 1, describe("A topic lost all of its partitions"));
@@ -467,23 +578,120 @@ class PartitionDeletionModelTest {
                 assertNotNull(registration, describe(topic.name + "-" + id + " is missing: partition IDs are not contiguous"));
                 ModelPartition partition = topic.partitions.get(id);
                 // Draining partitions always form the tail of the topic.
-                assertTrue(partition.draining || !tail, describe(topic.name + "-" + id + " is active above a draining partition"));
-                tail |= partition.draining;
+                assertTrue(partition.drain != null || !tail, describe(topic.name + "-" + id + " is active above a draining partition"));
+                tail |= partition.drain != null;
+                assertEquals(partition.drain == null ? null : partition.drain.toDrain(), drains.drain(topic.id, id),
+                    describe("drain of " + topic.name + "-" + id));
                 assertEquals(partition.startLeaderEpoch, registration.startLeaderEpoch, describe("start leader epoch of " + topic.name + "-" + id));
+                assertEquals(partition.startOffset, registration.startOffset, describe("start offset of " + topic.name + "-" + id));
                 assertTrue(registration.leaderEpoch >= registration.startLeaderEpoch, describe("leader epoch of " + topic.name + "-" + id));
+                assertNull(drains.removed(topic.id, id), describe(topic.name + "-" + id + " is retained and listed as removed"));
+                if (partition.drain != null && partition.drain.writesFenced && now >= partition.drain.deadlineMs) {
+                    pending++;
+                }
+                State state = drains.state(topic.id, id);
+                if (state != State.NOT_DRAINING) {
+                    reached("state " + state);
+                }
             }
+            for (int id = size; id < size + 10; id++) {
+                assertEquals(topic.removed.get(id), drains.removed(topic.id, id), describe("removed entry of " + topic.name + "-" + id));
+                assertNull(drains.drain(topic.id, id), describe("drain of the absent partition " + topic.name + "-" + id));
+            }
+        }
+        assertEquals(pending, drains.replication.numPendingDrainRemovals(), describe("pending removals"));
+    }
+
+    // ---- the walk
+
+    private ModelTopic randomTopic() {
+        List<ModelTopic> all = new ArrayList<>(topics.values());
+        return all.get(random.nextInt(all.size()));
+    }
+
+    /**
+     * A partition for the next report. A walk that picked partitions blindly would rarely see a drain through,
+     * so most of the time this is the partition whose report takes its topic furthest.
+     */
+    private int partitionToReport(ModelTopic topic, boolean finalOffset) {
+        int size = topic.partitions.size();
+        List<Integer> waiting = new ArrayList<>();
+        for (int id = size - 1; id >= 0 && topic.partitions.get(id).drain != null; id--) {
+            ModelDrain drain = topic.partitions.get(id).drain;
+            if (finalOffset ?
+                    drain.sealed && drain.finalOffset < 0 :
+                    drain.writesFenced && !drain.sealed && drain.confirmedPartitionEpoch != registration(topic, id).partitionEpoch) {
+                waiting.add(id);
+            }
+        }
+        int choice = random.nextInt(8);
+        if (waiting.isEmpty() || choice == 0) {
+            return random.nextInt(size);
+        } else if (choice <= 2) {
+            // Any of them: a lower partition that reports before a higher one has to wait for it.
+            return waiting.get(random.nextInt(waiting.size()));
+        } else {
+            // The highest partition that is waiting for this kind of report.
+            return waiting.get(0);
         }
     }
 
-    private void step() {
-        List<ModelTopic> all = new ArrayList<>(topics.values());
-        ModelTopic topic = all.get(random.nextInt(all.size()));
+    /**
+     * A step that changes only what the controller keeps in its timeline data structures and what the model
+     * tracks, so that it can be rolled back.
+     */
+    private void revertibleStep() {
+        ModelTopic topic = randomTopic();
         int size = topic.partitions.size();
-        switch (random.nextInt(12)) {
-            case 0, 1, 2 -> deletePartitions(topic, random.nextInt(size + 2), random.nextInt(3) == 0, random.nextInt(4) != 0);
-            case 3, 4 -> createPartitions(topic, random.nextInt(Math.min(size + 3, 9)) + 1);
-            case 5, 6, 7 -> confirm(topic, random.nextInt(size));
-            case 8 -> {
+        switch (random.nextInt(20)) {
+            case 0, 1 -> deletePartitions(topic, random.nextInt(size + 2));
+            case 2 -> createPartitions(topic, random.nextInt(Math.min(size + 3, 9)) + 1, random.nextInt(3) == 0);
+            case 3, 4, 5, 6 -> report(topic, partitionToReport(topic, false), false);
+            case 7, 8, 9, 10 -> report(topic, partitionToReport(topic, true), true);
+            case 11, 12, 13, 14 -> check();
+            case 15, 16, 17, 18 -> {
+                long stepMs = CLOCK_STEPS[random.nextInt(CLOCK_STEPS.length)];
+                history.add("clock advances by " + stepMs);
+                drains.time.sleep(stepMs);
+            }
+            default -> setIntervals(topic, INTERVALS[random.nextInt(INTERVALS.length)], INTERVALS[random.nextInt(INTERVALS.length)]);
+        }
+    }
+
+    /**
+     * Take an in-memory snapshot, run a few steps, and roll them back, as a controller does with the records
+     * that were not committed when it lost leadership.
+     */
+    private void rollbackWindow() {
+        flushImage();
+        long epoch = nextSnapshotEpoch++;
+        history.add("in-memory snapshot " + epoch);
+        drains.ctx.snapshotRegistry.idempotentCreateSnapshot(epoch);
+        Map<Uuid, ModelTopic> savedTopics = new LinkedHashMap<>();
+        topics.forEach((id, topic) -> savedTopics.put(id, topic.copy()));
+        int savedRecords = drains.ctx.replayedRecords().size();
+        TopicsImage savedImage = image;
+
+        int steps = 1 + random.nextInt(6);
+        for (int i = 0; i < steps; i++) {
+            revertibleStep();
+            checkInvariants();
+        }
+
+        history.add("revert to in-memory snapshot " + epoch);
+        reached("uncommitted records rolled back");
+        drains.ctx.snapshotRegistry.revertToSnapshot(epoch);
+        drains.ctx.snapshotRegistry.deleteSnapshot(epoch);
+        topics = savedTopics;
+        List<ApiMessageAndVersion> records = drains.ctx.replayedRecords();
+        records.subList(savedRecords, records.size()).clear();
+        image = savedImage;
+        imageRecords = savedRecords;
+    }
+
+    private void step() {
+        switch (random.nextInt(40)) {
+            case 0 -> {
                 Set<Integer> fenced = new TreeSet<>();
                 // Broker 0 stays up, so that new partitions can always be placed.
                 for (int brokerId = 1; brokerId < 3; brokerId++) {
@@ -491,11 +699,17 @@ class PartitionDeletionModelTest {
                         fenced.add(brokerId);
                     }
                 }
-                flushImage();
                 changeFencedBrokers(fenced);
             }
-            case 9, 10 -> checkRemoval(true);
-            default -> restoreFromSnapshot();
+            case 1 -> restoreFromSnapshot();
+            case 2 -> rollbackWindow();
+            case 3 -> {
+                if (random.nextInt(3) == 0) {
+                    deleteTopic(randomTopic());
+                    createTopic(2 + random.nextInt(4));
+                }
+            }
+            default -> revertibleStep();
         }
     }
 
@@ -504,15 +718,11 @@ class PartitionDeletionModelTest {
     void testRandomLifecyclesAgreeWithTheModel(int seedValue) {
         random.setSeed(seedValue);
         history.add("seed " + seedValue);
-        ctx.registerBrokers(0, 1, 2);
-        ctx.unfenceBrokers(0, 1, 2);
-        createTopic("foo", 5);
-        createTopic("bar", 3);
+        createTopic(5);
+        createTopic(3);
         for (int i = 0; i < STEPS; i++) {
             step();
             checkInvariants();
-            // Whatever just happened, the controller and the model must agree on what could be removed now.
-            checkRemoval(false);
             if (random.nextInt(3) == 0) {
                 flushImage();
             }
@@ -520,10 +730,29 @@ class PartitionDeletionModelTest {
         flushImage();
         restoreFromSnapshot();
         checkInvariants();
-        checkRemoval(false);
-        System.out.println("REACHED seed " + seedValue + " " + reached);
-        // A walk that never removed or recreated anything would prove nothing.
-        assertTrue(reached.containsKey("confirmed partition removed") || reached.containsKey("forced partition removed"),
-            describe("The random walk never removed a partition: " + reached));
+        flushImage();
+        // Whatever happened, the controller and the model agree on what the next periodic check does.
+        check();
+        checkInvariants();
+    }
+
+    @AfterAll
+    static void checkThatTheWalksReachedEverything() {
+        // A set of walks that never removed or recreated anything would prove nothing.
+        for (String what : List.of(
+                "drain started", "drain extended", "repeated deletion request",
+                "writes fenced", "late write fence", "drain confirmed", "confirmation renewed",
+                "report for a draining partition without a leader refused",
+                "partition sealed", "seal held back by a missing confirmation",
+                "seal held back by a void confirmation or a missing leader",
+                "final offset recorded", "final offset recorded below a partition that is not removable",
+                "partition removed", "partition ID recreated", "new partition ID created",
+                "reopened from WRITE_GRACE", "reopened from WRITES_FENCED", "reopened from CONFIRMED",
+                "reopened from SEALED", "reopened from READY_FOR_REMOVAL",
+                "state WRITE_GRACE", "state WRITES_FENCED", "state CONFIRMED", "state SEALED", "state READY_FOR_REMOVAL",
+                "topic deleted during a drain", "snapshot loaded", "uncommitted records rolled back",
+                "reopen-only request refused because of a removed ID")) {
+            assertTrue(REACHED.containsKey(what), "The random walks never reached: " + what + ". Reached: " + new TreeMap<>(REACHED));
+        }
     }
 }

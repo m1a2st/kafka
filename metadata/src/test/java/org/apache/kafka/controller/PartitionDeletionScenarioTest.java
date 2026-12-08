@@ -17,35 +17,33 @@
 
 package org.apache.kafka.controller;
 
+import org.apache.kafka.common.ElectionType;
 import org.apache.kafka.common.Uuid;
-import org.apache.kafka.common.config.ConfigDef;
-import org.apache.kafka.common.config.ConfigResource;
 import org.apache.kafka.common.config.TopicConfig;
-import org.apache.kafka.common.errors.StaleBrokerEpochException;
+import org.apache.kafka.common.message.AlterPartitionReassignmentsRequestData;
+import org.apache.kafka.common.message.AlterPartitionReassignmentsRequestData.ReassignablePartition;
+import org.apache.kafka.common.message.AlterPartitionReassignmentsRequestData.ReassignableTopic;
 import org.apache.kafka.common.message.AlterPartitionRequestData.BrokerState;
-import org.apache.kafka.common.message.ConfirmPartitionDrainRequestData;
-import org.apache.kafka.common.message.ConfirmPartitionDrainRequestData.PartitionData;
-import org.apache.kafka.common.message.ConfirmPartitionDrainResponseData;
-import org.apache.kafka.common.message.CreatePartitionsRequestData.CreatePartitionsTopic;
-import org.apache.kafka.common.message.DeletePartitionsRequestData.DeletePartitionsTopic;
-import org.apache.kafka.common.message.DeletePartitionsResponseData.DeletePartitionsTopicResult;
-import org.apache.kafka.common.metadata.ConfigRecord;
+import org.apache.kafka.common.message.ElectLeadersRequestData;
+import org.apache.kafka.common.message.ElectLeadersRequestData.TopicPartitions;
+import org.apache.kafka.common.message.ListPartitionReassignmentsResponseData;
 import org.apache.kafka.common.metadata.PartitionDrainingRecord;
-import org.apache.kafka.common.metadata.PartitionRecord;
 import org.apache.kafka.common.metadata.RemovePartitionRecord;
-import org.apache.kafka.common.metadata.TopicRecord;
 import org.apache.kafka.common.protocol.ApiKeys;
 import org.apache.kafka.common.protocol.Errors;
-import org.apache.kafka.controller.ReplicationControlManagerTest.ReplicationControlTestContext;
-import org.apache.kafka.metadata.KafkaConfigSchema;
 import org.apache.kafka.metadata.LeaderRecoveryState;
+import org.apache.kafka.metadata.PartitionDrain;
+import org.apache.kafka.metadata.PartitionDrain.State;
 import org.apache.kafka.metadata.PartitionRegistration;
+import org.apache.kafka.metadata.RemovedPartition;
 import org.apache.kafka.server.common.ApiMessageAndVersion;
 import org.apache.kafka.server.common.TopicIdPartition;
+import org.apache.kafka.timeline.SnapshotRegistry;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
@@ -53,674 +51,1128 @@ import java.util.List;
 import java.util.Map;
 
 import static org.apache.kafka.controller.ControllerRequestContextUtil.anonymousContextFor;
+import static org.apache.kafka.controller.PartitionDrainTestContext.GRACE_MS;
+import static org.apache.kafka.controller.PartitionDrainTestContext.TIMEOUT_MS;
+import static org.apache.kafka.controller.PartitionDrainTestContext.finalOffsetOf;
 import static org.apache.kafka.metadata.LeaderConstants.NO_LEADER;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Walks partitions through whole lifecycles (active, draining, removed, recreated) using the controller's
- * request handlers, rather than by replaying hand-built records.
+ * Walks partitions through whole lifecycles (active, write grace period, writes fenced, sealed, removed,
+ * recreated) using the controller's request handlers and its periodic check, with a clock that the test moves.
  */
 @Timeout(60)
 class PartitionDeletionScenarioTest {
     private static final String NAME = "foo";
-    private static final long EXPIRED = 1L;
 
-    private final ReplicationControlTestContext ctx = new ReplicationControlTestContext.Builder().build();
+    private final PartitionDrainTestContext drains = new PartitionDrainTestContext.Builder().setBrokers(0, 1, 2, 3).build();
 
-    PartitionDeletionScenarioTest() {
-        ctx.registerBrokers(0, 1, 2);
-        ctx.unfenceBrokers(0, 1, 2);
+    private List<State> states(State... states) {
+        return List.of(states);
     }
 
-    private Uuid createTopic(String name, int numPartitions, int... replicas) {
-        int[][] assignment = new int[numPartitions][];
-        for (int i = 0; i < numPartitions; i++) {
-            assignment[i] = replicas;
-        }
-        return ctx.createTestTopic(name, assignment).topicId();
-    }
-
-    private PartitionRegistration partition(Uuid topicId, int partitionId) {
-        return ctx.replicationControl.getPartition(topicId, partitionId);
-    }
-
-    private ControllerResult<List<DeletePartitionsTopicResult>> deletePartitions(String name, int count, boolean force) {
-        return ctx.replicationControl.deletePartitions(anonymousContextFor(ApiKeys.DELETE_PARTITIONS),
-            List.of(new DeletePartitionsTopic().setName(name).setCount(count).setForce(force)));
-    }
-
-    private Errors deletePartitionsError(String name, int count, boolean force) {
-        var result = deletePartitions(name, count, force);
-        Errors error = Errors.forCode(result.response().get(0).errorCode());
-        assertNotEquals(Errors.NONE, error);
-        assertTrue(result.records().isEmpty(), "A rejected deletion must not write records");
-        return error;
-    }
-
-    /**
-     * Shrink the topic and apply the drain records. A deadline that the controller derived from the wall clock is
-     * replaced by the given one; a deadline carried over from a drain that had already started is left alone.
-     * Returns the drain records in the order that the controller produced them.
-     */
-    private List<PartitionDrainingRecord> shrink(String name, int count, boolean force, long deadlineMs) {
-        long before = System.currentTimeMillis();
-        var result = deletePartitions(name, count, force);
-        long after = System.currentTimeMillis();
-        assertEquals(Errors.NONE, Errors.forCode(result.response().get(0).errorCode()), result.response().get(0).errorMessage());
-        List<PartitionDrainingRecord> records = new ArrayList<>();
-        for (ApiMessageAndVersion record : result.records()) {
-            PartitionDrainingRecord draining = (PartitionDrainingRecord) record.message();
-            if (draining.deadlineMs() >= before + TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_DEFAULT &&
-                    draining.deadlineMs() <= after + TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_DEFAULT) {
-                draining.setDeadlineMs(deadlineMs);
-            }
-            records.add(draining);
-        }
-        ctx.replay(result.records());
-        return records;
-    }
-
-    private List<PartitionDrainingRecord> shrink(String name, int count) {
-        return shrink(name, count, false, EXPIRED);
-    }
-
-    /**
-     * Grow the topic and apply the resulting records.
-     */
-    private List<ApiMessageAndVersion> grow(String name, int count) {
-        var result = ctx.replicationControl.createPartitions(anonymousContextFor(ApiKeys.CREATE_PARTITIONS),
-            List.of(new CreatePartitionsTopic().setName(name).setCount(count).setAssignments(null)));
-        assertEquals(Errors.NONE, Errors.forCode(result.response().get(0).errorCode()),
-            result.response().get(0).errorMessage());
-        ctx.replay(result.records());
-        return result.records();
-    }
-
-    private Errors growError(String name, int count) {
-        var result = ctx.replicationControl.createPartitions(anonymousContextFor(ApiKeys.CREATE_PARTITIONS),
-            List.of(new CreatePartitionsTopic().setName(name).setCount(count).setAssignments(null)));
-        Errors error = Errors.forCode(result.response().get(0).errorCode());
-        assertNotEquals(Errors.NONE, error);
-        assertTrue(result.records().isEmpty(), "A rejected expansion must not write records");
-        return error;
-    }
-
-    /**
-     * What the current leader would report for the partition as it is now.
-     */
-    private PartitionData current(Uuid topicId, int partitionId) {
-        PartitionRegistration partition = partition(topicId, partitionId);
-        return new PartitionData().setPartitionIndex(partitionId).setLeaderEpoch(partition.leaderEpoch)
-            .setPartitionEpoch(partition.partitionEpoch).setMetadataOffset(100L);
-    }
-
-    private ControllerResult<ConfirmPartitionDrainResponseData> sendConfirmation(
-        int brokerId,
-        Map<Uuid, List<PartitionData>> partitions
-    ) {
-        ConfirmPartitionDrainRequestData request = new ConfirmPartitionDrainRequestData()
-            .setBrokerId(brokerId).setBrokerEpoch(ctx.currentBrokerEpoch(brokerId));
-        partitions.forEach((topicId, topicPartitions) -> request.topics().add(
-            new ConfirmPartitionDrainRequestData.TopicData().setTopicId(topicId).setPartitions(topicPartitions)));
-        var result = ctx.replicationControl.confirmPartitionDrain(request);
-        ctx.replay(result.records());
-        return result;
-    }
-
-    private Errors confirmAs(int brokerId, Uuid topicId, PartitionData partition) {
-        var result = sendConfirmation(brokerId, Map.of(topicId, List.of(partition)));
-        return Errors.forCode(result.response().topics().get(0).partitions().get(0).errorCode());
-    }
-
-    /**
-     * Confirm the partition from its current leader at its current epochs.
-     */
-    private Errors confirm(Uuid topicId, int partitionId) {
-        return confirmAs(partition(topicId, partitionId).leader, topicId, current(topicId, partitionId));
-    }
-
-    /**
-     * Run the controller's periodic removal once, apply it, and return the removed partition IDs in order.
-     */
-    private List<Integer> removeExpired() {
-        var result = ctx.replicationControl.maybeRemoveExpiredDrainingPartitions();
-        ctx.replay(result.records());
-        return result.records().stream()
-            .map(record -> ((RemovePartitionRecord) record.message()).partitionId()).toList();
-    }
-
-    @Test
-    void testShrinkConfirmRemoveAndRecreateRepeatedly() {
-        Uuid topicId = createTopic(NAME, 5, 0, 1);
-        PartitionRegistration retained0 = partition(topicId, 0);
-        PartitionRegistration retained1 = partition(topicId, 1);
-        int previousStartLeaderEpoch = 0;
-        for (int cycle = 0; cycle < 3; cycle++) {
-            assertEquals(List.of(2, 3, 4), shrink(NAME, 2).stream().map(PartitionDrainingRecord::partitionId).toList());
-            assertEquals(List.of(), removeExpired(), "Nothing is removed before its leader confirms");
-            int[] removedLeaderEpochs = new int[5];
-            for (int partitionId = 2; partitionId < 5; partitionId++) {
-                removedLeaderEpochs[partitionId] = partition(topicId, partitionId).leaderEpoch;
-                assertEquals(Errors.NONE, confirm(topicId, partitionId));
-            }
-            assertEquals(List.of(4, 3, 2), removeExpired());
-            for (int partitionId = 2; partitionId < 5; partitionId++) {
-                assertNull(partition(topicId, partitionId));
-            }
-
-            assertEquals(3, grow(NAME, 5).size());
-            int startLeaderEpoch = partition(topicId, 2).startLeaderEpoch;
-            assertTrue(startLeaderEpoch > previousStartLeaderEpoch);
-            for (int partitionId = 2; partitionId < 5; partitionId++) {
-                PartitionRegistration recreated = partition(topicId, partitionId);
-                assertTrue(recreated.startLeaderEpoch > removedLeaderEpochs[partitionId]);
-                assertEquals(startLeaderEpoch, recreated.startLeaderEpoch);
-                assertEquals(startLeaderEpoch, recreated.leaderEpoch);
-                assertEquals(0, recreated.partitionEpoch);
-            }
-            // The new incarnations are ordinary active partitions.
-            assertEquals(List.of(), removeExpired());
-            assertEquals(Errors.INVALID_REQUEST, confirm(topicId, 4));
-            previousStartLeaderEpoch = startLeaderEpoch;
-        }
-        // The partitions that were never removed kept their identity throughout.
-        assertEquals(retained0, partition(topicId, 0));
-        assertEquals(retained1, partition(topicId, 1));
-        assertEquals(0, partition(topicId, 0).startLeaderEpoch);
-    }
-
-    @Test
-    void testConfirmationOfARemovedIncarnationCannotConfirmItsSuccessor() {
-        Uuid topicId = createTopic(NAME, 3, 0, 1);
-        shrink(NAME, 2);
-        PartitionData firstIncarnation = current(topicId, 2);
-        assertEquals(Errors.NONE, confirmAs(0, topicId, firstIncarnation));
-        assertEquals(List.of(2), removeExpired());
-        // A confirmation that arrives after the removal refers to nothing.
-        assertEquals(Errors.UNKNOWN_TOPIC_OR_PARTITION, confirmAs(0, topicId, firstIncarnation));
-
-        grow(NAME, 3);
-        // The successor reuses the partition ID and starts again from partition epoch zero.
-        assertEquals(firstIncarnation.partitionEpoch(), partition(topicId, 2).partitionEpoch);
-        assertEquals(Errors.FENCED_LEADER_EPOCH, confirmAs(0, topicId, firstIncarnation));
-
-        shrink(NAME, 2);
-        assertEquals(Errors.FENCED_LEADER_EPOCH, confirmAs(0, topicId, firstIncarnation));
-        assertEquals(List.of(), removeExpired());
-        assertEquals(Errors.NONE, confirm(topicId, 2));
-        assertEquals(List.of(2), removeExpired());
-    }
-
-    @Test
-    void testTailIsRemovedWithoutWaitingForLowerPartitions() {
-        Uuid topicId = createTopic(NAME, 4, 0, 1);
-        shrink(NAME, 1);
-        assertEquals(Errors.NONE, confirm(topicId, 3));
-        assertEquals(List.of(3), removeExpired());
-        // Partition 1 is ready, but partition 2 is now the tail and is not.
-        assertEquals(Errors.NONE, confirm(topicId, 1));
-        assertEquals(List.of(), removeExpired());
-        assertEquals(Errors.NONE, confirm(topicId, 2));
-        assertEquals(List.of(2, 1), removeExpired());
-        assertNotNull(partition(topicId, 0));
-    }
-
-    @Test
-    void testOnlyTheExpiredPartOfTheTailIsRemoved() {
-        Uuid topicId = createTopic(NAME, 4, 0, 1);
-        // Partition 3 has expired; partitions 1 and 2 are still within their drain timeout.
-        shrink(NAME, 3, true, EXPIRED);
-        shrink(NAME, 1, true, Long.MAX_VALUE);
-        assertEquals(List.of(3), removeExpired());
-        assertEquals(List.of(), removeExpired());
-        assertNotNull(partition(topicId, 2));
-    }
-
-    @Test
-    void testLeaderlessDrainWaitsForALeaderToReturnAndConfirm() {
-        Uuid topicId = createTopic(NAME, 2, 1, 2);
-        shrink(NAME, 1);
-        PartitionData beforeFailure = current(topicId, 1);
-        assertEquals(Errors.NONE, confirmAs(1, topicId, beforeFailure));
-
-        ctx.fenceBrokers(1, 2);
-        assertEquals(NO_LEADER, partition(topicId, 1).leader);
-        assertEquals(List.of(), removeExpired(), "A confirmed drain must not outlive the leader that confirmed it");
-        assertEquals(Errors.FENCED_LEADER_EPOCH, confirmAs(1, topicId, beforeFailure));
-        // Nobody leads the partition, so nobody can vouch for it.
-        assertEquals(Errors.INVALID_REQUEST, confirmAs(2, topicId, current(topicId, 1)));
-        assertEquals(List.of(), removeExpired());
-
-        ctx.unfenceBrokers(1, 2);
-        assertNotEquals(NO_LEADER, partition(topicId, 1).leader);
-        assertEquals(List.of(), removeExpired());
-        assertEquals(Errors.NONE, confirm(topicId, 1));
-        assertEquals(List.of(1), removeExpired());
-    }
-
-    @Test
-    void testForcedDrainOfALeaderlessPartitionNeedsNoConfirmation() {
-        Uuid topicId = createTopic(NAME, 2, 1, 2);
-        shrink(NAME, 1);
-        ctx.fenceBrokers(1, 2);
-        assertEquals(List.of(), removeExpired());
-        // The operator gives up on the lost replicas. The deadline of the original drain still applies.
-        PartitionDrainingRecord upgrade = shrink(NAME, 1, true, EXPIRED).get(0);
-        assertTrue(upgrade.force());
-        assertEquals(List.of(1), removeExpired());
-        assertNull(partition(topicId, 1));
-    }
-
-    @Test
-    void testLeaderFailoverRequiresTheNewLeaderToConfirm() {
-        Uuid topicId = createTopic(NAME, 2, 0, 1);
-        shrink(NAME, 1);
-        PartitionData beforeFailover = current(topicId, 1);
-        assertEquals(Errors.NONE, confirmAs(0, topicId, beforeFailover));
-
-        ctx.fenceBrokers(0);
-        assertEquals(1, partition(topicId, 1).leader);
-        assertEquals(List.of(), removeExpired());
-        assertEquals(Errors.FENCED_LEADER_EPOCH, confirmAs(0, topicId, beforeFailover));
-
-        // The old leader comes back as a follower: even with current epochs it cannot confirm.
-        ctx.unfenceBrokers(0);
-        assertEquals(1, partition(topicId, 1).leader);
-        assertEquals(Errors.INVALID_REQUEST, confirmAs(0, topicId, current(topicId, 1)));
-        assertEquals(List.of(), removeExpired());
-
-        assertEquals(Errors.NONE, confirmAs(1, topicId, current(topicId, 1)));
-        assertEquals(List.of(1), removeExpired());
-    }
-
-    @Test
-    void testIsrShrinkAndExpansionEachVoidTheConfirmation() {
-        Uuid topicId = createTopic(NAME, 2, 0, 1);
-        shrink(NAME, 1);
-        PartitionData beforeShrink = current(topicId, 1);
-        assertEquals(Errors.NONE, confirmAs(0, topicId, beforeShrink));
-
-        // The follower fails: the leader stays, but the in-sync replica set that it vouched for has changed.
-        ctx.fenceBrokers(1);
-        assertEquals(0, partition(topicId, 1).leader);
-        assertTrue(partition(topicId, 1).partitionEpoch > beforeShrink.partitionEpoch());
-        assertEquals(List.of(), removeExpired());
-        assertNotEquals(Errors.NONE, confirmAs(0, topicId, beforeShrink));
-        assertEquals(List.of(), removeExpired());
-        PartitionData beforeExpansion = current(topicId, 1);
-        assertEquals(Errors.NONE, confirmAs(0, topicId, beforeExpansion));
-
-        // The follower catches up and the leader adds it back to the ISR before the removal runs.
-        ctx.unfenceBrokers(1);
-        ctx.alterPartition(new TopicIdPartition(topicId, 1), 0, List.of(
-            new BrokerState().setBrokerId(0).setBrokerEpoch(ctx.currentBrokerEpoch(0)),
-            new BrokerState().setBrokerId(1).setBrokerEpoch(ctx.currentBrokerEpoch(1))), LeaderRecoveryState.RECOVERED);
-        assertEquals(2, partition(topicId, 1).isr.length);
-        assertEquals(List.of(), removeExpired());
-        assertEquals(Errors.INVALID_UPDATE_VERSION, confirmAs(0, topicId, beforeExpansion));
-        assertEquals(Errors.NONE, confirm(topicId, 1));
-        assertEquals(List.of(1), removeExpired());
-    }
-
-    @Test
-    void testChangesToRetainedPartitionsDoNotVoidTheConfirmation() {
-        Uuid topicId = createTopic(NAME, 2, 1, 2);
-        Uuid otherId = createTopic("bar", 1, 0, 1);
-        shrink(NAME, 1);
-        assertEquals(Errors.NONE, confirm(topicId, 1));
-        // Broker 0 hosts no replica of the draining partition.
-        ctx.fenceBrokers(0);
-        assertNotEquals(0, partition(otherId, 0).leader);
-        assertEquals(List.of(1), removeExpired());
-    }
-
-    @Test
-    void testTopicDeletionDiscardsItsDrains() {
-        Uuid topicId = createTopic(NAME, 3, 0, 1);
-        Uuid otherId = createTopic("bar", 2, 0, 1);
-        shrink(NAME, 1);
-        shrink("bar", 1);
-        assertEquals(Errors.NONE, confirm(topicId, 2));
-        PartitionData deleted = current(topicId, 1);
-
-        ctx.deleteTopic(anonymousContextFor(ApiKeys.DELETE_TOPICS), topicId);
-        // The periodic removal must cope with drains whose topic no longer exists.
-        assertEquals(List.of(), removeExpired());
-        assertEquals(Errors.UNKNOWN_TOPIC_ID, confirmAs(0, topicId, deleted));
-
-        // A topic that reuses the name inherits neither the drains nor the leader epoch floor.
-        Uuid recreatedId = createTopic(NAME, 3, 0, 1);
-        assertNotEquals(topicId, recreatedId);
-        assertEquals(List.of(), removeExpired());
-        assertEquals(Errors.INVALID_REQUEST, confirm(recreatedId, 2));
-        assertEquals(0, partition(recreatedId, 2).startLeaderEpoch);
-        grow(NAME, 4);
-        assertEquals(0, partition(recreatedId, 3).startLeaderEpoch);
-
-        // The other topic's drain was not disturbed.
-        assertEquals(Errors.NONE, confirm(otherId, 1));
-        assertEquals(List.of(1), removeExpired());
-        assertNull(partition(otherId, 1));
-    }
-
-    @Test
-    void testMixedConfirmationRequestIsAnsweredPerPartition() {
-        Uuid topicId = createTopic(NAME, 4, 0, 1);
-        Uuid otherId = createTopic("bar", 2, 0, 1);
-        Uuid unknownId = Uuid.randomUuid();
-        shrink(NAME, 2);
-        shrink("bar", 1);
-
-        ConfirmPartitionDrainRequestData request = new ConfirmPartitionDrainRequestData()
-            .setBrokerId(0).setBrokerEpoch(ctx.currentBrokerEpoch(0));
-        request.topics().add(new ConfirmPartitionDrainRequestData.TopicData().setTopicId(topicId).setPartitions(List.of(
-            current(topicId, 3),
-            // Not draining.
-            current(topicId, 1),
-            // Does not exist.
-            current(topicId, 3).setPartitionIndex(9),
-            // Evaluated before an epoch change that this controller never made.
-            current(topicId, 2).setPartitionEpoch(current(topicId, 2).partitionEpoch() - 1))));
-        request.topics().add(new ConfirmPartitionDrainRequestData.TopicData().setTopicId(unknownId).setPartitions(List.of(
-            current(topicId, 3))));
-        request.topics().add(new ConfirmPartitionDrainRequestData.TopicData().setTopicId(otherId).setPartitions(List.of(
-            current(otherId, 1))));
-        var result = ctx.replicationControl.confirmPartitionDrain(request);
-
-        ConfirmPartitionDrainResponseData response = result.response();
-        assertEquals(Errors.NONE.code(), response.errorCode());
-        assertEquals(List.of(topicId, unknownId, otherId), response.topics().stream().map(topic -> topic.topicId()).toList());
-        assertEquals(List.of(3, 1, 9, 2), response.topics().get(0).partitions().stream()
-            .map(partition -> partition.partitionIndex()).toList());
-        assertEquals(List.of(Errors.NONE, Errors.INVALID_REQUEST, Errors.UNKNOWN_TOPIC_OR_PARTITION, Errors.INVALID_UPDATE_VERSION),
-            response.topics().get(0).partitions().stream().map(partition -> Errors.forCode(partition.errorCode())).toList());
-        assertEquals(List.of(Errors.UNKNOWN_TOPIC_ID), response.topics().get(1).partitions().stream()
-            .map(partition -> Errors.forCode(partition.errorCode())).toList());
-        assertEquals(List.of(Errors.NONE), response.topics().get(2).partitions().stream()
-            .map(partition -> Errors.forCode(partition.errorCode())).toList());
-
-        // Only the accepted confirmations reach the metadata log.
-        assertEquals(List.of(new TopicIdPartition(topicId, 3), new TopicIdPartition(otherId, 1)),
-            result.records().stream().map(record -> (PartitionDrainingRecord) record.message())
-                .map(record -> new TopicIdPartition(record.topicId(), record.partitionId())).toList());
-        ctx.replay(result.records());
-        var removals = ctx.replicationControl.maybeRemoveExpiredDrainingPartitions();
-        assertEquals(2, removals.records().size());
-    }
-
-    @Test
-    void testEmptyConfirmationRequestWritesNothing() {
-        createTopic(NAME, 2, 0, 1);
-        shrink(NAME, 1);
-        var result = sendConfirmation(0, Map.of());
-        assertTrue(result.records().isEmpty());
-        assertTrue(result.response().topics().isEmpty());
+    private void reassign(String name, int partitionId, List<Integer> replicas) {
+        var result = drains.replication.alterPartitionReassignments(
+            new AlterPartitionReassignmentsRequestData().setTopics(List.of(
+                new ReassignableTopic().setName(name).setPartitions(List.of(
+                    new ReassignablePartition().setPartitionIndex(partitionId).setReplicas(replicas))))));
         assertEquals(Errors.NONE.code(), result.response().errorCode());
+        assertEquals(Errors.NONE.code(), result.response().responses().get(0).partitions().get(0).errorCode(),
+            result.response().responses().get(0).partitions().get(0).errorMessage());
+        drains.replay(result.records());
     }
 
-    @Test
-    void testConfirmationOfAForcedDrainKeepsItForced() {
-        Uuid topicId = createTopic(NAME, 2, 0, 1);
-        shrink(NAME, 1, true, Long.MAX_VALUE);
-        // The leader evaluated the partition before it learned that the drain had been forced.
-        var result = sendConfirmation(0, Map.of(topicId, List.of(current(topicId, 1))));
-        assertEquals(1, result.records().size());
-        PartitionDrainingRecord record = (PartitionDrainingRecord) result.records().get(0).message();
-        assertTrue(record.force());
-        assertEquals(Long.MAX_VALUE, record.deadlineMs());
-        assertEquals(partition(topicId, 1).partitionEpoch, record.confirmedPartitionEpoch());
-        assertEquals(List.of(), removeExpired(), "A confirmation must not shorten the drain timeout");
+    private List<Integer> listedReassignments() {
+        ListPartitionReassignmentsResponseData response =
+            drains.replication.listPartitionReassignments(null, SnapshotRegistry.LATEST_EPOCH);
+        List<Integer> ids = new ArrayList<>();
+        response.topics().forEach(topic -> topic.partitions().forEach(partition -> ids.add(partition.partitionIndex())));
+        return ids;
     }
 
-    @Test
-    void testForcingAConfirmedDrainSurvivesLaterLeaderChanges() {
-        Uuid topicId = createTopic(NAME, 2, 0, 1);
-        shrink(NAME, 1);
-        assertEquals(Errors.NONE, confirm(topicId, 1));
-        PartitionDrainingRecord upgrade = shrink(NAME, 1, true, EXPIRED).get(0);
-        assertTrue(upgrade.force());
-        assertEquals(-1, upgrade.confirmedPartitionEpoch());
-        ctx.fenceBrokers(0, 1);
-        assertEquals(NO_LEADER, partition(topicId, 1).leader);
-        assertEquals(List.of(1), removeExpired());
+    private void electLeader(ElectionType type, String name, int partitionId) {
+        ElectLeadersRequestData request = new ElectLeadersRequestData().setElectionType(type.value);
+        request.topicPartitions().add(new TopicPartitions().setTopic(name).setPartitions(List.of(partitionId)));
+        var result = drains.replication.electLeaders(request);
+        assertEquals(Errors.NONE.code(), result.response().errorCode());
+        assertEquals(Errors.NONE.code(),
+            result.response().replicaElectionResults().get(0).partitionResult().get(0).errorCode(),
+            result.response().replicaElectionResults().get(0).partitionResult().get(0).errorMessage());
+        drains.replay(result.records());
     }
 
-    @Test
-    void testShrinkingFurtherWhileDraining() {
-        Uuid topicId = createTopic(NAME, 5, 0, 1);
-        shrink(NAME, 3, false, EXPIRED);
-        // Without force, an overlapping deletion is refused as a whole.
-        assertEquals(Errors.PARTITION_OPERATION_IN_PROGRESS, deletePartitionsError(NAME, 2, false));
-        assertEquals(Errors.PARTITION_OPERATION_IN_PROGRESS, deletePartitionsError(NAME, 3, false));
-        assertEquals(Errors.INVALID_DELETE_PARTITION_COUNT, deletePartitionsError(NAME, 5, false));
-        assertEquals(Errors.INVALID_DELETE_PARTITION_COUNT, deletePartitionsError(NAME, 0, true));
-
-        // With force, the partitions that were already draining keep their deadline and the new one gets its own.
-        var result = deletePartitions(NAME, 2, true);
-        long now = System.currentTimeMillis();
-        List<PartitionDrainingRecord> records = result.records().stream()
-            .map(record -> (PartitionDrainingRecord) record.message()).toList();
-        assertEquals(List.of(2, 3, 4), records.stream().map(PartitionDrainingRecord::partitionId).toList());
-        assertTrue(records.stream().allMatch(PartitionDrainingRecord::force));
-        assertTrue(records.get(0).deadlineMs() >= now);
-        assertEquals(EXPIRED, records.get(1).deadlineMs());
-        assertEquals(EXPIRED, records.get(2).deadlineMs());
-        ctx.replay(result.records());
-
-        assertEquals(List.of(4, 3), removeExpired());
-        assertNotNull(partition(topicId, 2));
-        // Repeating the forced request changes nothing.
-        assertTrue(deletePartitions(NAME, 2, true).records().isEmpty());
-    }
+    // ---- the whole lifecycle
 
     @Test
-    void testExpansionRequestsAreValidatedAgainstTheActiveCount() {
-        Uuid topicId = createTopic(NAME, 4, 0, 1);
-        shrink(NAME, 3);
-        assertEquals(Errors.NONE, confirm(topicId, 3));
-        // Three partitions are active and four still exist.
-        assertEquals(Errors.INVALID_PARTITIONS, growError(NAME, 3));
-        assertEquals(Errors.INVALID_PARTITIONS, growError(NAME, 2));
-        assertEquals(Errors.INVALID_DELETE_PARTITION_COUNT, deletePartitionsError(NAME, 4, false));
-        // None of the rejected requests cancelled the drain.
-        assertEquals(List.of(3), removeExpired());
-    }
+    void testFullLifecycleOfATail() {
+        Uuid topicId = drains.createTopic(NAME, 5, 0, 1);
+        PartitionRegistration retained0 = drains.partition(topicId, 0);
+        PartitionRegistration retained1 = drains.partition(topicId, 1);
+        long accepted = drains.now();
 
-    @Test
-    void testPartialReopenLeavesTheRestOfTheTailDraining() {
-        Uuid topicId = createTopic(NAME, 5, 0, 1);
-        shrink(NAME, 2);
-        for (int partitionId = 2; partitionId < 5; partitionId++) {
-            assertEquals(Errors.NONE, confirm(topicId, partitionId));
+        // ACTIVE -> write grace period.
+        assertEquals(List.of(2, 3, 4), drains.deletePartitions(NAME, 2).stream().map(PartitionDrainingRecord::partitionId).toList());
+        assertEquals(states(State.NOT_DRAINING, State.NOT_DRAINING, State.WRITE_GRACE, State.WRITE_GRACE, State.WRITE_GRACE),
+            drains.states(topicId));
+        assertEquals(List.of(), drains.advanceAt(accepted + GRACE_MS - 1));
+
+        // Write grace period -> writes fenced, on the periodic check.
+        assertEquals(List.of("fence 2", "fence 3", "fence 4"), drains.advanceAt(accepted + GRACE_MS));
+        assertEquals(states(State.NOT_DRAINING, State.NOT_DRAINING, State.WRITES_FENCED, State.WRITES_FENCED, State.WRITES_FENCED),
+            drains.states(topicId));
+        assertEquals(accepted + GRACE_MS + TIMEOUT_MS, drains.drain(topicId, 4).deadlineMs());
+
+        // The leaders confirm that the partitions are safe to remove.
+        for (int id = 2; id < 5; id++) {
+            assertEquals(Errors.NONE, drains.confirm(topicId, id));
         }
-        PartitionRegistration reopened = partition(topicId, 2);
+        assertEquals(states(State.NOT_DRAINING, State.NOT_DRAINING, State.CONFIRMED, State.CONFIRMED, State.CONFIRMED),
+            drains.states(topicId));
+        // Confirmed, but the drain interval is not over.
+        assertEquals(List.of(), drains.advanceAt(accepted + GRACE_MS + TIMEOUT_MS - 1));
+        assertEquals(0, drains.replication.numPendingDrainRemovals());
 
-        List<ApiMessageAndVersion> records = grow(NAME, 3);
-        assertEquals(1, records.size());
-        PartitionDrainingRecord cancellation = (PartitionDrainingRecord) records.get(0).message();
-        assertEquals(2, cancellation.partitionId());
-        assertEquals(-1L, cancellation.deadlineMs());
+        // Writes fenced -> sealed, on the periodic check at the deadline, from the highest ID down.
+        assertEquals(List.of("seal 4", "seal 3", "seal 2"), drains.advanceAt(accepted + GRACE_MS + TIMEOUT_MS));
+        assertEquals(states(State.NOT_DRAINING, State.NOT_DRAINING, State.SEALED, State.SEALED, State.SEALED),
+            drains.states(topicId));
+        assertEquals(3, drains.replication.numPendingDrainRemovals());
+        assertEquals(List.of(), drains.advance());
 
-        // Partition 2 is active again with its data; partitions 3 and 4 remain confirmed and are removed.
-        assertEquals(reopened, partition(topicId, 2));
-        assertEquals(Errors.INVALID_REQUEST, confirm(topicId, 2));
-        assertEquals(List.of(4, 3), removeExpired());
+        // Sealed -> removed, as soon as the leader reports its final offset.
+        assertEquals(Errors.NONE, drains.reportFinalOffset(topicId, 4, 400L));
+        assertEquals(List.of("final 4@400", "remove 4@400"), drains.lastRecordsDescribed());
+        assertEquals(Errors.NONE, drains.reportFinalOffset(topicId, 3, 300L));
+        assertEquals(List.of("final 3@300", "remove 3@300"), drains.lastRecordsDescribed());
+        assertEquals(Errors.NONE, drains.reportFinalOffset(topicId, 2, 0L));
+        assertEquals(List.of("final 2@0", "remove 2@0"), drains.lastRecordsDescribed());
 
-        // A later drain of the reopened partition does not inherit the earlier confirmation.
-        shrink(NAME, 2);
-        assertEquals(List.of(), removeExpired());
-        assertEquals(Errors.NONE, confirm(topicId, 2));
-        assertEquals(List.of(2), removeExpired());
+        assertEquals(states(State.NOT_DRAINING, State.NOT_DRAINING), drains.states(topicId));
+        assertEquals(retained0, drains.partition(topicId, 0));
+        assertEquals(retained1, drains.partition(topicId, 1));
+        assertEquals(new RemovedPartition(400L, 0), drains.removed(topicId, 4));
+        assertEquals(new RemovedPartition(300L, 0), drains.removed(topicId, 3));
+        assertEquals(new RemovedPartition(0L, 0), drains.removed(topicId, 2));
+        assertEquals(0, drains.replication.numPendingDrainRemovals());
+        assertEquals(List.of(), drains.advance());
+        drains.assertImageMatchesController(topicId);
     }
 
     @Test
-    void testOneExpansionReopensRecreatesAndAllocates() {
-        Uuid topicId = createTopic(NAME, 5, 0, 1);
-        // Partition 4 expires and is removed while partitions 2 and 3 are still draining.
-        shrink(NAME, 4, true, EXPIRED);
-        shrink(NAME, 2, true, Long.MAX_VALUE);
-        assertEquals(List.of(4), removeExpired());
-        PartitionRegistration draining2 = partition(topicId, 2);
-        PartitionRegistration draining3 = partition(topicId, 3);
-
-        List<ApiMessageAndVersion> records = grow(NAME, 7);
-        assertEquals(5, records.size());
-        assertEquals(List.of(2, 3), records.stream()
-            .filter(record -> record.message() instanceof PartitionDrainingRecord)
-            .map(record -> (PartitionDrainingRecord) record.message())
-            .peek(record -> assertEquals(-1L, record.deadlineMs()))
-            .map(PartitionDrainingRecord::partitionId).toList());
-        assertEquals(List.of(4, 5, 6), records.stream()
-            .filter(record -> record.message() instanceof PartitionRecord)
-            .map(record -> ((PartitionRecord) record.message()).partitionId()).toList());
-
-        // Reopened partitions are the same incarnation, the removed ID is a new one, and new IDs are first ones.
-        assertEquals(draining2, partition(topicId, 2));
-        assertEquals(draining3, partition(topicId, 3));
-        assertTrue(partition(topicId, 4).startLeaderEpoch > 0);
-        assertEquals(0, partition(topicId, 5).startLeaderEpoch);
-        assertEquals(0, partition(topicId, 6).startLeaderEpoch);
-        assertEquals(List.of(), removeExpired());
-        assertEquals(Errors.INVALID_PARTITIONS, growError(NAME, 7));
+    void testLifecycleWithZeroGraceAndZeroTimeoutStillNeedsEveryStep() {
+        Uuid topicId = drains.createImmediateTopic(NAME, 3, 0, 1);
+        drains.deletePartitions(NAME, 2);
+        assertEquals(State.WRITES_FENCED, drains.state(topicId, 2));
+        // The deadline has passed at once, but elapsed time alone removes nothing.
+        assertEquals(1, drains.replication.numPendingDrainRemovals());
+        assertEquals(List.of(), drains.advance());
+        assertEquals(Errors.NONE, drains.confirm(topicId, 2));
+        // The seal follows the confirmation on the next periodic check, not immediately.
+        assertEquals(State.CONFIRMED, drains.state(topicId, 2));
+        assertEquals(List.of("seal 2"), drains.advance());
+        assertEquals(List.of(), drains.advance());
+        assertEquals(Errors.NONE, drains.reportFinalOffset(topicId, 2, 7L));
+        assertNull(drains.partition(topicId, 2));
+        assertEquals(new RemovedPartition(7L, 0), drains.removed(topicId, 2));
     }
 
-    @Test
-    void testRemovalBatchIsBoundedAndContinuesFromTheTail() {
-        Uuid topicId = Uuid.randomUuid();
-        int numPartitions = ReplicationControlManager.MAX_PARTITIONS_PER_BATCH + 2;
-        ctx.replicationControl.replay(new TopicRecord().setName("large").setTopicId(topicId));
-        for (int partitionId = 0; partitionId < numPartitions; partitionId++) {
-            ctx.replicationControl.replay(new PartitionRecord().setTopicId(topicId).setPartitionId(partitionId)
-                .setReplicas(List.of(0)).setIsr(List.of(0)).setLeader(0));
-            if (partitionId > 0) {
-                ctx.replicationControl.replay(new PartitionDrainingRecord().setTopicId(topicId)
-                    .setPartitionId(partitionId).setDeadlineMs(EXPIRED).setForce(true));
-            }
-        }
-
-        var first = ctx.replicationControl.maybeRemoveExpiredDrainingPartitions();
-        assertEquals(ReplicationControlManager.MAX_PARTITIONS_PER_BATCH, first.records().size());
-        assertTrue(first.response(), "A full batch asks to be run again immediately");
-        assertEquals(numPartitions - 1, ((RemovePartitionRecord) first.records().get(0).message()).partitionId());
-        assertEquals(2, ((RemovePartitionRecord) first.records().get(first.records().size() - 1).message()).partitionId());
-        ctx.replay(first.records());
-
-        var second = ctx.replicationControl.maybeRemoveExpiredDrainingPartitions();
-        assertEquals(1, second.records().size());
-        assertFalse(second.response());
-        assertEquals(1, ((RemovePartitionRecord) second.records().get(0).message()).partitionId());
-        ctx.replay(second.records());
-        assertNotNull(partition(topicId, 0));
-        assertNull(partition(topicId, 1));
-    }
+    // ---- the write fence
 
     @Test
-    void testUncommittedDrainStateIsRolledBack() {
-        Uuid topicId = createTopic(NAME, 2, 0, 1);
-        ctx.snapshotRegistry.idempotentCreateSnapshot(1000L);
-        shrink(NAME, 1);
-        ctx.snapshotRegistry.idempotentCreateSnapshot(2000L);
-        assertEquals(Errors.NONE, confirm(topicId, 1));
-        ctx.snapshotRegistry.idempotentCreateSnapshot(3000L);
-        grow(NAME, 2);
-        assertEquals(Errors.INVALID_REQUEST, confirm(topicId, 1));
+    void testWriteFenceIsRecordedAtOrAfterTheFenceTime() {
+        Uuid topicId = drains.createTopic(NAME, 3, 0, 1);
+        long accepted = drains.now();
+        drains.deletePartitions(NAME, 1);
+        PartitionDrain planned = drains.drain(topicId, 2);
 
-        // The cancellation was never committed: the drain and its confirmation are back.
-        ctx.snapshotRegistry.revertToSnapshot(3000L);
-        assertEquals(1, ctx.replicationControl.maybeRemoveExpiredDrainingPartitions().records().size());
+        assertEquals(List.of(), drains.advance());
+        assertEquals(List.of(), drains.advanceAt(accepted + GRACE_MS - 1));
+        assertFalse(drains.drain(topicId, 2).writesFenced());
 
-        // Nor was the confirmation: the drain is back to waiting for one.
-        ctx.snapshotRegistry.revertToSnapshot(2000L);
-        assertEquals(List.of(), removeExpired());
-
-        // Nor was the drain itself.
-        ctx.snapshotRegistry.revertToSnapshot(1000L);
-        assertEquals(Errors.INVALID_REQUEST, confirm(topicId, 1));
-        assertEquals(List.of(), removeExpired());
-        assertNotNull(partition(topicId, 1));
-    }
-
-    @Test
-    void testRemovedPartitionIsRestoredWhenItsRemovalIsRolledBack() {
-        Uuid topicId = createTopic(NAME, 3, 0, 1);
-        shrink(NAME, 2);
-        assertEquals(Errors.NONE, confirm(topicId, 2));
-        PartitionRegistration draining = partition(topicId, 2);
-        ctx.snapshotRegistry.idempotentCreateSnapshot(1000L);
-        assertEquals(List.of(2), removeExpired());
-        grow(NAME, 3);
-        assertTrue(partition(topicId, 2).startLeaderEpoch > 0);
-
-        ctx.snapshotRegistry.revertToSnapshot(1000L);
-        // The original incarnation is draining and confirmed again, and removing it again yields the same floor.
-        assertEquals(draining, partition(topicId, 2));
-        assertEquals(List.of(2), removeExpired());
-        grow(NAME, 3);
-        assertEquals(draining.leaderEpoch + 1, partition(topicId, 2).startLeaderEpoch);
+        assertEquals(List.of("fence 1", "fence 2"), drains.advanceAt(accepted + GRACE_MS));
+        PartitionDrain fenced = drains.drain(topicId, 2);
+        assertTrue(fenced.writesFenced());
+        // Recorded on time: both times are the planned ones.
+        assertEquals(planned.writeFenceMs(), fenced.writeFenceMs());
+        assertEquals(planned.deadlineMs(), fenced.deadlineMs());
+        assertEquals(PartitionDrain.NO_CONFIRMATION, fenced.confirmedPartitionEpoch());
+        assertFalse(fenced.sealed());
+        // The fence is recorded once.
+        assertEquals(List.of(), drains.advance());
+        assertEquals(List.of(), drains.advanceAt(accepted + GRACE_MS + 1000));
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void testDrainTimeoutIsReadWhenTheDrainStarts(boolean force) {
-        ConfigDef topicConfigs = new ConfigDef().define(TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_CONFIG,
-            ConfigDef.Type.LONG, TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_DEFAULT, ConfigDef.Range.atLeast(0),
-            ConfigDef.Importance.MEDIUM, "");
-        ConfigurationControlManager configurations = new ConfigurationControlManager.Builder()
-            .setSnapshotRegistry(ctx.snapshotRegistry).setFeatureControl(ctx.featureControl)
-            .setKafkaConfigSchema(new KafkaConfigSchema(Map.of(ConfigResource.Type.TOPIC, topicConfigs), Map.of())).build();
-        ReplicationControlManager replication = new ReplicationControlManager.Builder()
-            .setSnapshotRegistry(ctx.snapshotRegistry).setConfigurationControl(configurations)
-            .setClusterControl(ctx.clusterControl).setFeatureControl(ctx.featureControl).build();
-        Uuid topicId = Uuid.randomUuid();
-        replication.replay(new TopicRecord().setName(NAME).setTopicId(topicId));
-        for (int partitionId = 0; partitionId < 4; partitionId++) {
-            replication.replay(new PartitionRecord().setTopicId(topicId).setPartitionId(partitionId)
-                .setReplicas(List.of(0)).setIsr(List.of(0)).setLeader(0));
-        }
-        ConfigRecord timeout = new ConfigRecord().setResourceType(ConfigResource.Type.TOPIC.id())
-            .setResourceName(NAME).setName(TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_CONFIG);
+    @ValueSource(longs = {1L, 29_999L, 30_000L, 7_200_000L})
+    void testLateWriteFenceMovesTheDeadlineByTheDelay(long delayMs) {
+        Uuid topicId = drains.createTopic(NAME, 2, 0, 1);
+        long accepted = drains.now();
+        drains.deletePartitions(NAME, 1);
 
-        // A zero timeout expires at once, but a normal drain still waits for its leader.
-        configurations.replay(timeout.duplicate().setValue("0"));
-        long before = System.currentTimeMillis();
-        var result = replication.deletePartitions(anonymousContextFor(ApiKeys.DELETE_PARTITIONS),
-            List.of(new DeletePartitionsTopic().setName(NAME).setCount(3).setForce(force)));
-        long after = System.currentTimeMillis();
-        PartitionDrainingRecord first = (PartitionDrainingRecord) result.records().get(0).message();
-        assertTrue(first.deadlineMs() >= before && first.deadlineMs() <= after);
-        replication.replay(first);
-        assertEquals(force ? 1 : 0, replication.maybeRemoveExpiredDrainingPartitions().records().size());
+        // The controller was unavailable, or between two periodic checks, when the grace period ended.
+        assertEquals(List.of("fence 1"), drains.advanceAt(accepted + GRACE_MS + delayMs));
+        PartitionDrain fenced = drains.drain(topicId, 1);
+        assertEquals(accepted + GRACE_MS + delayMs, fenced.writeFenceMs());
+        assertEquals(accepted + GRACE_MS + delayMs + TIMEOUT_MS, fenced.deadlineMs());
+        // The full drain interval follows the fence.
+        assertEquals(TIMEOUT_MS, fenced.deadlineMs() - fenced.writeFenceMs());
 
-        // Raising the timeout afterwards affects new drains, not the one that already started.
-        configurations.replay(timeout.duplicate().setValue("3600000"));
-        before = System.currentTimeMillis();
-        result = replication.deletePartitions(anonymousContextFor(ApiKeys.DELETE_PARTITIONS),
-            List.of(new DeletePartitionsTopic().setName(NAME).setCount(2).setForce(true)));
-        List<PartitionDrainingRecord> records = result.records().stream()
-            .map(record -> (PartitionDrainingRecord) record.message()).toList();
-        if (force) {
-            assertEquals(List.of(2), records.stream().map(PartitionDrainingRecord::partitionId).toList());
-        } else {
-            assertEquals(List.of(2, 3), records.stream().map(PartitionDrainingRecord::partitionId).toList());
-            assertEquals(first.deadlineMs(), records.get(1).deadlineMs());
-        }
-        assertTrue(records.get(0).deadlineMs() >= before + 3600000L);
+        assertEquals(Errors.NONE, drains.confirm(topicId, 1));
+        assertEquals(List.of(), drains.advanceAt(accepted + GRACE_MS + TIMEOUT_MS + delayMs - 1));
+        assertEquals(List.of("seal 1"), drains.advanceAt(accepted + GRACE_MS + TIMEOUT_MS + delayMs));
     }
 
     @Test
-    void testConfirmationFromAnUnregisteredBrokerIsRejected() {
-        Uuid topicId = createTopic(NAME, 2, 0, 1);
-        shrink(NAME, 1);
-        ConfirmPartitionDrainRequestData request = new ConfirmPartitionDrainRequestData().setBrokerId(9).setBrokerEpoch(1L);
-        request.topics().add(new ConfirmPartitionDrainRequestData.TopicData().setTopicId(topicId)
-            .setPartitions(List.of(current(topicId, 1))));
-        assertThrows(StaleBrokerEpochException.class, () -> ctx.replicationControl.confirmPartitionDrain(request));
-        assertEquals(List.of(), removeExpired());
+    void testLateWriteFenceOfAZeroTimeoutDrainStillWaitsForTheNextCheckToSeal() {
+        Uuid topicId = drains.createTopic(NAME, 2, Map.of(TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_CONFIG, "0"), 0, 1);
+        long accepted = drains.now();
+        drains.deletePartitions(NAME, 1);
+        // The deadline is reached by the same check that fences the writes, and that check does not seal.
+        assertEquals(List.of("fence 1"), drains.advanceAt(accepted + GRACE_MS + 5000));
+        assertEquals(drains.now(), drains.drain(topicId, 1).deadlineMs());
+        assertEquals(List.of(), drains.advance());
+        assertEquals(Errors.NONE, drains.confirm(topicId, 1));
+        assertEquals(List.of("seal 1"), drains.advance());
+    }
+
+    @Test
+    void testPartitionsOfAnExtendedDrainAreFencedAtTheirOwnTimes() {
+        Uuid topicId = drains.createTopic(NAME, 4, 0, 1);
+        long first = drains.now();
+        drains.deletePartitions(NAME, 3);
+        drains.time.sleep(200_000);
+        long second = drains.now();
+        drains.deletePartitions(NAME, 1);
+
+        assertEquals(List.of("fence 3"), drains.advanceAt(first + GRACE_MS));
+        assertEquals(states(State.NOT_DRAINING, State.WRITE_GRACE, State.WRITE_GRACE, State.WRITES_FENCED), drains.states(topicId));
+        assertEquals(List.of(), drains.advanceAt(second + GRACE_MS - 1));
+        assertEquals(List.of("fence 1", "fence 2"), drains.advanceAt(second + GRACE_MS));
+        assertEquals(first + GRACE_MS + TIMEOUT_MS, drains.drain(topicId, 3).deadlineMs());
+        assertEquals(second + GRACE_MS + TIMEOUT_MS, drains.drain(topicId, 2).deadlineMs());
+    }
+
+    @Test
+    void testWriteFenceIsRecordedForAPartitionWithoutALeader() {
+        Uuid topicId = drains.createTopic(NAME, 2, 0, 1);
+        drains.deletePartitions(NAME, 1);
+        drains.ctx.fenceBrokers(0, 1);
+        assertEquals(NO_LEADER, drains.partition(topicId, 1).leader);
+        // The fence is a decision of the controller. It needs nothing from the leader.
+        assertEquals(List.of("fence 1"), drains.advanceAt(drains.drain(topicId, 1).writeFenceMs()));
+        assertEquals(State.WRITES_FENCED, drains.state(topicId, 1));
+    }
+
+    @Test
+    void testWriteFencesOfSeveralTopicsAreRecordedByOneCheck() {
+        Uuid fooId = drains.createTopic(NAME, 3, 0, 1);
+        Uuid barId = drains.createTopic("bar", 2, 0, 1);
+        long accepted = drains.now();
+        drains.deletePartitions(NAME, 2);
+        drains.deletePartitions("bar", 1);
+        List<String> records = drains.advanceAt(accepted + GRACE_MS);
+        assertEquals(2, records.size());
+        assertEquals(State.WRITES_FENCED, drains.state(fooId, 2));
+        assertEquals(State.WRITES_FENCED, drains.state(barId, 1));
+    }
+
+    @Test
+    void testReopenDuringTheGracePeriodCancelsBeforeAnyWriteIsRejected() {
+        Uuid topicId = drains.createTopic(NAME, 3, 0, 1);
+        long accepted = drains.now();
+        drains.deletePartitions(NAME, 1);
+        drains.time.sleep(GRACE_MS - 1);
+        assertEquals(List.of("cancel 1", "cancel 2"), drains.reopen(NAME, 3));
+        // The fence time passes and nothing is fenced.
+        assertEquals(List.of(), drains.advanceAt(accepted + GRACE_MS + TIMEOUT_MS));
+        assertEquals(states(State.NOT_DRAINING, State.NOT_DRAINING, State.NOT_DRAINING), drains.states(topicId));
+    }
+
+    // ---- the seal
+
+    @Test
+    void testSealNeedsTheDeadline() {
+        Uuid topicId = drains.createTopic(NAME, 2, 0, 1);
+        drains.drainTo(NAME, topicId, 1, State.CONFIRMED);
+        long deadline = drains.drain(topicId, 1).deadlineMs();
+        assertEquals(List.of(), drains.advanceAt(deadline - 1));
+        assertEquals(State.CONFIRMED, drains.state(topicId, 1));
+        assertEquals(List.of("seal 1"), drains.advanceAt(deadline));
+        PartitionDrain sealed = drains.drain(topicId, 1);
+        assertTrue(sealed.sealed());
+        assertTrue(sealed.writesFenced());
+        assertEquals(deadline, sealed.deadlineMs());
+        assertEquals(drains.partition(topicId, 1).partitionEpoch, sealed.confirmedPartitionEpoch());
+        assertFalse(sealed.hasFinalOffset());
+    }
+
+    @Test
+    void testSealNeedsAConfirmation() {
+        Uuid topicId = drains.createTopic(NAME, 2, 0, 1);
+        drains.drainTo(NAME, topicId, 1, State.WRITES_FENCED);
+        long deadline = drains.drain(topicId, 1).deadlineMs();
+        // The deadline passes without a confirmation: the partition stays as it is, for as long as it takes.
+        assertEquals(List.of(), drains.advanceAt(deadline));
+        assertEquals(List.of(), drains.advanceAt(deadline + 10 * TIMEOUT_MS));
+        assertEquals(State.WRITES_FENCED, drains.state(topicId, 1));
+        assertEquals(1, drains.replication.numPendingDrainRemovals());
+
+        assertEquals(Errors.NONE, drains.confirm(topicId, 1));
+        assertEquals(List.of("seal 1"), drains.advance());
+    }
+
+    @Test
+    void testConfirmationAfterTheDeadlineIsSealedByTheNextCheck() {
+        Uuid topicId = drains.createTopic(NAME, 2, 0, 1);
+        drains.drainTo(NAME, topicId, 1, State.WRITES_FENCED);
+        drains.sleepUntil(drains.drain(topicId, 1).deadlineMs() + 1);
+        assertEquals(Errors.NONE, drains.confirm(topicId, 1));
+        // The confirmation itself seals nothing.
+        assertEquals(List.of("confirm 1@" + drains.partition(topicId, 1).partitionEpoch), drains.lastRecordsDescribed());
+        assertEquals(State.CONFIRMED, drains.state(topicId, 1));
+        assertEquals(List.of("seal 1"), drains.advance());
+    }
+
+    @Test
+    void testSealNeedsACurrentConfirmation() {
+        Uuid topicId = drains.createTopic(NAME, 2, 0, 1);
+        drains.drainTo(NAME, topicId, 1, State.CONFIRMED);
+        // The follower fails before the deadline: the in-sync replica set that the leader vouched for has changed.
+        drains.ctx.fenceBrokers(1);
+        assertEquals(State.WRITES_FENCED, drains.state(topicId, 1));
+        assertEquals(List.of(), drains.advanceAt(drains.drain(topicId, 1).deadlineMs()));
+        assertEquals(Errors.NONE, drains.confirm(topicId, 1));
+        assertEquals(List.of("seal 1"), drains.advance());
+    }
+
+    @Test
+    void testSealNeedsALeader() {
+        Uuid topicId = drains.createTopic(NAME, 2, 0, 1);
+        drains.drainTo(NAME, topicId, 1, State.CONFIRMED);
+        drains.ctx.fenceBrokers(0, 1);
+        assertEquals(NO_LEADER, drains.partition(topicId, 1).leader);
+        assertEquals(List.of(), drains.advanceAt(drains.drain(topicId, 1).deadlineMs()));
+        assertEquals(State.WRITES_FENCED, drains.state(topicId, 1));
+
+        // A replica returns and becomes leader; it has to confirm before the partition is sealed.
+        drains.ctx.unfenceBrokers(0, 1);
+        assertNotEquals(NO_LEADER, drains.partition(topicId, 1).leader);
+        assertEquals(List.of(), drains.advance());
+        assertEquals(Errors.NONE, drains.confirm(topicId, 1));
+        assertEquals(List.of("seal 1"), drains.advance());
+    }
+
+    @Test
+    void testBlockedHighestIdBlocksTheLowerOnes() {
+        Uuid topicId = drains.createTopic(NAME, 4, 0, 1);
+        drains.drainTo(NAME, topicId, 1, State.WRITES_FENCED);
+        // Partitions 1 and 2 are confirmed, the highest ID is not.
+        assertEquals(Errors.NONE, drains.confirm(topicId, 1));
+        assertEquals(Errors.NONE, drains.confirm(topicId, 2));
+        assertEquals(List.of(), drains.advanceAt(drains.drain(topicId, 3).deadlineMs()));
+        assertEquals(states(State.NOT_DRAINING, State.CONFIRMED, State.CONFIRMED, State.WRITES_FENCED), drains.states(topicId));
+        assertEquals(3, drains.replication.numPendingDrainRemovals());
+
+        // Once the highest ID is confirmed, the whole tail is sealed, from the highest ID down.
+        assertEquals(Errors.NONE, drains.confirm(topicId, 3));
+        assertEquals(List.of("seal 3", "seal 2", "seal 1"), drains.advance());
+    }
+
+    @Test
+    void testBlockedMiddleIdBlocksOnlyTheIdsBelowIt() {
+        Uuid topicId = drains.createTopic(NAME, 4, 0, 1);
+        drains.drainTo(NAME, topicId, 1, State.WRITES_FENCED);
+        assertEquals(Errors.NONE, drains.confirm(topicId, 3));
+        assertEquals(Errors.NONE, drains.confirm(topicId, 1));
+        assertEquals(List.of("seal 3"), drains.advanceAt(drains.drain(topicId, 3).deadlineMs()));
+        assertEquals(states(State.NOT_DRAINING, State.CONFIRMED, State.WRITES_FENCED, State.SEALED), drains.states(topicId));
+
+        // The highest ID can go: a safe lower partition is never removed around a blocked higher one.
+        assertEquals(Errors.NONE, drains.reportFinalOffset(topicId, 3, 30L));
+        assertNull(drains.partition(topicId, 3));
+        assertEquals(List.of(), drains.advance());
+        assertEquals(states(State.NOT_DRAINING, State.CONFIRMED, State.WRITES_FENCED), drains.states(topicId));
+
+        assertEquals(Errors.NONE, drains.confirm(topicId, 2));
+        assertEquals(List.of("seal 2", "seal 1"), drains.advance());
+    }
+
+    @Test
+    void testLeaderlessHighestIdBlocksTheLowerOnes() {
+        Uuid topicId = drains.createTopic(NAME, 1, 0, 1);
+        // The tail lives on other brokers than the rest of the topic.
+        drains.createPartitions(NAME, 2, List.of(List.of(0, 1)));
+        drains.createPartitions(NAME, 3, List.of(List.of(2, 3)));
+        drains.drainTo(NAME, topicId, 1, State.CONFIRMED);
+        drains.ctx.fenceBrokers(2, 3);
+        assertEquals(NO_LEADER, drains.partition(topicId, 2).leader);
+
+        assertEquals(List.of(), drains.advanceAt(drains.drain(topicId, 2).deadlineMs()));
+        assertEquals(states(State.NOT_DRAINING, State.CONFIRMED, State.WRITES_FENCED), drains.states(topicId));
+        assertEquals(List.of(), drains.advance());
+
+        drains.ctx.unfenceBrokers(2, 3);
+        assertEquals(Errors.NONE, drains.confirm(topicId, 2));
+        assertEquals(List.of("seal 2", "seal 1"), drains.advance());
+    }
+
+    @Test
+    void testBlockedTopicDoesNotPreventAnotherTopicFromProgressing() {
+        Uuid blockedId = drains.createTopic("blocked", 3, 0, 1);
+        Uuid readyId = drains.createTopic("ready", 3, 0, 1);
+        drains.drainTo("blocked", blockedId, 1, State.WRITES_FENCED);
+        drains.drainTo("ready", readyId, 1, State.CONFIRMED);
+        assertEquals(Errors.NONE, drains.confirm(blockedId, 1));
+
+        List<String> records = drains.advanceAt(Math.max(drains.drain(blockedId, 2).deadlineMs(), drains.drain(readyId, 2).deadlineMs()));
+        assertEquals(List.of("seal 2", "seal 1"), records);
+        assertEquals(states(State.NOT_DRAINING, State.SEALED, State.SEALED), drains.states(readyId));
+        assertEquals(states(State.NOT_DRAINING, State.CONFIRMED, State.WRITES_FENCED), drains.states(blockedId));
+        assertEquals(List.of(2, 1), drains.removeDrainingTail(readyId));
+        assertEquals(3, drains.retainedCount(blockedId));
+    }
+
+    @Test
+    void testLowerPartitionWithAnEarlierDeadlineWaitsForTheHigherOnes() {
+        Uuid topicId = drains.createTopic(NAME, 4, 0, 1);
+        drains.deletePartitions(NAME, 2);
+        // The partitions that are added to the drain get a much shorter drain interval.
+        drains.setTopicConfig(NAME, TopicConfig.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG, "0");
+        drains.setTopicConfig(NAME, TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_CONFIG, "1000");
+        drains.deletePartitions(NAME, 1);
+        assertTrue(drains.drain(topicId, 1).deadlineMs() < drains.drain(topicId, 2).deadlineMs());
+
+        assertEquals(Errors.NONE, drains.confirm(topicId, 1));
+        assertEquals(List.of(), drains.advanceAt(drains.drain(topicId, 1).deadlineMs()));
+        assertEquals(State.CONFIRMED, drains.state(topicId, 1));
+        // It counts as pending: its own deadline has passed.
+        assertEquals(1, drains.replication.numPendingDrainRemovals());
+
+        assertEquals(List.of("fence 2", "fence 3"), drains.advanceAt(drains.drain(topicId, 3).writeFenceMs()));
+        assertEquals(Errors.NONE, drains.confirm(topicId, 2));
+        assertEquals(Errors.NONE, drains.confirm(topicId, 3));
+        assertEquals(List.of(), drains.advanceAt(drains.drain(topicId, 3).deadlineMs() - 1));
+        assertEquals(List.of("seal 3", "seal 2", "seal 1"), drains.advanceAt(drains.drain(topicId, 3).deadlineMs()));
+    }
+
+    @Test
+    void testHigherPartitionIsSealedWithoutWaitingForLowerOnesThatJoinedLater() {
+        // The usual case of an extension: the lower IDs joined the drain later.
+        Uuid topicId = drains.createTopic(NAME, 4, 0, 1);
+        drains.drainTo(NAME, topicId, 3, State.CONFIRMED);
+        long firstDeadline = drains.drain(topicId, 3).deadlineMs();
+        drains.deletePartitions(NAME, 1);
+        long secondFence = drains.drain(topicId, 1).writeFenceMs();
+        assertTrue(secondFence < firstDeadline);
+
+        assertEquals(List.of("fence 1", "fence 2"), drains.advanceAt(secondFence));
+        assertEquals(List.of("seal 3"), drains.advanceAt(firstDeadline));
+        assertEquals(Errors.NONE, drains.reportFinalOffset(topicId, 3, 3L));
+        assertNull(drains.partition(topicId, 3));
+        // The partitions that were added pass through their own drain interval.
+        assertEquals(states(State.NOT_DRAINING, State.WRITES_FENCED, State.WRITES_FENCED), drains.states(topicId));
+        assertEquals(secondFence + TIMEOUT_MS, drains.drain(topicId, 2).deadlineMs());
+        assertEquals(List.of(2, 1), drains.removeDrainingTail(topicId));
+    }
+
+    @Test
+    void testSealedPartitionStaysSealedWhenItsLeaderChanges() {
+        Uuid topicId = drains.createTopic(NAME, 2, 0, 1);
+        drains.drainTo(NAME, topicId, 1, State.SEALED);
+        PartitionDrain sealed = drains.drain(topicId, 1);
+        drains.ctx.fenceBrokers(0);
+        assertEquals(1, drains.partition(topicId, 1).leader);
+        // A seal is not bound to the partition epoch: no new confirmation is needed.
+        assertEquals(State.SEALED, drains.state(topicId, 1));
+        assertEquals(sealed, drains.drain(topicId, 1));
+        assertEquals(List.of(), drains.advance());
+        // The new leader reports under the same condition.
+        assertEquals(Errors.NONE, drains.reportFinalOffset(topicId, 1, 11L));
+        assertNull(drains.partition(topicId, 1));
+        // The leader epoch of the removed partition is the one of its last leader.
+        assertEquals(new RemovedPartition(11L, 1), drains.removed(topicId, 1));
+    }
+
+    @Test
+    void testLowerPartitionsAreSealedWhileAHigherOneAwaitsItsFinalOffset() {
+        Uuid topicId = drains.createTopic(NAME, 3, 0, 1);
+        drains.drainTo(NAME, topicId, 1, State.WRITES_FENCED);
+        assertEquals(Errors.NONE, drains.confirm(topicId, 2));
+        assertEquals(List.of("seal 2"), drains.advanceAt(drains.drain(topicId, 2).deadlineMs()));
+        // The highest ID is sealed but has not reported; partition 1 now gets its confirmation.
+        assertEquals(Errors.NONE, drains.confirm(topicId, 1));
+        assertEquals(List.of("seal 1"), drains.advance());
+        assertEquals(states(State.NOT_DRAINING, State.SEALED, State.SEALED), drains.states(topicId));
+    }
+
+    // ---- the final offset and the removal
+
+    @Test
+    void testRemovalProceedsFromTheHighestIdDownOnEachReport() {
+        Uuid topicId = drains.createTopic(NAME, 4, 0, 1);
+        drains.drainTo(NAME, topicId, 1, State.SEALED);
+
+        // The lower IDs report first: their offsets are recorded and they wait.
+        assertEquals(Errors.NONE, drains.reportFinalOffset(topicId, 1, 10L));
+        assertEquals(List.of("final 1@10"), drains.lastRecordsDescribed());
+        assertEquals(Errors.NONE, drains.reportFinalOffset(topicId, 2, 20L));
+        assertEquals(List.of("final 2@20"), drains.lastRecordsDescribed());
+        assertEquals(states(State.NOT_DRAINING, State.READY_FOR_REMOVAL, State.READY_FOR_REMOVAL, State.SEALED), drains.states(topicId));
+        assertEquals(List.of(), drains.advance());
+
+        // The report of the highest ID removes the whole tail in order, without waiting for the periodic check.
+        assertEquals(Errors.NONE, drains.reportFinalOffset(topicId, 3, 30L));
+        assertEquals(List.of("final 3@30", "remove 3@30", "remove 2@20", "remove 1@10"), drains.lastRecordsDescribed());
+        assertEquals(1, drains.retainedCount(topicId));
+        assertEquals(new RemovedPartition(10L, 0), drains.removed(topicId, 1));
+        assertEquals(new RemovedPartition(20L, 0), drains.removed(topicId, 2));
+        assertEquals(new RemovedPartition(30L, 0), drains.removed(topicId, 3));
+        drains.assertImageMatchesController(topicId);
+    }
+
+    @Test
+    void testReportOfTheHighestIdStopsAtTheFirstPartitionWithoutAFinalOffset() {
+        Uuid topicId = drains.createTopic(NAME, 5, 0, 1);
+        drains.drainTo(NAME, topicId, 1, State.SEALED);
+        assertEquals(Errors.NONE, drains.reportFinalOffset(topicId, 3, 30L));
+        assertEquals(Errors.NONE, drains.reportFinalOffset(topicId, 1, 10L));
+
+        assertEquals(Errors.NONE, drains.reportFinalOffset(topicId, 4, 40L));
+        assertEquals(List.of("final 4@40", "remove 4@40", "remove 3@30"), drains.lastRecordsDescribed());
+        assertEquals(states(State.NOT_DRAINING, State.READY_FOR_REMOVAL, State.SEALED), drains.states(topicId));
+
+        assertEquals(Errors.NONE, drains.reportFinalOffset(topicId, 2, 20L));
+        assertEquals(List.of("final 2@20", "remove 2@20", "remove 1@10"), drains.lastRecordsDescribed());
+    }
+
+    @Test
+    void testOneRequestReportsSeveralFinalOffsets() {
+        Uuid topicId = drains.createTopic(NAME, 4, 0, 1);
+        drains.drainTo(NAME, topicId, 1, State.SEALED);
+        var result = drains.send(0, Map.of(topicId, List.of(
+            drains.report(topicId, 1).setLogEndOffset(10L),
+            drains.report(topicId, 3).setLogEndOffset(30L),
+            drains.report(topicId, 2).setLogEndOffset(20L))));
+        result.response().topics().get(0).partitions().forEach(partition -> assertEquals(Errors.NONE.code(), partition.errorCode()));
+        // The offsets are recorded in the order of the request, and the removals follow from the highest ID down.
+        assertEquals(List.of("final 1@10", "final 3@30", "final 2@20", "remove 3@30", "remove 2@20", "remove 1@10"),
+            drains.lastRecordsDescribed());
+        assertEquals(1, drains.retainedCount(topicId));
+    }
+
+    @Test
+    void testOneRequestReportsFinalOffsetsOfSeveralTopics() {
+        Uuid fooId = drains.createTopic(NAME, 2, 0, 1);
+        Uuid barId = drains.createTopic("bar", 2, 0, 1);
+        drains.drainTo(NAME, fooId, 1, State.SEALED);
+        drains.drainTo("bar", barId, 1, State.SEALED);
+        drains.send(0, Map.of(
+            fooId, List.of(drains.report(fooId, 1).setLogEndOffset(1L)),
+            barId, List.of(drains.report(barId, 1).setLogEndOffset(2L))));
+        assertEquals(4, drains.lastRecords().size());
+        assertEquals(new RemovedPartition(1L, 0), drains.removed(fooId, 1));
+        assertEquals(new RemovedPartition(2L, 0), drains.removed(barId, 1));
+    }
+
+    @Test
+    void testRecordedFinalOffsetIsRemovedByThePeriodicCheck() {
+        // The final offset and the removal are separate records. If the controller fails over between the two,
+        // the next active controller removes the partition on its periodic check, without another report.
+        Uuid topicId = drains.createTopic(NAME, 3, 0, 1);
+        drains.drainTo(NAME, topicId, 1, State.SEALED);
+        for (int id = 2; id >= 1; id--) {
+            PartitionDrain withOffset = drains.drain(topicId, id).withFinalOffset(finalOffsetOf(id));
+            drains.replay(List.of(new ApiMessageAndVersion(withOffset.toRecord(topicId, id), (short) 0)));
+        }
+        assertEquals(states(State.NOT_DRAINING, State.READY_FOR_REMOVAL, State.READY_FOR_REMOVAL), drains.states(topicId));
+
+        assertEquals(List.of("remove 2@1002", "remove 1@1001"), drains.advance());
+        assertEquals(1, drains.retainedCount(topicId));
+        assertEquals(List.of(), drains.advance());
+    }
+
+    @Test
+    void testPeriodicCheckDoesNotRemoveBelowAPartitionWithoutAFinalOffset() {
+        Uuid topicId = drains.createTopic(NAME, 3, 0, 1);
+        drains.drainTo(NAME, topicId, 1, State.READY_FOR_REMOVAL);
+        assertEquals(states(State.NOT_DRAINING, State.READY_FOR_REMOVAL, State.SEALED), drains.states(topicId));
+        assertEquals(List.of(), drains.advance());
+        assertEquals(List.of(), drains.advanceAt(drains.now() + TIMEOUT_MS));
+        assertEquals(3, drains.retainedCount(topicId));
+        assertEquals(2, drains.replication.numPendingDrainRemovals());
+    }
+
+    @Test
+    void testRecordedFinalOffsetStaysValid() {
+        Uuid topicId = drains.createTopic(NAME, 3, 0, 1);
+        drains.drainTo(NAME, topicId, 1, State.SEALED);
+        assertEquals(Errors.NONE, drains.reportFinalOffset(topicId, 1, 10L));
+        // A repeated report, even with another offset, writes no further record.
+        assertEquals(Errors.NONE, drains.reportFinalOffset(topicId, 1, 10L));
+        assertEquals(List.of(), drains.lastRecordsDescribed());
+        assertEquals(Errors.NONE, drains.reportFinalOffset(topicId, 1, 99L));
+        assertEquals(List.of(), drains.lastRecordsDescribed());
+        assertEquals(10L, drains.drain(topicId, 1).finalOffset());
+
+        // The leader changes; the recorded offset is kept and the partition is removed without another report.
+        drains.ctx.fenceBrokers(0);
+        assertEquals(10L, drains.drain(topicId, 1).finalOffset());
+        assertEquals(State.READY_FOR_REMOVAL, drains.state(topicId, 1));
+        assertEquals(Errors.NONE, drains.reportFinalOffset(topicId, 2, 20L));
+        assertEquals(List.of("final 2@20", "remove 2@20", "remove 1@10"), drains.lastRecordsDescribed());
+        assertEquals(new RemovedPartition(10L, 1), drains.removed(topicId, 1));
+    }
+
+    @Test
+    void testSealedPartitionWithoutALeaderWaitsAndHoldsBackTheLowerOnes() {
+        Uuid topicId = drains.createTopic(NAME, 1, 0, 1);
+        drains.createPartitions(NAME, 2, List.of(List.of(0, 1)));
+        drains.createPartitions(NAME, 3, List.of(List.of(2, 3)));
+        drains.drainTo(NAME, topicId, 1, State.SEALED);
+        drains.ctx.fenceBrokers(2, 3);
+        assertEquals(NO_LEADER, drains.partition(topicId, 2).leader);
+
+        // The lower partition reports; it cannot be removed around the higher one.
+        assertEquals(Errors.NONE, drains.reportFinalOffset(topicId, 1, 10L));
+        assertEquals(List.of("final 1@10"), drains.lastRecordsDescribed());
+        assertEquals(List.of(), drains.advance());
+        assertEquals(List.of(), drains.advanceAt(drains.now() + 10 * TIMEOUT_MS));
+        assertEquals(states(State.NOT_DRAINING, State.READY_FOR_REMOVAL, State.SEALED), drains.states(topicId));
+
+        // A replica returns, becomes leader and reports: both partitions go.
+        drains.ctx.unfenceBrokers(2, 3);
+        assertEquals(Errors.NONE, drains.reportFinalOffset(topicId, 2, 20L));
+        assertEquals(List.of("final 2@20", "remove 2@20", "remove 1@10"), drains.lastRecordsDescribed());
+    }
+
+    @Test
+    void testPartitionWithARecordedFinalOffsetIsRemovedEvenIfItLosesItsLeader() {
+        Uuid topicId = drains.createTopic(NAME, 1, 0, 1);
+        drains.createPartitions(NAME, 2, List.of(List.of(2, 3)));
+        drains.createPartitions(NAME, 3, List.of(List.of(0, 1)));
+        drains.drainTo(NAME, topicId, 1, State.SEALED);
+        assertEquals(Errors.NONE, drains.reportFinalOffset(topicId, 1, 10L));
+        // Every replica of the lower partition fails after its final offset was recorded.
+        drains.ctx.fenceBrokers(2, 3);
+        assertEquals(NO_LEADER, drains.partition(topicId, 1).leader);
+        int leaderEpochWithoutLeader = drains.partition(topicId, 1).leaderEpoch;
+        assertEquals(State.READY_FOR_REMOVAL, drains.state(topicId, 1));
+
+        // The recorded offset stays valid: nothing can have been appended, so no other report is needed.
+        assertEquals(Errors.NONE, drains.reportFinalOffset(topicId, 2, 20L));
+        assertEquals(List.of("final 2@20", "remove 2@20", "remove 1@10"), drains.lastRecordsDescribed());
+        // A partition that is created with this ID starts above every leader epoch of the removed one.
+        assertEquals(new RemovedPartition(10L, leaderEpochWithoutLeader), drains.removed(topicId, 1));
+        drains.ctx.unfenceBrokers(2, 3);
+        drains.createPartitions(NAME, 2, List.of(List.of(2, 3)));
+        assertEquals(leaderEpochWithoutLeader + 1, drains.partition(topicId, 1).startLeaderEpoch);
+        assertEquals(10L, drains.partition(topicId, 1).startOffset);
+    }
+
+    @Test
+    void testDrainOfATailWithoutALeaderIsAcceptedAndWaits() {
+        Uuid topicId = drains.createTopic(NAME, 1, 0, 1);
+        drains.createPartitions(NAME, 2, List.of(List.of(2, 3)));
+        drains.ctx.fenceBrokers(2, 3);
+        assertEquals(NO_LEADER, drains.partition(topicId, 1).leader);
+
+        drains.deletePartitions(NAME, 1);
+        assertEquals(List.of("fence 1"), drains.advanceAt(drains.drain(topicId, 1).writeFenceMs()));
+        assertEquals(List.of(), drains.advanceAt(drains.drain(topicId, 1).deadlineMs()));
+        assertEquals(List.of(), drains.advanceAt(drains.now() + 100 * TIMEOUT_MS));
+        assertEquals(State.WRITES_FENCED, drains.state(topicId, 1));
+        assertEquals(1, drains.replication.numPendingDrainRemovals());
+
+        // Without a leader the partition is not removed. It can be reopened, or wait for a replica to return.
+        drains.ctx.unfenceBrokers(2, 3);
+        assertEquals(List.of(1), drains.removeDrainingTail(topicId));
+    }
+
+    @Test
+    void testFinalOffsetOfZeroIsAnOffset() {
+        Uuid topicId = drains.createTopic(NAME, 2, 0, 1);
+        drains.drainTo(NAME, topicId, 1, State.SEALED);
+        assertEquals(Errors.NONE, drains.reportFinalOffset(topicId, 1, 0L));
+        assertEquals(List.of("final 1@0", "remove 1@0"), drains.lastRecordsDescribed());
+        RemovePartitionRecord removal = (RemovePartitionRecord) drains.lastRecords().get(1).message();
+        assertEquals(topicId, removal.topicId());
+        assertEquals(0L, removal.finalOffset());
+        assertEquals(0, drains.lastRecords().get(1).version());
+        assertEquals(new RemovedPartition(0L, 0), drains.removed(topicId, 1));
+    }
+
+    @Test
+    void testRemovalRecordsTheLeaderEpochThatThePartitionHadWhenItWasRemoved() {
+        Uuid topicId = drains.createTopic(NAME, 2, 0, 1);
+        drains.deletePartitions(NAME, 1);
+        // Leadership moves back and forth during the drain.
+        drains.ctx.fenceBrokers(0);
+        drains.ctx.fenceBrokers(1);
+        drains.ctx.unfenceBrokers(0, 1);
+        int leaderEpoch = drains.partition(topicId, 1).leaderEpoch;
+        assertTrue(leaderEpoch >= 2);
+
+        assertEquals(List.of(1), drains.removeDrainingTail(topicId));
+        assertEquals(new RemovedPartition(finalOffsetOf(1), leaderEpoch), drains.removed(topicId, 1));
+    }
+
+    // ---- several drains
+
+    @Test
+    void testExtendedDrainFromTenToSevenToFive() {
+        Uuid topicId = drains.createTopic(NAME, 10, 0, 1);
+        long first = drains.now();
+        drains.deletePartitions(NAME, 7);
+        drains.time.sleep(GRACE_MS / 2);
+        long second = drains.now();
+        drains.deletePartitions(NAME, 5);
+
+        // Partitions 5 and 6 pass through their own write grace period and drain interval.
+        assertEquals(List.of("fence 7", "fence 8", "fence 9"), drains.advanceAt(first + GRACE_MS));
+        assertEquals(List.of("fence 5", "fence 6"), drains.advanceAt(second + GRACE_MS));
+        for (int id = 5; id < 10; id++) {
+            assertEquals(Errors.NONE, drains.confirm(topicId, id));
+        }
+        assertEquals(List.of("seal 9", "seal 8", "seal 7"), drains.advanceAt(first + GRACE_MS + TIMEOUT_MS));
+        // Removal proceeds from the highest ID.
+        for (int id = 9; id >= 7; id--) {
+            assertEquals(Errors.NONE, drains.reportFinalOffset(topicId, id, finalOffsetOf(id)));
+            assertNull(drains.partition(topicId, id));
+        }
+        assertEquals(List.of(), drains.advanceAt(second + GRACE_MS + TIMEOUT_MS - 1));
+        assertEquals(List.of("seal 6", "seal 5"), drains.advanceAt(second + GRACE_MS + TIMEOUT_MS));
+        assertEquals(Errors.NONE, drains.reportFinalOffset(topicId, 6, finalOffsetOf(6)));
+        assertEquals(Errors.NONE, drains.reportFinalOffset(topicId, 5, finalOffsetOf(5)));
+        assertEquals(5, drains.retainedCount(topicId));
+        assertTrue(drains.drainingIds(topicId).isEmpty());
+        drains.assertImageMatchesController(topicId);
+    }
+
+    @Test
+    void testTopicsDrainIndependently() {
+        Uuid fooId = drains.createTopic(NAME, 3, 0, 1);
+        Uuid barId = drains.createTopic("bar", 3, Map.of(
+            TopicConfig.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG, "1000",
+            TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_CONFIG, "2000"), 0, 1);
+        drains.deletePartitions(NAME, 2);
+        drains.deletePartitions("bar", 1);
+
+        assertEquals(List.of(2, 1), drains.removeDrainingTail(barId));
+        // foo is still in its grace period, having been fenced by none of the checks that advanced bar.
+        assertEquals(State.WRITE_GRACE, drains.state(fooId, 2));
+        assertEquals(1, drains.retainedCount(barId));
+        assertEquals(List.of(2), drains.removeDrainingTail(fooId));
+    }
+
+    // ---- shrink, grow, shrink
+
+    @Test
+    void testShrinkGrowShrinkAfterRemoval() {
+        Uuid topicId = drains.createTopic(NAME, 5, 0, 1);
+        PartitionRegistration retained0 = drains.partition(topicId, 0);
+
+        // 5 -> 2: the tail is removed.
+        assertEquals(List.of(4, 3, 2), drains.removeTail(NAME, topicId, 2));
+        assertEquals(2, drains.retainedCount(topicId));
+
+        // 2 -> 5: the removed IDs are created again, each continuing where the removed partition ended.
+        assertEquals(List.of("create 2", "create 3", "create 4"), drains.createPartitions(NAME, 5));
+        for (int id = 2; id < 5; id++) {
+            PartitionRegistration recreated = drains.partition(topicId, id);
+            assertEquals(1, recreated.startLeaderEpoch);
+            assertEquals(1, recreated.leaderEpoch);
+            assertEquals(finalOffsetOf(id), recreated.startOffset);
+            assertEquals(0, recreated.partitionEpoch);
+            assertNull(drains.removed(topicId, id), "The entry of an ID is dropped when the ID is created again");
+            assertEquals(State.NOT_DRAINING, drains.state(topicId, id));
+        }
+
+        // 5 -> 3: the recreated partitions drain like any other.
+        assertEquals(List.of(4, 3), drains.removeTail(NAME, topicId, 3));
+        assertEquals(new RemovedPartition(finalOffsetOf(4), 1), drains.removed(topicId, 4));
+        assertEquals(new RemovedPartition(finalOffsetOf(3), 1), drains.removed(topicId, 3));
+        assertNull(drains.removed(topicId, 2));
+        assertEquals(1, drains.partition(topicId, 2).startLeaderEpoch);
+
+        // The partitions that were never removed kept their identity throughout.
+        assertEquals(retained0, drains.partition(topicId, 0));
+        assertEquals(0, drains.partition(topicId, 0).startLeaderEpoch);
+        assertEquals(0L, drains.partition(topicId, 0).startOffset);
+        drains.assertImageMatchesController(topicId);
+    }
+
+    @Test
+    void testShrinkGrowShrinkBeforeRemoval() {
+        Uuid topicId = drains.createTopic(NAME, 5, 0, 1);
+        List<PartitionRegistration> original = List.of(drains.partition(topicId, 2), drains.partition(topicId, 3), drains.partition(topicId, 4));
+
+        // 5 -> 2, and back to 5 before anything is removed: the partitions are reopened with their logs.
+        drains.drainTo(NAME, topicId, 2, State.SEALED);
+        assertEquals(List.of("cancel 2", "cancel 3", "cancel 4"), drains.createPartitions(NAME, 5));
+        assertEquals(original, List.of(drains.partition(topicId, 2), drains.partition(topicId, 3), drains.partition(topicId, 4)));
+        assertTrue(drains.drainingIds(topicId).isEmpty());
+
+        // 5 -> 3: a new drain starts from an empty state, with new times.
+        long accepted = drains.now();
+        drains.deletePartitions(NAME, 3);
+        assertEquals(states(State.NOT_DRAINING, State.NOT_DRAINING, State.NOT_DRAINING, State.WRITE_GRACE, State.WRITE_GRACE),
+            drains.states(topicId));
+        assertEquals(accepted + GRACE_MS, drains.drain(topicId, 4).writeFenceMs());
+        assertEquals(List.of(4, 3), drains.removeDrainingTail(topicId));
+        assertEquals(original.get(0), drains.partition(topicId, 2));
+    }
+
+    @Test
+    void testShrinkGrowShrinkAcrossAPartlyRemovedTail() {
+        Uuid topicId = drains.createTopic(NAME, 5, 0, 1);
+        PartitionRegistration original3 = drains.partition(topicId, 3);
+        // 5 -> 2: partition 4 is removed, 3 and 2 are sealed.
+        drains.drainTo(NAME, topicId, 2, State.SEALED);
+        assertEquals(Errors.NONE, drains.reportFinalOffset(topicId, 4, 444L));
+        assertEquals(states(State.NOT_DRAINING, State.NOT_DRAINING, State.SEALED, State.SEALED), drains.states(topicId));
+
+        // 2 -> 5: one request reopens what is retained and creates what was removed.
+        assertEquals(List.of("cancel 2", "cancel 3", "create 4"), drains.createPartitions(NAME, 5));
+        assertEquals(original3, drains.partition(topicId, 3));
+        assertEquals(0, drains.partition(topicId, 3).startLeaderEpoch);
+        assertEquals(1, drains.partition(topicId, 4).startLeaderEpoch);
+        assertEquals(444L, drains.partition(topicId, 4).startOffset);
+        assertNull(drains.removed(topicId, 4));
+
+        // 5 -> 3.
+        assertEquals(List.of(4, 3), drains.removeTail(NAME, topicId, 3));
+        assertEquals(new RemovedPartition(finalOffsetOf(4), 1), drains.removed(topicId, 4));
+        assertEquals(new RemovedPartition(finalOffsetOf(3), 0), drains.removed(topicId, 3));
+        drains.assertImageMatchesController(topicId);
+    }
+
+    @Test
+    void testEveryRecreationStartsAboveTheLeaderEpochsBeforeIt() {
+        Uuid topicId = drains.createTopic(NAME, 3, 0, 1);
+        int previousStart = 0;
+        long previousOffset = 0L;
+        for (int cycle = 1; cycle <= 4; cycle++) {
+            drains.deletePartitions(NAME, 2);
+            // A leader change during the drain raises the leader epoch at which the partition ends.
+            drains.ctx.fenceBrokers(0);
+            drains.ctx.unfenceBrokers(0);
+            int finalLeaderEpoch = drains.partition(topicId, 2).leaderEpoch;
+            drains.takeTo(topicId, List.of(2), State.SEALED);
+            long finalOffset = previousOffset + 100 * cycle;
+            assertEquals(Errors.NONE, drains.reportFinalOffset(topicId, 2, finalOffset));
+            assertEquals(new RemovedPartition(finalOffset, finalLeaderEpoch), drains.removed(topicId, 2));
+
+            drains.createPartitions(NAME, 3);
+            PartitionRegistration recreated = drains.partition(topicId, 2);
+            assertEquals(finalLeaderEpoch + 1, recreated.startLeaderEpoch);
+            assertEquals(recreated.startLeaderEpoch, recreated.leaderEpoch);
+            assertEquals(finalOffset, recreated.startOffset);
+            assertTrue(recreated.startLeaderEpoch > previousStart);
+            assertTrue(recreated.startOffset > previousOffset);
+            previousStart = recreated.startLeaderEpoch;
+            previousOffset = recreated.startOffset;
+        }
+        assertEquals(0, drains.partition(topicId, 0).startLeaderEpoch);
+        drains.assertImageMatchesController(topicId);
+    }
+
+    // ---- topic deletion
+
+    @ParameterizedTest
+    @EnumSource(value = State.class, names = {"WRITE_GRACE", "WRITES_FENCED", "CONFIRMED", "SEALED", "READY_FOR_REMOVAL"})
+    void testTopicDeletionSupersedesTheDrainAtEveryStep(State state) {
+        Uuid topicId = drains.createTopic(NAME, 4, 0, 1);
+        Uuid otherId = drains.createTopic("bar", 2, 0, 1);
+        drains.drainTo(NAME, topicId, 1, state);
+        drains.deletePartitions("bar", 1);
+        var staleReport = drains.report(topicId, 3);
+
+        drains.ctx.deleteTopic(anonymousContextFor(ApiKeys.DELETE_TOPICS), topicId);
+
+        for (int id = 0; id < 4; id++) {
+            assertNull(drains.partition(topicId, id));
+            assertNull(drains.drain(topicId, id));
+        }
+        // Later checks skip the absent topic, and the drain of the other topic is not disturbed.
+        assertEquals(0, drains.replication.numPendingDrainRemovals());
+        assertEquals(Errors.UNKNOWN_TOPIC_ID, drains.sendAs(0, topicId, staleReport));
+        assertEquals(Errors.UNKNOWN_TOPIC_ID, drains.sendAs(0, topicId, staleReport.setLogEndOffset(5L)));
+        assertEquals(Errors.UNKNOWN_TOPIC_OR_PARTITION, drains.deletePartitionsError(NAME, 1));
+        assertEquals(List.of(1), drains.removeDrainingTail(otherId));
+        assertEquals(List.of(), drains.advanceAt(drains.now() + 10 * TIMEOUT_MS));
+    }
+
+    @Test
+    void testTopicThatReusesTheNameInheritsNothing() {
+        Uuid topicId = drains.createTopic(NAME, 4, 0, 1);
+        drains.drainTo(NAME, topicId, 2, State.SEALED);
+        assertEquals(Errors.NONE, drains.reportFinalOffset(topicId, 3, 333L));
+        assertNotNull(drains.removed(topicId, 3));
+        drains.ctx.deleteTopic(anonymousContextFor(ApiKeys.DELETE_TOPICS), topicId);
+        assertNull(drains.removed(topicId, 3));
+
+        Uuid recreatedId = drains.createTopic(NAME, 3, 0, 1);
+        assertNotEquals(topicId, recreatedId);
+        assertEquals(states(State.NOT_DRAINING, State.NOT_DRAINING, State.NOT_DRAINING), drains.states(recreatedId));
+        assertEquals(Errors.INVALID_REQUEST, drains.confirm(recreatedId, 2));
+        assertEquals(List.of(), drains.advance());
+        // The new topic has never had a partition 3: it starts at leader epoch 0 and offset 0.
+        assertEquals(List.of("create 3"), drains.createPartitions(NAME, 4));
+        assertEquals(0, drains.partition(recreatedId, 3).startLeaderEpoch);
+        assertEquals(0L, drains.partition(recreatedId, 3).startOffset);
+        assertNull(drains.removed(recreatedId, 3));
+    }
+
+    // ---- leader election and reassignment during a drain
+
+    @Test
+    void testPreferredLeaderElectionDuringADrain() {
+        Uuid topicId = drains.createTopic(NAME, 2, 0, 1);
+        drains.drainTo(NAME, topicId, 1, State.WRITES_FENCED);
+        // Leadership moves away from the preferred replica and the replica comes back into sync.
+        drains.ctx.fenceBrokers(0);
+        drains.ctx.unfenceBrokers(0);
+        drains.ctx.alterPartition(new TopicIdPartition(topicId, 1), 1, List.of(
+            new BrokerState().setBrokerId(1).setBrokerEpoch(drains.ctx.currentBrokerEpoch(1)),
+            new BrokerState().setBrokerId(0).setBrokerEpoch(drains.ctx.currentBrokerEpoch(0))), LeaderRecoveryState.RECOVERED);
+        assertEquals(Errors.NONE, drains.confirm(topicId, 1));
+        assertEquals(State.CONFIRMED, drains.state(topicId, 1));
+
+        // Leader election remains allowed for a retained draining partition.
+        electLeader(ElectionType.PREFERRED, NAME, 1);
+        assertEquals(0, drains.partition(topicId, 1).leader);
+        // The election changed the partition epoch, so the new leader has to confirm.
+        assertEquals(State.WRITES_FENCED, drains.state(topicId, 1));
+        assertEquals(List.of(), drains.advanceAt(drains.drain(topicId, 1).deadlineMs()));
+        assertEquals(Errors.NONE, drains.confirm(topicId, 1));
+        assertEquals(List.of("seal 1"), drains.advance());
+    }
+
+    @Test
+    void testUncleanLeaderElectionOfAnUnsealedPartitionNeedsANewConfirmation() {
+        Uuid topicId = drains.createTopic(NAME, 2, 0, 1);
+        drains.drainTo(NAME, topicId, 1, State.CONFIRMED);
+        // The follower drops out of the ISR, then the leader fails: no in-sync replica is left.
+        drains.ctx.fenceBrokers(1);
+        drains.ctx.fenceBrokers(0, 1);
+        assertEquals(NO_LEADER, drains.partition(topicId, 1).leader);
+        drains.ctx.unfenceBrokers(1);
+        assertEquals(NO_LEADER, drains.partition(topicId, 1).leader);
+
+        electLeader(ElectionType.UNCLEAN, NAME, 1);
+        assertEquals(1, drains.partition(topicId, 1).leader);
+        assertEquals(State.WRITES_FENCED, drains.state(topicId, 1));
+        assertEquals(List.of(), drains.advanceAt(drains.drain(topicId, 1).deadlineMs()));
+        // The new leader may have an open transaction; nothing is removed until it confirms.
+        assertEquals(Errors.NONE, drains.confirm(topicId, 1));
+        assertEquals(List.of("seal 1"), drains.advance());
+    }
+
+    @Test
+    void testUncleanLeaderElectionKeepsARecordedFinalOffset() {
+        Uuid topicId = drains.createTopic(NAME, 3, 0, 1);
+        drains.drainTo(NAME, topicId, 1, State.SEALED);
+        assertEquals(Errors.NONE, drains.reportFinalOffset(topicId, 1, 10L));
+        drains.ctx.fenceBrokers(1);
+        drains.ctx.fenceBrokers(0, 1);
+        drains.ctx.unfenceBrokers(1);
+        electLeader(ElectionType.UNCLEAN, NAME, 1);
+        electLeader(ElectionType.UNCLEAN, NAME, 2);
+
+        assertEquals(10L, drains.drain(topicId, 1).finalOffset());
+        assertEquals(State.READY_FOR_REMOVAL, drains.state(topicId, 1));
+        // The sealed partition without a recorded offset is reported by its new leader.
+        assertEquals(State.SEALED, drains.state(topicId, 2));
+        assertEquals(Errors.NONE, drains.reportFinalOffset(topicId, 2, 5L));
+        assertEquals(List.of("final 2@5", "remove 2@5", "remove 1@10"), drains.lastRecordsDescribed());
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = State.class, names = {"WRITE_GRACE", "WRITES_FENCED", "CONFIRMED", "SEALED"})
+    void testReassignmentOfADrainingPartitionIsAllowed(State state) {
+        Uuid topicId = drains.createTopic(NAME, 2, 0, 1);
+        drains.drainTo(NAME, topicId, 1, state);
+        PartitionDrain before = drains.drain(topicId, 1);
+        int epochBefore = drains.partition(topicId, 1).partitionEpoch;
+
+        reassign(NAME, 1, List.of(0, 1, 2));
+
+        assertArrayEquals(new int[] {2}, drains.partition(topicId, 1).addingReplicas);
+        assertEquals(List.of(1), listedReassignments());
+        assertTrue(drains.partition(topicId, 1).partitionEpoch > epochBefore);
+        // The drain record is untouched; what the confirmation is worth follows from the new partition epoch.
+        assertEquals(before, drains.drain(topicId, 1));
+        assertEquals(state == State.CONFIRMED ? State.WRITES_FENCED : state, drains.state(topicId, 1));
+        drains.assertImageMatchesController(topicId);
+    }
+
+    @Test
+    void testConfirmationIsRenewedAfterEachStepOfAReassignment() {
+        Uuid topicId = drains.createTopic(NAME, 2, 0, 1);
+        drains.drainTo(NAME, topicId, 1, State.CONFIRMED);
+
+        reassign(NAME, 1, List.of(0, 1, 2));
+        assertEquals(State.WRITES_FENCED, drains.state(topicId, 1));
+        assertEquals(Errors.NONE, drains.confirm(topicId, 1));
+        assertEquals(State.CONFIRMED, drains.state(topicId, 1));
+
+        // The new replica catches up, which completes the reassignment and changes the epoch once more.
+        drains.ctx.alterPartition(new TopicIdPartition(topicId, 1), 0, List.of(
+            new BrokerState().setBrokerId(0).setBrokerEpoch(drains.ctx.currentBrokerEpoch(0)),
+            new BrokerState().setBrokerId(1).setBrokerEpoch(drains.ctx.currentBrokerEpoch(1)),
+            new BrokerState().setBrokerId(2).setBrokerEpoch(drains.ctx.currentBrokerEpoch(2))), LeaderRecoveryState.RECOVERED);
+        assertArrayEquals(new int[] {0, 1, 2}, drains.partition(topicId, 1).replicas);
+        assertEquals(List.of(), listedReassignments());
+        assertEquals(State.WRITES_FENCED, drains.state(topicId, 1));
+        assertEquals(List.of(), drains.advanceAt(drains.drain(topicId, 1).deadlineMs()));
+
+        assertEquals(Errors.NONE, drains.confirm(topicId, 1));
+        assertEquals(List.of("seal 1"), drains.advance());
+        assertEquals(List.of(1), drains.removeDrainingTail(topicId));
+    }
+
+    @Test
+    void testReassignmentOfADrainingPartitionCanBeCancelled() {
+        Uuid topicId = drains.createTopic(NAME, 2, 0, 1);
+        drains.drainTo(NAME, topicId, 1, State.WRITES_FENCED);
+        reassign(NAME, 1, List.of(0, 1, 2));
+        assertEquals(List.of(1), listedReassignments());
+        // A null replica list cancels the reassignment.
+        reassign(NAME, 1, null);
+        assertEquals(List.of(), listedReassignments());
+        assertArrayEquals(new int[] {0, 1}, drains.partition(topicId, 1).replicas);
+        assertEquals(State.WRITES_FENCED, drains.state(topicId, 1));
+        assertEquals(List.of(1), drains.removeDrainingTail(topicId));
+    }
+
+    @Test
+    void testRemovalDuringAReassignmentLeavesNoReassignmentListed() {
+        Uuid topicId = drains.createTopic(NAME, 2, 0, 1);
+        drains.deletePartitions(NAME, 1);
+        reassign(NAME, 1, List.of(0, 1, 2));
+        reassign(NAME, 0, List.of(0, 1, 3));
+        assertEquals(List.of(0, 1), listedReassignments().stream().sorted().toList());
+
+        assertEquals(List.of(1), drains.removeDrainingTail(topicId));
+        // Removal ends the reassignment of the removed ID. The one of the retained partition goes on.
+        assertEquals(List.of(0), listedReassignments());
+        assertArrayEquals(new int[] {3}, drains.partition(topicId, 0).addingReplicas);
+    }
+
+    @Test
+    void testRecreatedPartitionIsListedOnceWhenItIsReassigned() {
+        Uuid topicId = drains.createTopic(NAME, 2, 0, 1);
+        drains.deletePartitions(NAME, 1);
+        reassign(NAME, 1, List.of(0, 1, 2));
+        assertEquals(List.of(1), drains.removeDrainingTail(topicId));
+        assertEquals(List.of(), listedReassignments());
+
+        // The ID is created again and is not being reassigned.
+        drains.createPartitions(NAME, 2, List.of(List.of(0, 1)));
+        assertEquals(List.of(), listedReassignments());
+        // A reassignment of the recreated partition is listed like any other, exactly once.
+        reassign(NAME, 1, List.of(0, 1, 3));
+        assertEquals(List.of(1), listedReassignments());
+        reassign(NAME, 1, null);
+        assertEquals(List.of(), listedReassignments());
+    }
+
+    @Test
+    void testChangesToOtherPartitionsDoNotVoidAConfirmation() {
+        Uuid topicId = drains.createTopic(NAME, 1, 2, 3);
+        drains.createPartitions(NAME, 2, List.of(List.of(0, 1)));
+        drains.drainTo(NAME, topicId, 1, State.CONFIRMED);
+        // Brokers 2 and 3 host no replica of the draining partition.
+        drains.ctx.fenceBrokers(2);
+        assertEquals(3, drains.partition(topicId, 0).leader);
+        assertEquals(State.CONFIRMED, drains.state(topicId, 1));
+        assertEquals(List.of("seal 1"), drains.advanceAt(drains.drain(topicId, 1).deadlineMs()));
+    }
+
+    // ---- the number of pending removals
+
+    @Test
+    void testNumPendingDrainRemovalsFollowsTheDrain() {
+        Uuid topicId = drains.createTopic(NAME, 3, 0, 1);
+        assertEquals(0, drains.replication.numPendingDrainRemovals());
+        drains.deletePartitions(NAME, 1);
+        assertEquals(0, drains.replication.numPendingDrainRemovals());
+        long deadline = drains.drain(topicId, 2).deadlineMs();
+
+        // In the grace period the deadline is only planned, however late it is.
+        drains.sleepUntil(deadline + 5);
+        assertEquals(0, drains.replication.numPendingDrainRemovals());
+        // The late fence moves the deadline.
+        drains.advance();
+        assertEquals(0, drains.replication.numPendingDrainRemovals());
+        long movedDeadline = drains.drain(topicId, 2).deadlineMs();
+        assertTrue(movedDeadline > deadline);
+        drains.sleepUntil(movedDeadline - 1);
+        assertEquals(0, drains.replication.numPendingDrainRemovals());
+        drains.sleepUntil(movedDeadline);
+        assertEquals(2, drains.replication.numPendingDrainRemovals());
+
+        drains.takeTo(topicId, List.of(1, 2), State.SEALED);
+        assertEquals(2, drains.replication.numPendingDrainRemovals());
+        assertEquals(Errors.NONE, drains.reportFinalOffset(topicId, 2, 2L));
+        assertEquals(1, drains.replication.numPendingDrainRemovals());
+        assertEquals(Errors.NONE, drains.reportFinalOffset(topicId, 1, 1L));
+        assertEquals(0, drains.replication.numPendingDrainRemovals());
+    }
+
+    @Test
+    void testNumPendingDrainRemovalsFallsWhenADrainIsCancelled() {
+        Uuid topicId = drains.createImmediateTopic(NAME, 4, 0, 1);
+        drains.deletePartitions(NAME, 1);
+        assertEquals(3, drains.replication.numPendingDrainRemovals());
+        drains.reopen(NAME, 3);
+        assertEquals(1, drains.replication.numPendingDrainRemovals());
+        drains.reopen(NAME, 4);
+        assertEquals(0, drains.replication.numPendingDrainRemovals());
+        assertTrue(drains.drainingIds(topicId).isEmpty());
+    }
+
+    // ---- the record limit of the periodic check
+
+    @Test
+    void testPeriodicCheckContinuesAfterReachingTheRecordLimit() {
+        PartitionDrainTestContext limited = new PartitionDrainTestContext.Builder().setMaxRecordsPerBatch(10).build();
+        List<Uuid> topicIds = new ArrayList<>();
+        for (int i = 0; i < 6; i++) {
+            Uuid topicId = limited.createImmediateTopic("topic" + i, 3, 0, 1);
+            topicIds.add(topicId);
+            limited.deletePartitions("topic" + i, 1);
+            assertEquals(Errors.NONE, limited.confirm(topicId, 1));
+            assertEquals(Errors.NONE, limited.confirm(topicId, 2));
+        }
+
+        // Twelve partitions are ready to be sealed. A check that reaches the limit asks to be run again soon.
+        int checks = 0;
+        int sealed = 0;
+        boolean again = true;
+        while (again) {
+            var result = limited.replication.maybeAdvancePartitionDrains();
+            assertFalse(result.isAtomic());
+            // The records of one topic are never cut apart.
+            assertEquals(0, result.records().size() % 2);
+            sealed += result.records().size();
+            again = result.response();
+            assertEquals(result.records().size() >= 10, again);
+            limited.replay(result.records());
+            checks++;
+            assertTrue(checks < 10, "The periodic check does not come to an end");
+        }
+        assertEquals(12, sealed);
+        assertEquals(2, checks);
+        for (Uuid topicId : topicIds) {
+            assertEquals(states(State.NOT_DRAINING, State.SEALED, State.SEALED), limited.states(topicId));
+        }
+        assertEquals(List.of(), limited.advance());
     }
 }

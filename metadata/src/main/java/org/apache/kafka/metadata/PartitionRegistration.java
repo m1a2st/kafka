@@ -53,6 +53,7 @@ public class PartitionRegistration {
         private Integer leaderEpoch;
         private Integer partitionEpoch;
         private int startLeaderEpoch = 0;
+        private long startOffset = 0L;
 
         public Builder setReplicas(int[] replicas) {
             this.replicas = replicas;
@@ -114,6 +115,11 @@ public class PartitionRegistration {
             return this;
         }
 
+        public Builder setStartOffset(long startOffset) {
+            this.startOffset = startOffset;
+            return this;
+        }
+
         public PartitionRegistration build() {
             if (replicas == null) {
                 throw new IllegalStateException("You must set replicas.");
@@ -153,7 +159,8 @@ public class PartitionRegistration {
                 partitionEpoch,
                 elr,
                 lastKnownElr,
-                startLeaderEpoch
+                startLeaderEpoch,
+                startOffset
             );
         }
     }
@@ -170,10 +177,17 @@ public class PartitionRegistration {
     public final int leaderEpoch;
     public final int partitionEpoch;
     /**
-     * The first leader epoch of this partition incarnation. Zero unless the partition ID was
-     * recreated after removal, in which case it exceeds every leader epoch of the removed incarnations.
+     * The first leader epoch of this partition since its ID was last created. Zero unless the partition ID was
+     * created again after removal, in which case it is above every leader epoch of the removed partition.
+     * A replica log whose latest leader epoch is lower holds removed data.
      */
     public final int startLeaderEpoch;
+    /**
+     * The first offset of this partition since its ID was last created. Zero unless the partition ID was
+     * created again after removal, in which case it is the final offset of the removed partition: a replica
+     * that creates an empty log for the partition starts the log there.
+     */
+    public final long startOffset;
 
     public static boolean electionWasUnclean(byte leaderRecoveryState) {
         return leaderRecoveryState == LeaderRecoveryState.RECOVERING.value();
@@ -224,13 +238,14 @@ public class PartitionRegistration {
             record.partitionEpoch(),
             Replicas.toArray(record.eligibleLeaderReplicas()),
             Replicas.toArray(record.lastKnownElr()),
-            record.startLeaderEpoch());
+            record.startLeaderEpoch(),
+            record.startOffset());
     }
 
     private PartitionRegistration(int[] replicas, Uuid[] directories, int[] isr, int[] removingReplicas,
                                   int[] addingReplicas, int leader, LeaderRecoveryState leaderRecoveryState,
                                   int leaderEpoch, int partitionEpoch, int[] elr, int[] lastKnownElr,
-                                  int startLeaderEpoch) {
+                                  int startLeaderEpoch, long startOffset) {
         Objects.requireNonNull(directories);
         if (directories.length > 0 && directories.length != replicas.length) {
             throw new IllegalArgumentException("The lengths for replicas and directories do not match.");
@@ -245,6 +260,7 @@ public class PartitionRegistration {
         this.leaderEpoch = leaderEpoch;
         this.partitionEpoch = partitionEpoch;
         this.startLeaderEpoch = startLeaderEpoch;
+        this.startOffset = startOffset;
 
         // We could parse a lower version record without elr/lastKnownElr.
         this.elr = elr == null ? new int[0] : elr;
@@ -292,7 +308,8 @@ public class PartitionRegistration {
             partitionEpoch + 1,
             newElr,
             newLastKnownElr,
-            startLeaderEpoch);
+            startLeaderEpoch,
+            startOffset);
     }
 
     public String diff(PartitionRegistration prev) {
@@ -403,10 +420,6 @@ public class PartitionRegistration {
             setLeaderRecoveryState(leaderRecoveryState.value()).
             setLeaderEpoch(leaderEpoch).
             setPartitionEpoch(partitionEpoch);
-        if (startLeaderEpoch != 0) {
-            // A tagged field, only written for partition IDs recreated after removal.
-            record.setStartLeaderEpoch(startLeaderEpoch);
-        }
         if (options.isEligibleLeaderReplicasEnabled()) {
             // The following are tagged fields, we should only set them when there are some contents, in order to save
             // spaces.
@@ -428,6 +441,15 @@ public class PartitionRegistration {
                 }
             }
         }
+        if (startLeaderEpoch != 0 || startOffset != 0) {
+            if (options.metadataVersion().isDeletePartitionsSupported()) {
+                // Tagged fields, only written for partition IDs that were created again after removal.
+                record.setStartLeaderEpoch(startLeaderEpoch);
+                record.setStartOffset(startOffset);
+            } else {
+                options.handleLoss("the start leader epoch and start offset of one or more recreated partitions");
+            }
+        }
         return new ApiMessageAndVersion(record, options.metadataVersion().partitionRecordVersion());
     }
 
@@ -436,7 +458,7 @@ public class PartitionRegistration {
         return Objects.hash(Arrays.hashCode(replicas), Arrays.hashCode(isr), Arrays.hashCode(removingReplicas),
             Arrays.hashCode(directories), Arrays.hashCode(elr), Arrays.hashCode(lastKnownElr),
             Arrays.hashCode(addingReplicas), leader, leaderRecoveryState, leaderEpoch, partitionEpoch,
-            startLeaderEpoch);
+            startLeaderEpoch, startOffset);
     }
 
     @Override
@@ -453,7 +475,8 @@ public class PartitionRegistration {
             leaderRecoveryState == other.leaderRecoveryState &&
             leaderEpoch == other.leaderEpoch &&
             partitionEpoch == other.partitionEpoch &&
-            startLeaderEpoch == other.startLeaderEpoch;
+            startLeaderEpoch == other.startLeaderEpoch &&
+            startOffset == other.startOffset;
     }
 
     @Override
@@ -470,6 +493,7 @@ public class PartitionRegistration {
                 ", leaderEpoch=" + leaderEpoch +
                 ", partitionEpoch=" + partitionEpoch +
                 (startLeaderEpoch == 0 ? "" : ", startLeaderEpoch=" + startLeaderEpoch) +
+                (startOffset == 0 ? "" : ", startOffset=" + startOffset) +
                 ")";
     }
 }
