@@ -19,7 +19,8 @@
   "name": "PartitionRecord",
   // Version 1 adds Directories for KIP-858
   // Version 2 implements Eligible Leader Replicas and LastKnownElr as described in KIP-966.
-  "validVersions": "0-2",
+  // Version 3 adds StartLeaderEpoch and StartOffset for partition IDs that are created again after removal.
+  "validVersions": "0-3",
   "flexibleVersions": "0+",
   "fields": [
     { "name": "PartitionId", "type": "int32", "versions": "0+", "default": "-1",
@@ -50,7 +51,9 @@
     { "name": "LastKnownElr", "type": "[]int32", "default": "null", "entityType": "brokerId",
       "versions": "2+", "nullableVersions": "2+", "taggedVersions": "2+", "tag": 2,
       "about": "The last known eligible leader replicas of this partition." },
-    { "name": "StartLeaderEpoch", "type": "int32", "default": "0", "versions": "0+", "taggedVersions": "0+", "tag": 3,
-      "about": "The first leader epoch of this partition incarnation. It is non-zero only when the partition ID was recreated after removal; replica logs, offsets and share state from an earlier leader epoch belong to a removed incarnation." }
+    { "name": "StartLeaderEpoch", "type": "int32", "default": "0", "versions": "3+", "taggedVersions": "3+", "tag": 3,
+      "about": "The first leader epoch of this partition since its ID was last created. It is non-zero only when the partition ID was created again after removal; a replica log whose latest leader epoch is lower holds removed data." },
+    { "name": "StartOffset", "type": "int64", "default": "0", "versions": "3+", "taggedVersions": "3+", "tag": 4,
+      "about": "The first offset of this partition since its ID was last created. It is non-zero only when the partition ID was created again after removal, and is then the final offset of the removed partition that had this ID." }
   ]
 }

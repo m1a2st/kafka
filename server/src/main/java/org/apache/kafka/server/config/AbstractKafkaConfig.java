@@ -148,6 +148,8 @@ public abstract class AbstractKafkaConfig extends AbstractConfig {
         logProps.put(TopicConfig.LOCAL_LOG_RETENTION_BYTES_CONFIG, remoteLogManagerConfig.logLocalRetentionBytes());
         logProps.put(TopicConfig.REMOTE_COPY_LAG_MS_CONFIG, remoteLogManagerConfig.logRemoteCopyLagMs());
         logProps.put(TopicConfig.REMOTE_COPY_LAG_BYTES_CONFIG, remoteLogManagerConfig.logRemoteCopyLagBytes());
+        logProps.put(TopicConfig.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG, partitionDrainWriteGraceMs());
+        logProps.put(TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_CONFIG, partitionDrainTimeoutMs());
         return Collections.unmodifiableMap(logProps);
     }
 
@@ -888,6 +890,18 @@ public abstract class AbstractKafkaConfig extends AbstractConfig {
 
     public Boolean uncleanLeaderElectionEnable() {
         return getBoolean(ReplicationConfigs.UNCLEAN_LEADER_ELECTION_ENABLE_CONFIG);
+    }
+
+    public Long partitionDrainWriteGraceMs() {
+        return getLong(ReplicationConfigs.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG);
+    }
+
+    public Long partitionDrainTimeoutMs() {
+        return getLong(ReplicationConfigs.PARTITION_DRAIN_TIMEOUT_MS_CONFIG);
+    }
+
+    public long partitionDrainCheckIntervalMs() {
+        return getLong(ReplicationConfigs.PARTITION_DRAIN_CHECK_INTERVAL_MS_CONFIG);
     }
 
     public Boolean followerFetchLastTieredOffsetEnable() {

@@ -14,21 +14,27 @@
 // limitations under the License.
 
 {
-  "apiKey": 29,
+  "apiKey": 30,
   "type": "metadata",
   "name": "PartitionDrainingRecord",
   "validVersions": "0",
   "flexibleVersions": "0+",
   "fields": [
     { "name": "TopicId", "type": "uuid", "versions": "0+",
-      "about": "The topic ID of the partition being drained." },
+      "about": "The unique ID of the topic whose partition is being drained." },
     { "name": "PartitionId", "type": "int32", "versions": "0+",
-      "about": "The partition ID being transitioned to DRAINING state." },
+      "about": "The partition entering or leaving the draining state." },
     { "name": "DeadlineMs", "type": "int64", "versions": "0+",
-      "about": "The wall-clock deadline (epoch ms) after which partition removal is attempted; -1 cancels draining and reopens the existing partition." },
-    { "name": "Force", "type": "bool", "versions": "0+", "taggedVersions": "0+", "tag": 0, "default": "false",
-      "about": "Whether partition removal may bypass open transaction safety checks." },
-    { "name": "ConfirmedPartitionEpoch", "type": "int32", "versions": "0+", "taggedVersions": "0+", "tag": 1, "default": "-1",
-      "about": "The partition epoch at which the leader confirmed that removal is safe, or -1 if the current drain has no confirmation." }
+      "about": "Earliest removal time in epoch milliseconds; -1 cancels draining." },
+    { "name": "WriteFenceMs", "type": "int64", "versions": "0+",
+      "about": "The time in epoch milliseconds from which writes are fenced: the planned time while WritesFenced is false, the time the fence was recorded once it is true. -1 when DeadlineMs is -1." },
+    { "name": "WritesFenced", "type": "bool", "versions": "0+",
+      "about": "Whether brokers reject data writes to the partition. False during the write grace period." },
+    { "name": "ConfirmedPartitionEpoch", "type": "int32", "versions": "0+", "default": "-1",
+      "about": "The partition epoch at which the leader confirmed that removal is safe, or -1 if the current drain has no confirmation." },
+    { "name": "Sealed", "type": "bool", "versions": "0+",
+      "about": "Whether brokers append nothing more to the partition: data writes are rejected and transaction markers are acknowledged without being written." },
+    { "name": "FinalOffset", "type": "int64", "versions": "0+", "default": "-1",
+      "about": "The log end offset reported by the leader of the sealed partition, or -1 if it has not been reported." }
   ]
 }

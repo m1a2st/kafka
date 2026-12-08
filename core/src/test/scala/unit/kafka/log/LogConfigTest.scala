@@ -20,7 +20,7 @@ package kafka.log
 import kafka.server.KafkaConfig
 import kafka.utils.TestUtils
 import org.apache.kafka.common.config.ConfigDef.Importance.MEDIUM
-import org.apache.kafka.common.config.ConfigDef.Type.INT
+import org.apache.kafka.common.config.ConfigDef.Type.{INT, LONG}
 import org.apache.kafka.common.config.{ConfigException, SslConfigs, TopicConfig}
 import org.apache.kafka.common.errors.InvalidConfigurationException
 import org.apache.kafka.common.record.internal.Records
@@ -82,6 +82,68 @@ class LogConfigTest {
 
       case _ => assertPropertyInvalid(name, "not_a_number", "-1")
     })
+  }
+
+  @Test
+  def testPartitionDrainProps(): Unit = {
+    val defaults = new LogConfig(new Properties())
+    assertEquals(600000L, defaults.getLong(TopicConfig.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG))
+    assertEquals(3600000L, defaults.getLong(TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_CONFIG))
+    assertEquals(TopicConfig.PARTITION_DRAIN_WRITE_GRACE_MS_DEFAULT, defaults.getLong(TopicConfig.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG))
+    assertEquals(TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_DEFAULT, defaults.getLong(TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_CONFIG))
+
+    for (name <- Seq(TopicConfig.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG, TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_CONFIG)) {
+      // Zero is valid for both: no write grace period, or no wait between the write fence and the removal.
+      for (valid <- Seq(0L, 1L, Int.MaxValue.toLong + 1, Long.MaxValue)) {
+        val props = new Properties()
+        props.put(name, valid.toString)
+        assertEquals(valid, new LogConfig(props).getLong(name))
+        LogConfig.validate(util.Map.of(name, valid.toString))
+      }
+      for (invalid <- Seq("-1", Long.MinValue.toString, "not_a_number", "1.5")) {
+        val invalidProps = new Properties()
+        invalidProps.put(name, invalid)
+        assertThrows(classOf[ConfigException], () => new LogConfig(invalidProps))
+        assertThrows(classOf[ConfigException], () => LogConfig.validate(util.Map.of(name, invalid)))
+      }
+      assertTrue(LogConfig.configNames.contains(name))
+    }
+    // The interval of the controller's periodic check is not a topic configuration.
+    assertFalse(LogConfig.configNames.contains("partition.drain.check.interval.ms"))
+    assertFalse(LogConfig.configNames.contains("partition.drain.confirmation.interval.ms"))
+  }
+
+  @Test
+  def testPartitionDrainPropsHaveServerDefaultsOfTheSameName(): Unit = {
+    val configDef = LogConfig.configDefCopy
+    for (name <- Seq(TopicConfig.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG, TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_CONFIG)) {
+      val key = configDef.configKeys.get(name)
+      assertEquals(LONG, key.`type`)
+      assertEquals(MEDIUM, key.importance)
+      assertEquals(name, configDef.getConfigValue(key, LogConfig.SERVER_DEFAULT_HEADER_NAME))
+    }
+  }
+
+  @Test
+  def testPartitionDrainPropsFallBackToBrokerDefaults(): Unit = {
+    val kafkaProps = TestUtils.createDummyBrokerConfig()
+    kafkaProps.put(TopicConfig.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG, "1000")
+    kafkaProps.put(TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_CONFIG, "2000")
+    val brokerDefaults = KafkaConfig.fromProps(kafkaProps).extractLogConfigMap
+
+    // A topic that sets neither configuration uses the defaults of the broker.
+    val noOverrides = LogConfig.fromProps(brokerDefaults, new Properties())
+    assertEquals(1000L, noOverrides.getLong(TopicConfig.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG))
+    assertEquals(2000L, noOverrides.getLong(TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_CONFIG))
+    assertTrue(noOverrides.overriddenConfigs.isEmpty)
+
+    // A topic that sets one of them keeps the default of the broker for the other.
+    val topicProps = new Properties()
+    topicProps.put(TopicConfig.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG, "0")
+    val oneOverride = LogConfig.fromProps(brokerDefaults, topicProps)
+    assertEquals(0L, oneOverride.getLong(TopicConfig.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG))
+    assertEquals(2000L, oneOverride.getLong(TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_CONFIG))
+    assertEquals(util.Set.of(TopicConfig.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG), oneOverride.overriddenConfigs)
   }
 
   @Test

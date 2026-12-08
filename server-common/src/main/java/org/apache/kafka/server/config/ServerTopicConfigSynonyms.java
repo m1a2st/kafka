@@ -87,7 +87,9 @@ public final class ServerTopicConfigSynonyms {
         sameNameWithLogPrefix(TopicConfig.LOCAL_LOG_RETENTION_MS_CONFIG),
         sameNameWithLogPrefix(TopicConfig.LOCAL_LOG_RETENTION_BYTES_CONFIG),
         sameNameWithLogPrefix(TopicConfig.REMOTE_COPY_LAG_MS_CONFIG),
-        sameNameWithLogPrefix(TopicConfig.REMOTE_COPY_LAG_BYTES_CONFIG)
+        sameNameWithLogPrefix(TopicConfig.REMOTE_COPY_LAG_BYTES_CONFIG),
+        sameName(TopicConfig.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG),
+        sameName(TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_CONFIG)
     );
 
     /**

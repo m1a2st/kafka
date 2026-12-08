@@ -20,6 +20,9 @@
   "name": "ConfirmPartitionDrainRequest",
   "validVersions": "0",
   "flexibleVersions": "0+",
+  "headerVersions": {
+    "0+": "2"
+  },
   "fields": [
     { "name": "BrokerId", "type": "int32", "versions": "0+", "entityType": "brokerId",
       "about": "The ID of the requesting broker." },
@@ -38,7 +41,9 @@
         { "name": "PartitionEpoch", "type": "int32", "versions": "0+",
           "about": "The partition epoch at which the leader evaluated the partition." },
         { "name": "MetadataOffset", "type": "int64", "versions": "0+",
-          "about": "The metadata offset that the leader had applied when it evaluated the partition." }
+          "about": "The metadata offset that the leader had applied when it evaluated the partition." },
+        { "name": "LogEndOffset", "type": "int64", "versions": "0+", "default": "-1",
+          "about": "The log end offset of a sealed partition, or -1 when the request confirms that an unsealed partition is safe to remove." }
       ]}
     ]}
   ]

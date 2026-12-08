@@ -94,7 +94,7 @@
         { "name": "OfflineReplicas", "type": "[]int32", "versions": "5+", "ignorable": true, "entityType": "brokerId",
           "about": "The set of offline replicas of this partition." },
         { "name": "IsDraining", "type": "bool", "versions": "14+", "default": "false", "ignorable": true,
-          "about": "True if this partition is in the draining state and will be removed after the drain deadline. Draining partitions do not accept produce requests." }
+          "about": "True if this partition is draining and eligible for removal after its deadline and transaction safety checks. Draining partitions stop accepting produce requests when their write grace period ends." }
       ]},
       { "name": "TopicAuthorizedOperations", "type": "int32", "versions": "8+", "default": "-2147483648",
         "about": "32-bit bitfield to represent authorized operations for this topic." }

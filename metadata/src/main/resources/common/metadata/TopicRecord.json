@@ -17,18 +17,23 @@
   "apiKey": 2,
   "type": "metadata",
   "name": "TopicRecord",
-  "validVersions": "0",
+  // Version 1 adds RemovedPartitions.
+  "validVersions": "0-1",
   "flexibleVersions": "0+",
   "fields": [
     { "name": "Name", "type": "string", "versions": "0+", "entityType": "topicName",
       "about": "The topic name." },
     { "name": "TopicId", "type": "uuid", "versions": "0+",
       "about": "The unique ID of this topic." },
-    { "name": "PartitionIdHighWatermark", "type": "int32", "versions": "0+",
-      "taggedVersions": "0+", "tag": 0, "default": "0",
-      "about": "Highest allocated partition ID plus one. Snapshots preserve this after partition removal to identify removed partition IDs." },
-    { "name": "RecreationLeaderEpoch", "type": "int32", "versions": "0+",
-      "taggedVersions": "0+", "tag": 1, "default": "0",
-      "about": "The start leader epoch assigned to a recreated partition ID: one more than the highest leader epoch of any partition removed from this topic." }
+    { "name": "RemovedPartitions", "type": "[]RemovedPartition", "versions": "1+",
+      "taggedVersions": "1+", "tag": 0,
+      "about": "The partition IDs that were removed from this topic and have not been created again. Empty by default.", "fields": [
+      { "name": "PartitionId", "type": "int32", "versions": "1+",
+        "about": "The removed partition ID." },
+      { "name": "FinalOffset", "type": "int64", "versions": "1+",
+        "about": "The log end offset of the partition when it was removed. The ID starts at this offset when it is created again." },
+      { "name": "FinalLeaderEpoch", "type": "int32", "versions": "1+",
+        "about": "The leader epoch of the partition when it was removed. The ID starts at the next leader epoch when it is created again." }
+    ]}
   ]
 }

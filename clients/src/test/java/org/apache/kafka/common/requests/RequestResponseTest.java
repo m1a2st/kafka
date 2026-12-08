@@ -3365,9 +3365,13 @@ public class RequestResponseTest {
         topics.add(new DeletePartitionsTopic()
                 .setName("my_topic")
                 .setCount(2));
+        topics.add(new DeletePartitionsTopic()
+                .setName("my_compacted_topic")
+                .setCount(1)
+                .setAllowCompacted(true));
         DeletePartitionsRequestData data = new DeletePartitionsRequestData()
                 .setTimeoutMs(10000)
-                .setValidateOnly(false)
+                .setValidateOnly(true)
                 .setTopics(topics);
         return new DeletePartitionsRequest(data, version);
     }
@@ -3377,6 +3381,10 @@ public class RequestResponseTest {
         results.add(new DeletePartitionsTopicResult()
                 .setName("my_topic")
                 .setErrorCode(Errors.NONE.code()));
+        results.add(new DeletePartitionsTopicResult()
+                .setName("my_compacted_topic")
+                .setErrorCode(Errors.INVALID_REQUEST.code())
+                .setErrorMessage("The cleanup.policy of the topic contains compact."));
         DeletePartitionsResponseData data = new DeletePartitionsResponseData()
                 .setThrottleTimeMs(42)
                 .setResults(results);
@@ -3389,11 +3397,20 @@ public class RequestResponseTest {
                 .setBrokerEpoch(123L);
         data.topics().add(new ConfirmPartitionDrainRequestData.TopicData()
                 .setTopicId(Uuid.randomUuid())
-                .setPartitions(List.of(new ConfirmPartitionDrainRequestData.PartitionData()
+                .setPartitions(List.of(
+                    // A confirmation that a fenced partition is safe to remove.
+                    new ConfirmPartitionDrainRequestData.PartitionData()
                         .setPartitionIndex(2)
                         .setLeaderEpoch(3)
                         .setPartitionEpoch(4)
-                        .setMetadataOffset(100L))));
+                        .setMetadataOffset(100L),
+                    // The final offset of a sealed partition.
+                    new ConfirmPartitionDrainRequestData.PartitionData()
+                        .setPartitionIndex(3)
+                        .setLeaderEpoch(3)
+                        .setPartitionEpoch(5)
+                        .setMetadataOffset(101L)
+                        .setLogEndOffset(4096L))));
         return new ConfirmPartitionDrainRequest(data, version);
     }
 
@@ -3402,9 +3419,13 @@ public class RequestResponseTest {
                 .setThrottleTimeMs(42);
         data.topics().add(new ConfirmPartitionDrainResponseData.TopicData()
                 .setTopicId(Uuid.randomUuid())
-                .setPartitions(List.of(new ConfirmPartitionDrainResponseData.PartitionData()
+                .setPartitions(List.of(
+                    new ConfirmPartitionDrainResponseData.PartitionData()
                         .setPartitionIndex(2)
-                        .setErrorCode(Errors.NONE.code()))));
+                        .setErrorCode(Errors.NONE.code()),
+                    new ConfirmPartitionDrainResponseData.PartitionData()
+                        .setPartitionIndex(3)
+                        .setErrorCode(Errors.INVALID_UPDATE_VERSION.code()))));
         return new ConfirmPartitionDrainResponse(data);
     }
 

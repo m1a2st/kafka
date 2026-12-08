@@ -20,7 +20,7 @@ package kafka.server
 import kafka.network.{DataPlaneAcceptor, SocketServer}
 import kafka.utils.TestUtils
 import org.apache.kafka.common.acl.{AclBinding, AclBindingFilter}
-import org.apache.kafka.common.config.{ConfigException, SslConfigs}
+import org.apache.kafka.common.config.{ConfigException, SslConfigs, TopicConfig}
 import org.apache.kafka.common.internals.Plugin
 import org.apache.kafka.common.metrics.{JmxReporter, KafkaMetric, Metrics, MetricsReporter}
 import org.apache.kafka.common.network.ListenerName
@@ -31,13 +31,14 @@ import org.apache.kafka.network.{SocketServerConfigs, SocketServer => JSocketSer
 import org.apache.kafka.raft.{KRaftConfigs, QuorumConfig}
 import org.apache.kafka.server.DynamicThreadPool
 import org.apache.kafka.server.authorizer._
-import org.apache.kafka.server.config.{AbstractKafkaConfig, BrokerReconfigurable, DynamicRemoteLogConfig, ReplicationConfigs, ServerConfigs, ServerLogConfigs}
+import org.apache.kafka.server.common.DirectoryEventHandler
+import org.apache.kafka.server.config.{AbstractKafkaConfig, BrokerReconfigurable, DynamicConfig, DynamicLogConfig, DynamicRemoteLogConfig, ReplicationConfigs, ServerConfigs, ServerLogConfigs, DynamicBrokerConfig => JDynamicBrokerConfig}
 import org.apache.kafka.server.log.remote.storage.{RemoteLogManager, RemoteLogManagerConfig}
 import org.apache.kafka.server.metrics.{ClientTelemetryExporterPlugin, KafkaYammerMetrics, MetricConfigs}
 import org.apache.kafka.server.quota.QuotaFactory
 import org.apache.kafka.server.telemetry._
 import org.apache.kafka.server.util.KafkaScheduler
-import org.apache.kafka.storage.internals.log.{CleanerConfig, LogManager, ProducerStateManagerConfig}
+import org.apache.kafka.storage.internals.log.{CleanerConfig, LogConfig, LogManager, ProducerStateManagerConfig, UnifiedLog}
 import org.apache.kafka.test.MockMetricsReporter
 import org.junit.jupiter.api.Assertions._
 import org.junit.jupiter.api.Test
@@ -941,6 +942,173 @@ class DynamicBrokerConfigTest {
     props.put(ReplicationConfigs.FOLLOWER_FETCH_LAST_TIERED_OFFSET_ENABLE_CONFIG, "false")
     config.dynamicConfig.updateBrokerConfig(0, props)
     assertFalse(config.followerFetchLastTieredOffsetEnable)
+  }
+
+  private val partitionDrainDefaultConfigs = Seq(
+    ReplicationConfigs.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG,
+    ReplicationConfigs.PARTITION_DRAIN_TIMEOUT_MS_CONFIG)
+
+  @Test
+  def testPartitionDrainDefaultsAreClusterWideDynamicLogConfigs(): Unit = {
+    partitionDrainDefaultConfigs.foreach { name =>
+      assertTrue(DynamicLogConfig.RECONFIGURABLE_CONFIGS.contains(name), name)
+      assertTrue(JDynamicBrokerConfig.ALL_DYNAMIC_CONFIGS.contains(name), name)
+      assertTrue(DynamicConfig.Broker.names.contains(name), name)
+      assertFalse(DynamicConfig.Broker.nonDynamicProps.contains(name), name)
+      // Like the other topic defaults, they can be set for one node or as the default of the cluster.
+      assertEquals("cluster-wide", JDynamicBrokerConfig.dynamicConfigUpdateModes.get(name), name)
+    }
+  }
+
+  @Test
+  def testPartitionDrainDefaultsUpdatedDynamically(): Unit = {
+    val props = TestUtils.createBrokerConfig(0, port = 9092)
+    props.put(ReplicationConfigs.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG, "1000")
+    props.put(ReplicationConfigs.PARTITION_DRAIN_TIMEOUT_MS_CONFIG, "2000")
+    val config = KafkaConfig.fromProps(props)
+    config.dynamicConfig.initialize(None)
+    assertEquals(1000L, config.partitionDrainWriteGraceMs)
+    assertEquals(2000L, config.partitionDrainTimeoutMs)
+
+    // The dynamic cluster-wide default takes precedence over the static configuration.
+    val clusterDefaults = new Properties
+    clusterDefaults.put(ReplicationConfigs.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG, "3000")
+    clusterDefaults.put(ReplicationConfigs.PARTITION_DRAIN_TIMEOUT_MS_CONFIG, "4000")
+    config.dynamicConfig.validate(clusterDefaults, perBrokerConfig = false)
+    config.dynamicConfig.updateDefaultConfig(clusterDefaults)
+    assertEquals(3000L, config.partitionDrainWriteGraceMs)
+    assertEquals(4000L, config.partitionDrainTimeoutMs)
+
+    // The dynamic setting of the node takes precedence over the cluster-wide default, for each config by itself.
+    val nodeConfigs = new Properties
+    nodeConfigs.put(ReplicationConfigs.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG, "0")
+    config.dynamicConfig.validate(nodeConfigs, perBrokerConfig = true)
+    config.dynamicConfig.updateBrokerConfig(0, nodeConfigs)
+    assertEquals(0L, config.partitionDrainWriteGraceMs)
+    assertEquals(4000L, config.partitionDrainTimeoutMs)
+    assertEquals(0L, config.extractLogConfigMap.get(TopicConfig.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG))
+    assertEquals(4000L, config.extractLogConfigMap.get(TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_CONFIG))
+
+    // Removing a dynamic setting falls back to the next level.
+    config.dynamicConfig.updateBrokerConfig(0, new Properties)
+    assertEquals(3000L, config.partitionDrainWriteGraceMs)
+    assertEquals(4000L, config.partitionDrainTimeoutMs)
+    config.dynamicConfig.updateDefaultConfig(new Properties)
+    assertEquals(1000L, config.partitionDrainWriteGraceMs)
+    assertEquals(2000L, config.partitionDrainTimeoutMs)
+    assertEquals(1000L, config.extractLogConfigMap.get(TopicConfig.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG))
+    assertEquals(2000L, config.extractLogConfigMap.get(TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_CONFIG))
+  }
+
+  @Test
+  def testPartitionDrainDefaultsFallBackToBuiltInDefaults(): Unit = {
+    val config = KafkaConfig.fromProps(TestUtils.createBrokerConfig(0, port = 9092))
+    config.dynamicConfig.initialize(None)
+
+    val clusterDefaults = new Properties
+    clusterDefaults.put(ReplicationConfigs.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG, "1")
+    clusterDefaults.put(ReplicationConfigs.PARTITION_DRAIN_TIMEOUT_MS_CONFIG, Long.MaxValue.toString)
+    config.dynamicConfig.updateDefaultConfig(clusterDefaults)
+    assertEquals(1L, config.partitionDrainWriteGraceMs)
+    assertEquals(Long.MaxValue, config.partitionDrainTimeoutMs)
+
+    config.dynamicConfig.updateDefaultConfig(new Properties)
+    assertEquals(TopicConfig.PARTITION_DRAIN_WRITE_GRACE_MS_DEFAULT, config.partitionDrainWriteGraceMs)
+    assertEquals(TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_DEFAULT, config.partitionDrainTimeoutMs)
+  }
+
+  @Test
+  def testPartitionDrainDefaultsRejectInvalidDynamicValues(): Unit = {
+    val origProps = TestUtils.createBrokerConfig(0, port = 9092)
+    origProps.put(ReplicationConfigs.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG, "1000")
+    origProps.put(ReplicationConfigs.PARTITION_DRAIN_TIMEOUT_MS_CONFIG, "2000")
+    val config = KafkaConfig.fromProps(origProps)
+    config.dynamicConfig.initialize(None)
+
+    for (name <- partitionDrainDefaultConfigs; value <- Seq("-1", "not_a_number")) {
+      val props = new Properties
+      props.put(name, value)
+      assertThrows(classOf[ConfigException], () => config.dynamicConfig.validate(props, perBrokerConfig = true),
+        s"$name=$value as the config of the node")
+      assertThrows(classOf[ConfigException], () => config.dynamicConfig.validate(props, perBrokerConfig = false),
+        s"$name=$value as the default of the cluster")
+
+      // An invalid value that is stored anyway is ignored when the configs are applied.
+      config.dynamicConfig.updateBrokerConfig(0, props)
+      config.dynamicConfig.updateDefaultConfig(props)
+      assertEquals(1000L, config.partitionDrainWriteGraceMs)
+      assertEquals(2000L, config.partitionDrainTimeoutMs)
+    }
+  }
+
+  @Test
+  def testPartitionDrainCheckIntervalIsNotDynamic(): Unit = {
+    val name = ReplicationConfigs.PARTITION_DRAIN_CHECK_INTERVAL_MS_CONFIG
+    assertTrue(DynamicConfig.Broker.nonDynamicProps.contains(name))
+    assertFalse(DynamicConfig.Broker.names.contains(name))
+    assertFalse(JDynamicBrokerConfig.ALL_DYNAMIC_CONFIGS.contains(name))
+    assertFalse(DynamicLogConfig.RECONFIGURABLE_CONFIGS.contains(name))
+    assertFalse(JDynamicBrokerConfig.dynamicConfigUpdateModes.containsKey(name))
+
+    val origProps = TestUtils.createBrokerConfig(0, port = 9092)
+    origProps.put(name, "7000")
+    val config = KafkaConfig.fromProps(origProps)
+    config.dynamicConfig.initialize(None)
+
+    val props = new Properties
+    props.put(name, "5")
+    assertThrows(classOf[ConfigException], () => config.dynamicConfig.validate(props, perBrokerConfig = true))
+    assertThrows(classOf[ConfigException], () => config.dynamicConfig.validate(props, perBrokerConfig = false))
+
+    // The controllers read the interval when they start: a stored dynamic value has no effect.
+    config.dynamicConfig.updateBrokerConfig(0, props)
+    assertEquals(7000L, config.partitionDrainCheckIntervalMs)
+    config.dynamicConfig.updateDefaultConfig(props)
+    assertEquals(7000L, config.partitionDrainCheckIntervalMs)
+  }
+
+  @Test
+  def testPartitionDrainCheckIntervalDoesNotInvalidateDynamicDrainDefaults(): Unit = {
+    val config = KafkaConfig.fromProps(TestUtils.createBrokerConfig(0, port = 9092))
+    config.dynamicConfig.initialize(None)
+
+    // The valid dynamic configs of an update are applied and the one that is not dynamic is ignored.
+    val props = new Properties
+    props.put(ReplicationConfigs.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG, "11")
+    props.put(ReplicationConfigs.PARTITION_DRAIN_TIMEOUT_MS_CONFIG, "12")
+    props.put(ReplicationConfigs.PARTITION_DRAIN_CHECK_INTERVAL_MS_CONFIG, "13")
+    config.dynamicConfig.updateDefaultConfig(props)
+
+    assertEquals(11L, config.partitionDrainWriteGraceMs)
+    assertEquals(12L, config.partitionDrainTimeoutMs)
+    assertEquals(ReplicationConfigs.PARTITION_DRAIN_CHECK_INTERVAL_MS_DEFAULT, config.partitionDrainCheckIntervalMs)
+  }
+
+  @Test
+  def testPartitionDrainDefaultsReachTheLogManagerOnDynamicUpdate(): Unit = {
+    val config = KafkaConfig.fromProps(TestUtils.createBrokerConfig(0, port = 9092))
+    config.dynamicConfig.initialize(None)
+    val logManager: LogManager = mock(classOf[LogManager])
+    when(logManager.allLogs()).thenReturn(util.Set.of[UnifiedLog]())
+    config.dynamicConfig.addBrokerReconfigurable(new DynamicLogConfig(logManager, DirectoryEventHandler.NOOP))
+
+    val clusterDefaults = new Properties
+    clusterDefaults.put(ReplicationConfigs.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG, "21")
+    clusterDefaults.put(ReplicationConfigs.PARTITION_DRAIN_TIMEOUT_MS_CONFIG, "22")
+    config.dynamicConfig.updateDefaultConfig(clusterDefaults)
+
+    val nodeConfigs = new Properties
+    nodeConfigs.put(ReplicationConfigs.PARTITION_DRAIN_TIMEOUT_MS_CONFIG, "23")
+    config.dynamicConfig.updateBrokerConfig(0, nodeConfigs)
+
+    val defaultLogConfig: ArgumentCaptor[LogConfig] = ArgumentCaptor.forClass(classOf[LogConfig])
+    verify(logManager, times(2)).reconfigureDefaultLogConfig(defaultLogConfig.capture())
+    val afterClusterDefaults = defaultLogConfig.getAllValues.get(0)
+    assertEquals(21L, afterClusterDefaults.getLong(TopicConfig.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG))
+    assertEquals(22L, afterClusterDefaults.getLong(TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_CONFIG))
+    val afterNodeConfigs = defaultLogConfig.getAllValues.get(1)
+    assertEquals(21L, afterNodeConfigs.getLong(TopicConfig.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG))
+    assertEquals(23L, afterNodeConfigs.getLong(TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_CONFIG))
   }
 
   @Test

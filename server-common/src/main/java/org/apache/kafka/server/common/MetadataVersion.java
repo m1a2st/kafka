@@ -323,8 +323,14 @@ public enum MetadataVersion {
         }
     }
 
+    public short topicRecordVersion() {
+        return isDeletePartitionsSupported() ? (short) 1 : (short) 0;
+    }
+
     public short partitionRecordVersion() {
-        if (isElrSupported()) {
+        if (isDeletePartitionsSupported()) {
+            return (short) 3;
+        } else if (isElrSupported()) {
             return (short) 2;
         } else if (isDirectoryAssignmentSupported()) {
             return (short) 1;

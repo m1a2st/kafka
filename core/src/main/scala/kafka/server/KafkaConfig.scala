@@ -195,7 +195,6 @@ class KafkaConfig private(doLog: Boolean, val props: util.Map[_, _], enforceProv
     }
   }
 
-  val partitionDrainConfirmationIntervalMs = getLong(ReplicationConfigs.PARTITION_DRAIN_CONFIRMATION_INTERVAL_MS_CONFIG)
 
   override def addReconfigurable(reconfigurable: Reconfigurable): Unit = {
     dynamicConfig.addReconfigurable(reconfigurable)

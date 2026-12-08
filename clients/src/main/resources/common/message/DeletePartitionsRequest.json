@@ -20,18 +20,21 @@
   "name": "DeletePartitionsRequest",
   "validVersions": "0",
   "flexibleVersions": "0+",
+  "headerVersions": {
+    "0+": "2"
+  },
   "fields": [
     { "name": "Topics", "type": "[]DeletePartitionsTopic", "versions": "0+",
       "about": "Each topic from which we want to delete partitions.", "fields": [
       { "name": "Name", "type": "string", "versions": "0+", "mapKey": true, "entityType": "topicName",
         "about": "The topic name." },
       { "name": "Count", "type": "int32", "versions": "0+",
-        "about": "The new (reduced) partition count for the topic." },
-      { "name": "Force", "type": "bool", "versions": "0+", "taggedVersions": "0+", "tag": 0, "default": "false",
-        "about": "If true, remove draining partitions after the deadline even when transactions are pending." }
+        "about": "The number of active partitions that the topic keeps. Retained partition IDs greater than or equal to Count are deleted." },
+      { "name": "AllowCompacted", "type": "bool", "versions": "0+", "default": "false",
+        "about": "If true, allow deleting partitions of a topic whose cleanup.policy contains compact. The latest value of every key stored in the removed partitions is lost." }
     ]},
     { "name": "TimeoutMs", "type": "int32", "versions": "0+",
-      "about": "The time in ms to wait for the partition deletion to be started." },
+      "about": "The time in ms to wait for controller acceptance, separately from the write grace period and the drain interval." },
     { "name": "ValidateOnly", "type": "bool", "versions": "0+",
       "about": "If true, then validate the request, but don't actually delete any partitions." }
   ]

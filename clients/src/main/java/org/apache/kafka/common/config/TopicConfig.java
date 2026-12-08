@@ -304,11 +304,19 @@ public class TopicConfig {
         "attempts to use this topic as a DLQ will be rejected.";
 
     public static final String PARTITION_DRAIN_TIMEOUT_MS_CONFIG = "partition.drain.timeout.ms";
-    public static final String PARTITION_DRAIN_TIMEOUT_MS_DOC = "The time in milliseconds to wait " +
-        "after marking tail partitions as draining before they become eligible for removal. " +
-        "Consumers can continue to read while new application writes are rejected. " +
-        "Removal waits for pending transactions and their completion markers unless force is explicitly enabled. " +
-        "Transaction markers retain their normal acknowledgement and min.insync.replicas requirements. " +
-        "A value of 0 skips the consumer grace period but does not bypass transaction safety.";
     public static final long PARTITION_DRAIN_TIMEOUT_MS_DEFAULT = 3600000L;
+    public static final String PARTITION_DRAIN_TIMEOUT_MS_DOC = "The time in milliseconds to wait " +
+        "after the writes of draining tail partitions are fenced before they become eligible for removal. " +
+        "Consumers can continue to read while new application writes are rejected. " +
+        "Removal waits for pending transactions and their completion markers. " +
+        "Transaction markers retain their normal acknowledgement and min.insync.replicas requirements. " +
+        "A value of 0 removes the wait but does not bypass transaction safety.";
+
+    public static final String PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG = "partition.drain.write.grace.ms";
+    public static final long PARTITION_DRAIN_WRITE_GRACE_MS_DEFAULT = 600000L;
+    public static final String PARTITION_DRAIN_WRITE_GRACE_MS_DOC = "The time in milliseconds during which tail " +
+        "partitions that have been marked as draining still accept writes. Metadata reports them as draining during " +
+        "this time, so that producers stop selecting them before writes are rejected. " +
+        "It should be longer than the metadata.max.age.ms of the producers that write to the topic. " +
+        "A value of 0 rejects writes as soon as the drain is accepted.";
 }

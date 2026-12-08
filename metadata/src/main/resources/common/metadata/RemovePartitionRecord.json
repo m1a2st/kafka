@@ -14,7 +14,7 @@
 // limitations under the License.
 
 {
-  "apiKey": 30,
+  "apiKey": 31,
   "type": "metadata",
   "name": "RemovePartitionRecord",
   "validVersions": "0",
@@ -23,6 +23,8 @@
     { "name": "TopicId", "type": "uuid", "versions": "0+",
       "about": "The topic ID of the partition being removed." },
     { "name": "PartitionId", "type": "int32", "versions": "0+",
-      "about": "The partition ID being permanently removed." }
+      "about": "The partition ID to permanently remove. After replay, this partition no longer exists in any metadata image." },
+    { "name": "FinalOffset", "type": "int64", "versions": "0+",
+      "about": "The log end offset of the removed partition. The partition ID starts at this offset when it is created again." }
   ]
 }

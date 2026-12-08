@@ -25,7 +25,7 @@ import java.util.{Arrays, Collections, Properties}
 import kafka.utils.TestUtils.assertBadConfigContainingMessage
 import kafka.utils.TestUtils
 import org.apache.kafka.common.{Endpoint, Node}
-import org.apache.kafka.common.config.{AbstractConfig, ConfigException, SaslConfigs, SecurityConfig, SslConfigs, TopicConfig}
+import org.apache.kafka.common.config.{AbstractConfig, ConfigDef, ConfigException, SaslConfigs, SecurityConfig, SslConfigs, TopicConfig}
 import org.apache.kafka.common.config.provider.FileConfigProvider
 import org.apache.kafka.common.metrics.Sensor
 import org.apache.kafka.common.network.ListenerName
@@ -44,7 +44,7 @@ import org.apache.kafka.raft.{KRaftConfigs, MetadataLogConfig, QuorumConfig}
 import org.apache.kafka.server.config.{AbstractKafkaConfig, DelegationTokenManagerConfigs, QuotaConfig, ReplicationConfigs, ServerConfigs, ServerLogConfigs, ServerTopicConfigSynonyms}
 import org.apache.kafka.server.log.remote.storage.RemoteLogManagerConfig
 import org.apache.kafka.server.metrics.MetricConfigs
-import org.apache.kafka.storage.internals.log.CleanerConfig
+import org.apache.kafka.storage.internals.log.{CleanerConfig, LogConfig}
 import org.apache.logging.log4j.Level
 import org.junit.jupiter.api.Assertions._
 import org.junit.jupiter.api.Test
@@ -771,6 +771,174 @@ class KafkaConfigTest {
   }
 
   @Test
+  def testPartitionDrainConfigNames(): Unit = {
+    assertEquals("partition.drain.write.grace.ms", ReplicationConfigs.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG)
+    assertEquals("partition.drain.timeout.ms", ReplicationConfigs.PARTITION_DRAIN_TIMEOUT_MS_CONFIG)
+    assertEquals("partition.drain.check.interval.ms", ReplicationConfigs.PARTITION_DRAIN_CHECK_INTERVAL_MS_CONFIG)
+    // The broker-level defaults have the names of the topic configurations that they are the defaults of.
+    assertEquals(TopicConfig.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG, ReplicationConfigs.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG)
+    assertEquals(TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_CONFIG, ReplicationConfigs.PARTITION_DRAIN_TIMEOUT_MS_CONFIG)
+
+    val names = KafkaConfig.configNames
+    assertTrue(names.contains(ReplicationConfigs.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG))
+    assertTrue(names.contains(ReplicationConfigs.PARTITION_DRAIN_TIMEOUT_MS_CONFIG))
+    assertTrue(names.contains(ReplicationConfigs.PARTITION_DRAIN_CHECK_INTERVAL_MS_CONFIG))
+    // The interval at which a broker evaluates the draining partitions that it leads is fixed.
+    assertFalse(names.contains("partition.drain.confirmation.interval.ms"))
+    assertFalse(names.exists(name => name.startsWith("partition.drain.") && !Set(
+      ReplicationConfigs.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG,
+      ReplicationConfigs.PARTITION_DRAIN_TIMEOUT_MS_CONFIG,
+      ReplicationConfigs.PARTITION_DRAIN_CHECK_INTERVAL_MS_CONFIG).contains(name)))
+  }
+
+  @Test
+  def testPartitionDrainConfigDefinitions(): Unit = {
+    val keys = KafkaConfig.configDef.configKeys
+
+    val writeGrace = keys.get(ReplicationConfigs.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG)
+    assertEquals(ConfigDef.Type.LONG, writeGrace.`type`)
+    assertEquals(ConfigDef.Importance.MEDIUM, writeGrace.importance)
+    assertEquals(600000L, writeGrace.defaultValue)
+
+    val timeout = keys.get(ReplicationConfigs.PARTITION_DRAIN_TIMEOUT_MS_CONFIG)
+    assertEquals(ConfigDef.Type.LONG, timeout.`type`)
+    assertEquals(ConfigDef.Importance.MEDIUM, timeout.importance)
+    assertEquals(3600000L, timeout.defaultValue)
+
+    val checkInterval = keys.get(ReplicationConfigs.PARTITION_DRAIN_CHECK_INTERVAL_MS_CONFIG)
+    assertEquals(ConfigDef.Type.LONG, checkInterval.`type`)
+    assertEquals(ConfigDef.Importance.LOW, checkInterval.importance)
+    assertEquals(30000L, checkInterval.defaultValue)
+  }
+
+  @Test
+  def testPartitionDrainConfigDefaults(): Unit = {
+    val config = KafkaConfig.fromProps(TestUtils.createBrokerConfig(0, port = 8181))
+
+    assertEquals(600000L, config.partitionDrainWriteGraceMs)
+    assertEquals(3600000L, config.partitionDrainTimeoutMs)
+    assertEquals(30000L, config.partitionDrainCheckIntervalMs)
+    assertEquals(TopicConfig.PARTITION_DRAIN_WRITE_GRACE_MS_DEFAULT, config.partitionDrainWriteGraceMs)
+    assertEquals(TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_DEFAULT, config.partitionDrainTimeoutMs)
+    assertEquals(ReplicationConfigs.PARTITION_DRAIN_CHECK_INTERVAL_MS_DEFAULT, config.partitionDrainCheckIntervalMs)
+  }
+
+  @Test
+  def testPartitionDrainConfigsProvided(): Unit = {
+    val props = TestUtils.createBrokerConfig(0, port = 8181)
+    props.setProperty(ReplicationConfigs.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG, "1234")
+    props.setProperty(ReplicationConfigs.PARTITION_DRAIN_TIMEOUT_MS_CONFIG, "5678")
+    props.setProperty(ReplicationConfigs.PARTITION_DRAIN_CHECK_INTERVAL_MS_CONFIG, "90")
+    val config = KafkaConfig.fromProps(props)
+
+    assertEquals(1234L, config.partitionDrainWriteGraceMs)
+    assertEquals(5678L, config.partitionDrainTimeoutMs)
+    assertEquals(90L, config.partitionDrainCheckIntervalMs)
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = Array("partition.drain.write.grace.ms", "partition.drain.timeout.ms"))
+  def testPartitionDrainIntervalBounds(name: String): Unit = {
+    def valueOf(config: KafkaConfig): Long =
+      if (name == ReplicationConfigs.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG) config.partitionDrainWriteGraceMs
+      else config.partitionDrainTimeoutMs
+
+    // Zero is valid for both: no write grace period, or no wait between the write fence and the removal.
+    Seq(0L, 1L, Int.MaxValue.toLong + 1, Long.MaxValue).foreach { value =>
+      val props = TestUtils.createBrokerConfig(0, port = 8181)
+      props.setProperty(name, value.toString)
+      assertEquals(value, valueOf(KafkaConfig.fromProps(props)))
+    }
+    Seq("-1", Long.MinValue.toString, "not_a_number", "1.5", "").foreach { value =>
+      val props = TestUtils.createBrokerConfig(0, port = 8181)
+      props.setProperty(name, value)
+      val buildConfig: Executable = () => KafkaConfig.fromProps(props)
+      assertThrows(classOf[ConfigException], buildConfig, s"Expected $name=$value to be rejected")
+    }
+  }
+
+  @Test
+  def testPartitionDrainCheckIntervalBounds(): Unit = {
+    Seq(1L, 2L, 30000L, Long.MaxValue).foreach { value =>
+      val props = TestUtils.createBrokerConfig(0, port = 8181)
+      props.setProperty(ReplicationConfigs.PARTITION_DRAIN_CHECK_INTERVAL_MS_CONFIG, value.toString)
+      assertEquals(value, KafkaConfig.fromProps(props).partitionDrainCheckIntervalMs)
+    }
+    Seq("0", "-1", "not_a_number", "0.5", "").foreach { value =>
+      val props = TestUtils.createBrokerConfig(0, port = 8181)
+      props.setProperty(ReplicationConfigs.PARTITION_DRAIN_CHECK_INTERVAL_MS_CONFIG, value)
+      val buildConfig: Executable = () => KafkaConfig.fromProps(props)
+      assertThrows(classOf[ConfigException], buildConfig,
+        s"Expected ${ReplicationConfigs.PARTITION_DRAIN_CHECK_INTERVAL_MS_CONFIG}=$value to be rejected")
+    }
+  }
+
+  @Test
+  def testPartitionDrainConfigsOfControllerAndCombinedNodes(): Unit = {
+    // The controller resolves the intervals and runs the periodic check, so its configuration must accept them.
+    Seq("controller", "broker,controller").foreach { roles =>
+      val props = new Properties()
+      props.setProperty(KRaftConfigs.PROCESS_ROLES_CONFIG, roles)
+      props.setProperty(KRaftConfigs.NODE_ID_CONFIG, "1")
+      props.setProperty(KRaftConfigs.CONTROLLER_LISTENER_NAMES_CONFIG, "CONTROLLER")
+      props.setProperty(QuorumConfig.QUORUM_VOTERS_CONFIG, "1@localhost:9093")
+      if (roles.contains("broker")) {
+        props.setProperty(SocketServerConfigs.LISTENERS_CONFIG, "PLAINTEXT://localhost:9092,CONTROLLER://localhost:9093")
+        props.setProperty(SocketServerConfigs.LISTENER_SECURITY_PROTOCOL_MAP_CONFIG, "PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT")
+      } else {
+        props.setProperty(SocketServerConfigs.LISTENERS_CONFIG, "CONTROLLER://localhost:9093")
+      }
+      props.setProperty(ReplicationConfigs.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG, "0")
+      props.setProperty(ReplicationConfigs.PARTITION_DRAIN_TIMEOUT_MS_CONFIG, "0")
+      props.setProperty(ReplicationConfigs.PARTITION_DRAIN_CHECK_INTERVAL_MS_CONFIG, "1")
+      val config = KafkaConfig.fromProps(props)
+
+      assertEquals(0L, config.partitionDrainWriteGraceMs, roles)
+      assertEquals(0L, config.partitionDrainTimeoutMs, roles)
+      assertEquals(1L, config.partitionDrainCheckIntervalMs, roles)
+    }
+  }
+
+  @Test
+  def testPartitionDrainDefaultsFlowIntoLogConfig(): Unit = {
+    val defaults = KafkaConfig.fromProps(TestUtils.createBrokerConfig(0, port = 8181)).extractLogConfigMap
+    assertEquals(600000L, defaults.get(TopicConfig.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG))
+    assertEquals(3600000L, defaults.get(TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_CONFIG))
+
+    val props = TestUtils.createBrokerConfig(0, port = 8181)
+    props.setProperty(ReplicationConfigs.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG, "0")
+    props.setProperty(ReplicationConfigs.PARTITION_DRAIN_TIMEOUT_MS_CONFIG, "7200000")
+    // The interval of the controller's check is not a topic configuration.
+    props.setProperty(ReplicationConfigs.PARTITION_DRAIN_CHECK_INTERVAL_MS_CONFIG, "5")
+    val logConfigMap = KafkaConfig.fromProps(props).extractLogConfigMap
+    assertEquals(0L, logConfigMap.get(TopicConfig.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG))
+    assertEquals(7200000L, logConfigMap.get(TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_CONFIG))
+    assertFalse(logConfigMap.containsKey(ReplicationConfigs.PARTITION_DRAIN_CHECK_INTERVAL_MS_CONFIG))
+
+    val logConfig = new LogConfig(logConfigMap)
+    assertEquals(0L, logConfig.getLong(TopicConfig.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG))
+    assertEquals(7200000L, logConfig.getLong(TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_CONFIG))
+
+    // A topic that sets one of the configurations keeps the broker-level default of the other.
+    val topicOverrides = new Properties()
+    topicOverrides.setProperty(TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_CONFIG, "1")
+    val topicConfig = LogConfig.fromProps(logConfigMap, topicOverrides)
+    assertEquals(0L, topicConfig.getLong(TopicConfig.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG))
+    assertEquals(1L, topicConfig.getLong(TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_CONFIG))
+  }
+
+  @Test
+  def testPartitionDrainTopicConfigSynonyms(): Unit = {
+    val synonyms = ServerTopicConfigSynonyms.TOPIC_CONFIG_SYNONYMS
+    assertEquals(ReplicationConfigs.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG,
+      synonyms.get(TopicConfig.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG))
+    assertEquals(ReplicationConfigs.PARTITION_DRAIN_TIMEOUT_MS_CONFIG,
+      synonyms.get(TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_CONFIG))
+    assertFalse(synonyms.containsKey(ReplicationConfigs.PARTITION_DRAIN_CHECK_INTERVAL_MS_CONFIG))
+    assertFalse(synonyms.containsValue(ReplicationConfigs.PARTITION_DRAIN_CHECK_INTERVAL_MS_CONFIG))
+  }
+
+  @Test
   def testLogRollTimeMsProvided(): Unit = {
     val props = TestUtils.createBrokerConfig(0, port = 8181)
     props.setProperty(ServerLogConfigs.LOG_ROLL_TIME_MILLIS_CONFIG, "1800000")
@@ -972,7 +1140,9 @@ class KafkaConfigTest {
         case ReplicationConfigs.MIRROR_ADMIN_LISTENER_NAME_CONFIG => // ignore string
         case ReplicationConfigs.NUM_REPLICA_FETCHERS_CONFIG => assertPropertyInvalid(baseProperties, name, "not_a_number", "0", "-1")
         case ReplicationConfigs.REPLICA_HIGH_WATERMARK_CHECKPOINT_INTERVAL_MS_CONFIG => assertPropertyInvalid(baseProperties, name, "not_a_number")
-        case ReplicationConfigs.PARTITION_DRAIN_CONFIRMATION_INTERVAL_MS_CONFIG => assertPropertyInvalid(baseProperties, name, "not_a_number", "0", "-1")
+        case ReplicationConfigs.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG => assertPropertyInvalid(baseProperties, name, "not_a_number", "-1")
+        case ReplicationConfigs.PARTITION_DRAIN_TIMEOUT_MS_CONFIG => assertPropertyInvalid(baseProperties, name, "not_a_number", "-1")
+        case ReplicationConfigs.PARTITION_DRAIN_CHECK_INTERVAL_MS_CONFIG => assertPropertyInvalid(baseProperties, name, "not_a_number", "0", "-1")
         case ReplicationConfigs.FETCH_PURGATORY_PURGE_INTERVAL_REQUESTS_CONFIG => assertPropertyInvalid(baseProperties, name, "not_a_number")
         case ReplicationConfigs.PRODUCER_PURGATORY_PURGE_INTERVAL_REQUESTS_CONFIG => assertPropertyInvalid(baseProperties, name, "not_a_number")
         case ReplicationConfigs.DELETE_RECORDS_PURGATORY_PURGE_INTERVAL_REQUESTS_CONFIG => assertPropertyInvalid(baseProperties, name, "not_a_number")
@@ -1317,6 +1487,10 @@ class KafkaConfigTest {
           assertDynamic(kafkaConfigProp, 10017L, () => config.remoteLogManagerConfig.logRemoteCopyLagMs)
         case TopicConfig.REMOTE_COPY_LAG_BYTES_CONFIG =>
           assertDynamic(kafkaConfigProp, 10018L, () => config.remoteLogManagerConfig.logRemoteCopyLagBytes)
+        case TopicConfig.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG =>
+          assertDynamic(kafkaConfigProp, 10019L, () => config.partitionDrainWriteGraceMs)
+        case TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_CONFIG =>
+          assertDynamic(kafkaConfigProp, 10020L, () => config.partitionDrainTimeoutMs)
         // not dynamically updatable
         case QuotaConfig.FOLLOWER_REPLICATION_THROTTLED_REPLICAS_CONFIG =>
         // topic only config

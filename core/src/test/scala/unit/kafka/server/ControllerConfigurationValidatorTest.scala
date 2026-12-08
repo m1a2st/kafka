@@ -18,13 +18,13 @@
 package kafka.server
 
 import kafka.utils.TestUtils
-import org.apache.kafka.common.config.ConfigResource
+import org.apache.kafka.common.config.{ConfigException, ConfigResource}
 import org.apache.kafka.common.config.ConfigResource.Type.{BROKER, BROKER_LOGGER, CLIENT_METRICS, GROUP, TOPIC}
-import org.apache.kafka.common.config.TopicConfig.{REMOTE_LOG_STORAGE_ENABLE_CONFIG, SEGMENT_BYTES_CONFIG, SEGMENT_JITTER_MS_CONFIG, SEGMENT_MS_CONFIG}
+import org.apache.kafka.common.config.TopicConfig.{PARTITION_DRAIN_TIMEOUT_MS_CONFIG, PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG, REMOTE_LOG_STORAGE_ENABLE_CONFIG, SEGMENT_BYTES_CONFIG, SEGMENT_JITTER_MS_CONFIG, SEGMENT_MS_CONFIG}
 import org.apache.kafka.common.errors.{InvalidConfigurationException, InvalidRequestException, InvalidTopicException}
 import org.apache.kafka.coordinator.group.GroupConfig
 import org.apache.kafka.server.metrics.ClientMetricsConfigs
-import org.junit.jupiter.api.Assertions.{assertEquals, assertThrows}
+import org.junit.jupiter.api.Assertions.{assertEquals, assertThrows, assertTrue}
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.ValueSource
@@ -86,6 +86,54 @@ class ControllerConfigurationValidatorTest {
     assertEquals("Unknown topic config name: foobar",
       assertThrows(classOf[InvalidConfigurationException], () => validator.validate(
         new ConfigResource(TOPIC, "foo"), config, emptyMap())). getMessage)
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = Array(PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG, PARTITION_DRAIN_TIMEOUT_MS_CONFIG))
+  def testValidPartitionDrainTopicConfig(name: String): Unit = {
+    // Zero is valid for both: no write grace period, or no wait between the write fence and the removal.
+    Seq("0", "1", "600000", Long.MaxValue.toString).foreach { value =>
+      validator.validate(new ConfigResource(TOPIC, "foo"), util.Map.of(name, value), emptyMap())
+      // Changing a value that the topic already sets is valid as well.
+      validator.validate(new ConfigResource(TOPIC, "foo"), util.Map.of(name, value), util.Map.of(name, "5"))
+    }
+  }
+
+  @Test
+  def testValidPartitionDrainTopicConfigsTogether(): Unit = {
+    // The two intervals are consecutive, so no combination of them is invalid.
+    Seq(("0", "0"), ("0", Long.MaxValue.toString), (Long.MaxValue.toString, "0"),
+      (Long.MaxValue.toString, Long.MaxValue.toString), ("3600000", "600000")).foreach { case (writeGrace, timeout) =>
+      validator.validate(new ConfigResource(TOPIC, "foo"), util.Map.of(
+        PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG, writeGrace, PARTITION_DRAIN_TIMEOUT_MS_CONFIG, timeout), emptyMap())
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = Array(PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG, PARTITION_DRAIN_TIMEOUT_MS_CONFIG))
+  def testInvalidPartitionDrainTopicConfig(name: String): Unit = {
+    Seq("-1", Long.MinValue.toString, "not_a_number", "1.5", "").foreach { value =>
+      val exception = assertThrows(classOf[ConfigException], () => validator.validate(
+        new ConfigResource(TOPIC, "foo"), util.Map.of(name, value), emptyMap()))
+      assertTrue(exception.getMessage.contains(name), exception.getMessage)
+    }
+  }
+
+  @Test
+  def testNullPartitionDrainTopicConfigValue(): Unit = {
+    val config = new util.TreeMap[String, String]()
+    config.put(PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG, null)
+    config.put(PARTITION_DRAIN_TIMEOUT_MS_CONFIG, "0")
+    assertEquals("Null value not supported for topic configs: partition.drain.write.grace.ms",
+      assertThrows(classOf[InvalidConfigurationException], () => validator.validate(
+        new ConfigResource(TOPIC, "foo"), config, emptyMap())).getMessage)
+  }
+
+  @Test
+  def testControllerCheckIntervalIsNotATopicConfig(): Unit = {
+    assertEquals("Unknown topic config name: partition.drain.check.interval.ms",
+      assertThrows(classOf[InvalidConfigurationException], () => validator.validate(
+        new ConfigResource(TOPIC, "foo"), util.Map.of("partition.drain.check.interval.ms", "1000"), emptyMap())).getMessage)
   }
 
   @ParameterizedTest(name = "testDisablingRemoteStorageTopicConfig with wasRemoteStorageEnabled: {0}")

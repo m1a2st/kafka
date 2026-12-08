@@ -104,12 +104,20 @@ public class ReplicationConfigs {
     public static final long REPLICA_HIGH_WATERMARK_CHECKPOINT_INTERVAL_MS_DEFAULT = 5000L;
     public static final String REPLICA_HIGH_WATERMARK_CHECKPOINT_INTERVAL_MS_DOC = "The frequency with which the high watermark is saved out to disk";
 
-    public static final String PARTITION_DRAIN_CONFIRMATION_INTERVAL_MS_CONFIG = "partition.drain.confirmation.interval.ms";
-    public static final long PARTITION_DRAIN_CONFIRMATION_INTERVAL_MS_DEFAULT = 2000L;
-    public static final String PARTITION_DRAIN_CONFIRMATION_INTERVAL_MS_DOC = "The interval in milliseconds at which a broker " +
-            "evaluates the draining partitions that it leads and that the controller has not yet recorded as safe to remove, " +
-            "and confirms the safe ones to the controller. Partitions that are already confirmed, or whose removal is forced, " +
-            "are not evaluated. A larger value delays the removal of a partition that becomes safe only after its drain deadline.";
+    public static final String PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG = ServerTopicConfigSynonyms.serverSynonym(TopicConfig.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG);
+    public static final String PARTITION_DRAIN_WRITE_GRACE_MS_DOC = "The default write grace period of partition deletion for topics " +
+            "that do not set <code>" + TopicConfig.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG + "</code>. " + TopicConfig.PARTITION_DRAIN_WRITE_GRACE_MS_DOC;
+
+    public static final String PARTITION_DRAIN_TIMEOUT_MS_CONFIG = ServerTopicConfigSynonyms.serverSynonym(TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_CONFIG);
+    public static final String PARTITION_DRAIN_TIMEOUT_MS_DOC = "The default drain interval of partition deletion for topics " +
+            "that do not set <code>" + TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_CONFIG + "</code>. " + TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_DOC;
+
+    public static final String PARTITION_DRAIN_CHECK_INTERVAL_MS_CONFIG = "partition.drain.check.interval.ms";
+    public static final long PARTITION_DRAIN_CHECK_INTERVAL_MS_DEFAULT = 30000L;
+    public static final String PARTITION_DRAIN_CHECK_INTERVAL_MS_DOC = "The frequency with which the controller checks the draining partitions: " +
+            "it fences the writes of partitions whose write grace period has ended, seals the partitions that have become eligible for removal, " +
+            "and removes the partitions whose final offset is recorded. A partition therefore advances up to one interval later than its recorded times. " +
+            "The removal of a sealed partition does not wait for this check.";
 
     public static final String FETCH_PURGATORY_PURGE_INTERVAL_REQUESTS_CONFIG = "fetch.purgatory.purge.interval.requests";
     public static final int FETCH_PURGATORY_PURGE_INTERVAL_REQUESTS_DEFAULT = 1000;
@@ -173,7 +181,9 @@ public class ReplicationConfigs {
             .define(REPLICA_FETCH_RESPONSE_MAX_BYTES_CONFIG, INT, REPLICA_FETCH_RESPONSE_MAX_BYTES_DEFAULT, atLeast(0), MEDIUM, REPLICA_FETCH_RESPONSE_MAX_BYTES_DOC)
             .define(NUM_REPLICA_FETCHERS_CONFIG, INT, NUM_REPLICA_FETCHERS_DEFAULT, atLeast(1), HIGH, NUM_REPLICA_FETCHERS_DOC)
             .define(REPLICA_HIGH_WATERMARK_CHECKPOINT_INTERVAL_MS_CONFIG, LONG, REPLICA_HIGH_WATERMARK_CHECKPOINT_INTERVAL_MS_DEFAULT, HIGH, REPLICA_HIGH_WATERMARK_CHECKPOINT_INTERVAL_MS_DOC)
-            .define(PARTITION_DRAIN_CONFIRMATION_INTERVAL_MS_CONFIG, LONG, PARTITION_DRAIN_CONFIRMATION_INTERVAL_MS_DEFAULT, atLeast(1), LOW, PARTITION_DRAIN_CONFIRMATION_INTERVAL_MS_DOC)
+            .define(PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG, LONG, TopicConfig.PARTITION_DRAIN_WRITE_GRACE_MS_DEFAULT, atLeast(0), MEDIUM, PARTITION_DRAIN_WRITE_GRACE_MS_DOC)
+            .define(PARTITION_DRAIN_TIMEOUT_MS_CONFIG, LONG, TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_DEFAULT, atLeast(0), MEDIUM, PARTITION_DRAIN_TIMEOUT_MS_DOC)
+            .define(PARTITION_DRAIN_CHECK_INTERVAL_MS_CONFIG, LONG, PARTITION_DRAIN_CHECK_INTERVAL_MS_DEFAULT, atLeast(1), LOW, PARTITION_DRAIN_CHECK_INTERVAL_MS_DOC)
             .define(FETCH_PURGATORY_PURGE_INTERVAL_REQUESTS_CONFIG, INT, FETCH_PURGATORY_PURGE_INTERVAL_REQUESTS_DEFAULT, MEDIUM, FETCH_PURGATORY_PURGE_INTERVAL_REQUESTS_DOC)
             .define(PRODUCER_PURGATORY_PURGE_INTERVAL_REQUESTS_CONFIG, INT, PRODUCER_PURGATORY_PURGE_INTERVAL_REQUESTS_DEFAULT, MEDIUM, PRODUCER_PURGATORY_PURGE_INTERVAL_REQUESTS_DOC)
             .define(DELETE_RECORDS_PURGATORY_PURGE_INTERVAL_REQUESTS_CONFIG, INT, DELETE_RECORDS_PURGATORY_PURGE_INTERVAL_REQUESTS_DEFAULT, MEDIUM, DELETE_RECORDS_PURGATORY_PURGE_INTERVAL_REQUESTS_DOC)
