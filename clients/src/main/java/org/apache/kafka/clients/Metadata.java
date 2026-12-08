@@ -139,6 +139,14 @@ public class Metadata implements Closeable {
     }
 
     /**
+     * Whether the partition is part of the current metadata. This includes a partition that {@link #fetch()} does
+     * not list because the client does not route records to it.
+     */
+    public boolean hasPartition(TopicPartition topicPartition) {
+        return metadataSnapshot.hasPartition(topicPartition);
+    }
+
+    /**
      * Return the next time when the current cluster info can be updated (i.e., backoff time has elapsed).
      * There are two calculations for backing off based on how many attempts to retrieve metadata have been made
      * since the last successful response, and how many equivalent metadata responses have been received.
@@ -454,7 +462,8 @@ public class Metadata implements Closeable {
             Collections.emptySet(), Collections.emptySet(), Collections.emptySet(),
             metadataSnapshot.cluster().controller(),
             topicIdsForUpdatedTopics,
-            (topic, isInternal) -> true);
+            (topic, isInternal) -> true,
+            this::inClusterView);
         clusterResourceListeners.onUpdate(metadataSnapshot.clusterResource());
 
         return updatePartitionMetadata.stream()
@@ -519,10 +528,9 @@ public class Metadata implements Closeable {
             if (metadata.error() == Errors.NONE) {
                 for (MetadataResponse.PartitionMetadata partitionMetadata : metadata.partitionMetadata()) {
                     // Even if the partition's metadata includes an error, we need to handle
-                    // the update to catch new epochs. Routing exclusions must also preserve
-                    // the latest epoch and must not discard newer cached active metadata.
+                    // the update to catch new epochs. A partition that is excluded from the cluster view
+                    // is cached like any other, so that its epochs are tracked and its leader stays known.
                     updateLatestMetadata(partitionMetadata, metadataResponse.hasReliableLeaderEpochs(), topicId, oldTopicId)
-                        .filter(this::retainPartition)
                         .ifPresent(partitions::add);
 
                     if (partitionMetadata.error.exception() instanceof InvalidMetadataException) {
@@ -548,10 +556,12 @@ public class Metadata implements Closeable {
         if (isPartialUpdate)
             return this.metadataSnapshot.mergeWith(metadataResponse.clusterId(), nodes, partitions,
                 unauthorizedTopics, invalidTopics, internalTopics, metadataResponse.controller(), topicIds,
-                (topic, isInternal) -> !topics.contains(topic) && retainTopic(topic, isInternal, nowMs));
+                (topic, isInternal) -> !topics.contains(topic) && retainTopic(topic, isInternal, nowMs),
+                this::inClusterView);
         else
             return new MetadataSnapshot(metadataResponse.clusterId(), nodes, partitions,
-                unauthorizedTopics, invalidTopics, internalTopics, metadataResponse.controller(), topicIds);
+                unauthorizedTopics, invalidTopics, internalTopics, metadataResponse.controller(), topicIds,
+                this::inClusterView);
     }
 
     /**
@@ -798,10 +808,12 @@ public class Metadata implements Closeable {
     }
 
     /**
-     * Whether to retain reconciled partition metadata. Consumers retain draining partitions
-     * for reads, while producers exclude them from partition selection after updating epochs.
+     * Whether the cluster view, which {@link #fetch()} returns and with which partitions are selected, lists the
+     * partition. A partition that it does not list is still cached: its leader and its epochs stay known.
+     * Consumers list draining partitions, which they keep reading. Producers do not, so that new records are not
+     * routed to them, while the batches that are already queued for such a partition are still sent to its leader.
      */
-    protected boolean retainPartition(MetadataResponse.PartitionMetadata partitionMetadata) {
+    protected boolean inClusterView(MetadataResponse.PartitionMetadata partitionMetadata) {
         return true;
     }
 

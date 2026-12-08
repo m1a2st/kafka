@@ -1312,8 +1312,8 @@ public class KafkaProducer<K, V> implements Producer<K, V> {
 
         Integer partitionsCount = cluster.partitionCountForTopic(topic);
         // Return cached metadata if we have it, and if the record's partition is either undefined
-        // or within the known partition range
-        if (partitionsCount != null && (partition == null || partition < partitionsCount))
+        // or a known partition
+        if (partitionsCount != null && (partition == null || isKnownPartition(topic, partition, partitionsCount)))
             return new ClusterAndWaitTime(cluster, 0);
 
         long remainingWaitMs = maxWaitMs;
@@ -1353,11 +1353,27 @@ public class KafkaProducer<K, V> implements Producer<K, V> {
             metadata.maybeThrowExceptionForTopic(topic);
             remainingWaitMs = maxWaitMs - elapsed;
             partitionsCount = cluster.partitionCountForTopic(topic);
-        } while (partitionsCount == null || (partition != null && partition >= partitionsCount));
+        } while (partitionsCount == null || (partition != null && !isKnownPartition(topic, partition, partitionsCount)));
 
         producerMetrics.recordMetadataWait(time.nanoseconds() - nowNanos);
 
         return new ClusterAndWaitTime(cluster, elapsed);
+    }
+
+    /**
+     * Whether a partition that a record names exists according to the cached metadata.
+     * <p>
+     * The cluster lists the partitions that records are routed to, which leaves out the partitions that are being
+     * drained. A draining partition still exists, and its leader decides what happens to the record: it is written
+     * during the write grace period and rejected once writes are fenced. A record that names such a partition is
+     * therefore sent to it, like a batch that was assigned to the partition before the drain started.
+     *
+     * @param topic           The topic of the record
+     * @param partition       The partition that the record names
+     * @param partitionsCount The number of partitions of the topic that the cluster lists
+     */
+    private boolean isKnownPartition(String topic, int partition, int partitionsCount) {
+        return partition < partitionsCount || metadata.hasPartition(new TopicPartition(topic, partition));
     }
 
     private String getErrorMessage(Integer partitionsCount, String topic, Integer partition, long maxWaitMs) {

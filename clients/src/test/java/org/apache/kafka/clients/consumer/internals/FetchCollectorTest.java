@@ -342,6 +342,81 @@ public class FetchCollectorTest {
     }
 
     @Test
+    public void testFetchForRemovedPartitionReturnsNothingAndKeepsTheManualAssignment() {
+        buildDependencies();
+        assign(topicAPartition0, topicAPartition2);
+        subscriptions.seek(topicAPartition0, 0);
+        subscriptions.seek(topicAPartition2, 0);
+
+        // Read up to offset 10 of the tail partition, then the partition is removed.
+        fetchBuffer.add(new CompletedFetchBuilder().partition(topicAPartition2).build());
+        assertEquals(DEFAULT_RECORD_COUNT, fetchCollector.collectFetch(fetchBuffer).numRecords());
+        fetchBuffer.add(new CompletedFetchBuilder().partition(topicAPartition2).fetchOffset(DEFAULT_RECORD_COUNT)
+            .error(Errors.UNKNOWN_TOPIC_OR_PARTITION).build());
+
+        Fetch<String, String> fetch = fetchCollector.collectFetch(fetchBuffer);
+
+        // A manually assigned consumer gets no error and no records; it only refreshes its metadata.
+        assertTrue(fetch.isEmpty());
+        assertEquals(0, fetch.nextOffsets().size());
+        assertTrue(metadata.updateRequested());
+        assertTrue(subscriptions.isAssigned(topicAPartition2), "The application has to drop the partition itself");
+        assertEquals(DEFAULT_RECORD_COUNT, subscriptions.position(topicAPartition2).offset);
+        assertTrue(subscriptions.isFetchable(topicAPartition2));
+    }
+
+    @Test
+    public void testFetchResumesAtTheFinalOffsetWhenARemovedPartitionIsCreatedAgain() {
+        buildDependencies();
+        assignAndSeek(topicAPartition2);
+        fetchBuffer.add(new CompletedFetchBuilder().partition(topicAPartition2).build());
+        assertEquals(DEFAULT_RECORD_COUNT, fetchCollector.collectFetch(fetchBuffer).numRecords());
+        // The partition is removed with final offset 10, which is where this consumer stands.
+        fetchBuffer.add(new CompletedFetchBuilder().partition(topicAPartition2).fetchOffset(DEFAULT_RECORD_COUNT)
+            .error(Errors.UNKNOWN_TOPIC_OR_PARTITION).build());
+        assertTrue(fetchCollector.collectFetch(fetchBuffer).isEmpty());
+
+        // The ID is created again: its log starts at the final offset of the removed partition.
+        ByteBuffer buffer = ByteBuffer.allocate(1024);
+        Records newRecords;
+        try (MemoryRecordsBuilder builder = MemoryRecords.builder(buffer, Compression.NONE, TimestampType.CREATE_TIME,
+            DEFAULT_RECORD_COUNT)) {
+            for (int i = 0; i < 3; i++)
+                builder.append(0L, "key".getBytes(), ("new-" + i).getBytes());
+            newRecords = builder.build();
+        }
+        fetchBuffer.add(new CompletedFetchBuilder().partition(topicAPartition2).fetchOffset(DEFAULT_RECORD_COUNT)
+            .partitionData(new FetchResponseData.PartitionData().setHighWatermark(DEFAULT_RECORD_COUNT + 3)
+                .setLogStartOffset(DEFAULT_RECORD_COUNT).setRecords(newRecords)).build());
+
+        Fetch<String, String> fetch = fetchCollector.collectFetch(fetchBuffer);
+
+        // No gap and no duplicate: the first new record has the offset that the consumer was waiting for.
+        assertEquals(3, fetch.numRecords());
+        assertEquals(DEFAULT_RECORD_COUNT, fetch.records().get(topicAPartition2).get(0).offset());
+        assertEquals("new-0", fetch.records().get(topicAPartition2).get(0).value());
+        assertEquals(DEFAULT_RECORD_COUNT + 3, subscriptions.position(topicAPartition2).offset);
+    }
+
+    @Test
+    public void testFetchOfOtherPartitionsContinuesAfterAPartitionIsRemoved() {
+        buildDependencies();
+        assign(topicAPartition0, topicAPartition2);
+        subscriptions.seek(topicAPartition0, 0);
+        subscriptions.seek(topicAPartition2, 0);
+        fetchBuffer.add(new CompletedFetchBuilder().partition(topicAPartition2)
+            .error(Errors.UNKNOWN_TOPIC_OR_PARTITION).build());
+        fetchBuffer.add(new CompletedFetchBuilder().partition(topicAPartition0).build());
+
+        Fetch<String, String> fetch = fetchCollector.collectFetch(fetchBuffer);
+
+        assertEquals(DEFAULT_RECORD_COUNT, fetch.numRecords());
+        assertEquals(Set.of(topicAPartition0), fetch.records().keySet());
+        assertEquals(0, subscriptions.position(topicAPartition2).offset);
+        assertTrue(metadata.updateRequested());
+    }
+
+    @Test
     public void testFetchWithOffsetOutOfRange() {
         buildDependencies();
         assignAndSeek(topicAPartition0);

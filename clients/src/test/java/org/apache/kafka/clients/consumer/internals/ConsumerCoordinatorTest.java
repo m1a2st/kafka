@@ -2120,6 +2120,61 @@ public abstract class ConsumerCoordinatorTest {
     }
 
     @Test
+    public void testPartitionStartingToDrainDoesNotTriggerRebalance() {
+        TopicPartition tail = new TopicPartition(topic1, 1);
+        subscriptions.setRebalanceListener(rebalanceListener, rebalanceConsumer);
+        subscriptions.subscribe(singleton(topic1));
+        client.updateMetadata(RequestTestUtils.metadataUpdateWith(1, singletonMap(topic1, 2)));
+
+        client.prepareResponse(groupCoordinatorResponse(node, Errors.NONE));
+        coordinator.ensureCoordinatorReady(time.timer(Long.MAX_VALUE));
+
+        Map<String, List<String>> memberSubscriptions = singletonMap(consumerId, singletonList(topic1));
+        partitionAssignor.prepare(singletonMap(consumerId, Arrays.asList(t1p, tail)));
+        client.prepareResponse(joinGroupLeaderResponse(1, consumerId, memberSubscriptions, Errors.NONE));
+        client.prepareResponse(syncGroupResponse(Arrays.asList(t1p, tail), Errors.NONE));
+        coordinator.poll(time.timer(Long.MAX_VALUE));
+        assertFalse(coordinator.rejoinNeededOrPending());
+
+        // The tail partition starts draining: it still exists and is still read, so the assignment stands.
+        MetadataResponse draining = RequestTestUtils.metadataUpdateWith(1, singletonMap(topic1, 2));
+        draining.data().topics().find(topic1).partitions().forEach(partition ->
+            partition.setIsDraining(partition.partitionIndex() == tail.partition()));
+        metadata.updateWithCurrentRequestVersion(draining, false, time.milliseconds());
+        coordinator.maybeUpdateSubscriptionMetadata();
+
+        assertFalse(coordinator.rejoinNeededOrPending());
+        assertEquals(new HashSet<>(Arrays.asList(t1p, tail)), subscriptions.assignedPartitions());
+        assertTrue(metadata.partitionMetadataIfCurrent(tail).get().isDraining);
+    }
+
+    @Test
+    public void testPartitionRemovalTriggersRebalance() {
+        TopicPartition tail = new TopicPartition(topic1, 1);
+        subscriptions.setRebalanceListener(rebalanceListener, rebalanceConsumer);
+        subscriptions.subscribe(singleton(topic1));
+        client.updateMetadata(RequestTestUtils.metadataUpdateWith(1, singletonMap(topic1, 2)));
+
+        client.prepareResponse(groupCoordinatorResponse(node, Errors.NONE));
+        coordinator.ensureCoordinatorReady(time.timer(Long.MAX_VALUE));
+
+        Map<String, List<String>> memberSubscriptions = singletonMap(consumerId, singletonList(topic1));
+        partitionAssignor.prepare(singletonMap(consumerId, Arrays.asList(t1p, tail)));
+        client.prepareResponse(joinGroupLeaderResponse(1, consumerId, memberSubscriptions, Errors.NONE));
+        client.prepareResponse(syncGroupResponse(Arrays.asList(t1p, tail), Errors.NONE));
+        coordinator.poll(time.timer(Long.MAX_VALUE));
+        assertFalse(coordinator.rejoinNeededOrPending());
+
+        // The drained partition is removed: the topic has one partition left.
+        metadata.updateWithCurrentRequestVersion(RequestTestUtils.metadataUpdateWith(1, singletonMap(topic1, 1)),
+            false, time.milliseconds());
+        coordinator.maybeUpdateSubscriptionMetadata();
+
+        // The leader detects the smaller partition count and asks for a new assignment.
+        assertTrue(coordinator.rejoinNeededOrPending());
+    }
+
+    @Test
     public void testStaticLeaderRejoinsGroupAndCanTriggersRebalance() {
         // ensure metadata is up-to-date for leader
         subscriptions.setRebalanceListener(rebalanceListener, rebalanceConsumer);

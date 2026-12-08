@@ -32,7 +32,9 @@ import org.apache.kafka.common.requests.RequestTestUtils;
 import org.apache.kafka.common.utils.internals.LogContext;
 
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.HashMap;
@@ -43,6 +45,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -99,6 +102,177 @@ class LegacyConsumerDeletionReviewTest {
 
         assertEquals(expected, new HashSet<>(assigned));
         assertEquals(expected.size(), assigned.size(), "Every active partition must be assigned exactly once");
+    }
+
+    private static Stream<Arguments> classicAssignors() {
+        return Stream.of(
+            Arguments.of(new RangeAssignor()),
+            Arguments.of(new RoundRobinAssignor()),
+            Arguments.of(new StickyAssignor()),
+            Arguments.of(new CooperativeStickyAssignor()));
+    }
+
+    @ParameterizedTest
+    @MethodSource("classicAssignors")
+    void testEveryClassicAssignorAssignsDrainingPartitionsUntilTheyAreRemoved(ConsumerPartitionAssignor assignor) {
+        Metadata metadata = new Metadata(0, 0, 60000, new LogContext(), new ClusterResourceListeners());
+        GroupSubscription subscription = new GroupSubscription(Map.of(
+            "first", new Subscription(List.of(TOPIC)), "second", new Subscription(List.of(TOPIC))));
+
+        // Metadata v14 marks IDs 2 and 3 as draining. A consumer keeps reading them.
+        metadata.updateWithCurrentRequestVersion(response(2, 4), false, 0);
+        assertEquals(Set.of(partition(0), partition(1), partition(2), partition(3)),
+            assignedPartitions(assignor.assign(metadata.fetch(), subscription).groupAssignment()));
+
+        // The highest ID is removed first, then the next one.
+        metadata.updateWithCurrentRequestVersion(response(2, 3), false, 1);
+        assertEquals(Set.of(partition(0), partition(1), partition(2)),
+            assignedPartitions(assignor.assign(metadata.fetch(), subscription).groupAssignment()));
+
+        metadata.updateWithCurrentRequestVersion(response(2, 2), false, 2);
+        assertEquals(Set.of(partition(0), partition(1)),
+            assignedPartitions(assignor.assign(metadata.fetch(), subscription).groupAssignment()));
+    }
+
+    @ParameterizedTest
+    @MethodSource("classicAssignors")
+    void testEveryClassicAssignorAssignsARecreatedPartitionAgain(ConsumerPartitionAssignor assignor) {
+        Metadata metadata = new Metadata(0, 0, 60000, new LogContext(), new ClusterResourceListeners());
+        GroupSubscription subscription = new GroupSubscription(Map.of("member", new Subscription(List.of(TOPIC))));
+        metadata.updateWithCurrentRequestVersion(response(2, 2), false, 0);
+        assertEquals(Set.of(partition(0), partition(1)),
+            assignedPartitions(assignor.assign(metadata.fetch(), subscription).groupAssignment()));
+
+        metadata.updateWithCurrentRequestVersion(response(4, 4), false, 1);
+
+        assertEquals(Set.of(partition(0), partition(1), partition(2), partition(3)),
+            assignedPartitions(assignor.assign(metadata.fetch(), subscription).groupAssignment()));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testStickyAssignmentKeepsRetainedOwnershipWhenOnlyTheTailIsRemoved(boolean cooperative) {
+        AbstractStickyAssignor assignor = stickyAssignor(cooperative);
+        Map<String, Subscription> subscriptions = Map.of(
+            "first", subscription(cooperative, "first", List.of(TOPIC), List.of(partition(0), partition(1)), 1),
+            "second", subscription(cooperative, "second", List.of(TOPIC), List.of(partition(2), partition(3)), 1));
+
+        Map<String, List<TopicPartition>> assignment = assignor.assign(Map.of(TOPIC, 3), subscriptions);
+
+        // Nothing has to move: each member keeps what it owned of the three remaining partitions.
+        assertEquals(Set.of(partition(0), partition(1)), new HashSet<>(assignment.get("first")));
+        assertEquals(List.of(partition(2)), assignment.get("second"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testStickyAssignmentRebalancesWhenAMemberLosesAllItsPartitions(boolean cooperative) {
+        AbstractStickyAssignor assignor = stickyAssignor(cooperative);
+        Map<String, Integer> partitionCounts = Map.of(TOPIC, 3);
+        Map<String, Subscription> subscriptions = new HashMap<>();
+        subscriptions.put("first", subscription(cooperative, "first", List.of(TOPIC), List.of(partition(0), partition(1)), 1));
+        subscriptions.put("second", subscription(cooperative, "second", List.of(TOPIC), List.of(partition(2), partition(3)), 1));
+        subscriptions.put("third", subscription(cooperative, "third", List.of(TOPIC), List.of(partition(4), partition(5)), 1));
+
+        Map<String, List<TopicPartition>> assignment = assignor.assign(partitionCounts, subscriptions);
+        assertTrue(assignedPartitions(assignment).stream().allMatch(tp -> tp.partition() < 3));
+        // A cooperative rebalance first revokes; the next generation hands the partition to its new owner.
+        Map<String, Subscription> next = new HashMap<>();
+        for (String member : subscriptions.keySet())
+            next.put(member, subscription(cooperative, member, List.of(TOPIC), assignment.get(member), 2));
+        Map<String, List<TopicPartition>> settled = assignor.assign(partitionCounts, next);
+
+        assertEquals(Set.of(partition(0), partition(1), partition(2)), assignedPartitions(settled));
+        settled.forEach((member, partitions) ->
+            assertEquals(1, partitions.size(), member + " must own exactly one of the three remaining partitions"));
+        assertEquals(List.of(partition(2)), settled.get("second"), "The member that kept a partition keeps it");
+        assertTrue(settled.get("first").get(0).partition() < 2, "The first member keeps one of its own partitions");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testStickyAssignmentIgnoresConflictingClaimsOnARemovedPartition(boolean cooperative) {
+        AbstractStickyAssignor assignor = stickyAssignor(cooperative);
+        // Both members claim the removed ID 3 in the same generation, which would be invalid for a live ID.
+        Map<String, Subscription> subscriptions = Map.of(
+            "first", subscription(cooperative, "first", List.of(TOPIC), List.of(partition(0), partition(3)), 4),
+            "second", subscription(cooperative, "second", List.of(TOPIC), List.of(partition(1), partition(3)), 4));
+
+        Map<String, List<TopicPartition>> assignment = assignor.assign(Map.of(TOPIC, 2), subscriptions);
+
+        assertEquals(List.of(partition(0)), assignment.get("first"));
+        assertEquals(List.of(partition(1)), assignment.get("second"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testStickyAssignmentWithOwnershipOfOnlyRemovedPartitions(boolean cooperative) {
+        AbstractStickyAssignor assignor = stickyAssignor(cooperative);
+        Map<String, Integer> partitionCounts = Map.of(TOPIC, 2);
+        Map<String, Subscription> subscriptions = new HashMap<>();
+        subscriptions.put("first", subscription(cooperative, "first", List.of(TOPIC), List.of(partition(2), partition(3)), 1));
+        subscriptions.put("second", subscription(cooperative, "second", List.of(TOPIC), List.of(partition(0), partition(1)), 1));
+        subscriptions.put("third", subscription(cooperative, "third", List.of(TOPIC), List.of(), 1));
+
+        Map<String, List<TopicPartition>> assignment = assignor.assign(partitionCounts, subscriptions);
+        Map<String, Subscription> next = new HashMap<>();
+        for (String member : subscriptions.keySet())
+            next.put(member, subscription(cooperative, member, List.of(TOPIC), assignment.get(member), 2));
+        Map<String, List<TopicPartition>> settled = assignor.assign(partitionCounts, next);
+
+        List<TopicPartition> assigned = settled.values().stream().flatMap(List::stream).collect(Collectors.toList());
+        assertEquals(Set.of(partition(0), partition(1)), new HashSet<>(assigned));
+        assertEquals(2, assigned.size(), "Every remaining partition must be assigned exactly once");
+        settled.forEach((member, partitions) -> assertTrue(partitions.size() <= 1, member + " owns " + partitions));
+        assertEquals(1, settled.get("second").size(), "The previous owner keeps one of its partitions");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testStickyAssignmentIsStableOnceTheShrinkIsSettled(boolean cooperative) {
+        AbstractStickyAssignor assignor = stickyAssignor(cooperative);
+        Map<String, Integer> partitionCounts = Map.of(TOPIC, 2);
+        Map<String, Subscription> subscriptions = new HashMap<>();
+        subscriptions.put("first", subscription(cooperative, "first", List.of(TOPIC), List.of(partition(2), partition(3)), 1));
+        subscriptions.put("second", subscription(cooperative, "second", List.of(TOPIC), List.of(partition(0), partition(1)), 1));
+        Map<String, List<TopicPartition>> assignment = assignor.assign(partitionCounts, subscriptions);
+        for (int generation = 2; generation <= 3; generation++) {
+            Map<String, Subscription> next = new HashMap<>();
+            for (String member : subscriptions.keySet())
+                next.put(member, subscription(cooperative, member, List.of(TOPIC), assignment.get(member), generation));
+            assignment = assignor.assign(partitionCounts, next);
+        }
+        Map<String, List<TopicPartition>> settled = assignment;
+
+        // A further rebalance with the settled ownership moves nothing.
+        Map<String, Subscription> again = new HashMap<>();
+        for (String member : subscriptions.keySet())
+            again.put(member, subscription(cooperative, member, List.of(TOPIC), settled.get(member), 4));
+
+        assertEquals(settled, assignor.assign(partitionCounts, again));
+        assertEquals(Set.of(partition(0), partition(1)), assignedPartitions(settled));
+    }
+
+    private static Set<TopicPartition> assignedPartitions(Map<String, ?> assignment) {
+        Set<TopicPartition> partitions = new HashSet<>();
+        assignment.values().forEach(value -> {
+            if (value instanceof Assignment)
+                partitions.addAll(((Assignment) value).partitions());
+            else
+                ((List<?>) value).forEach(tp -> partitions.add((TopicPartition) tp));
+        });
+        return partitions;
+    }
+
+    /**
+     * A Metadata v14 response: every retained partition, with the draining ones marked.
+     */
+    private static MetadataResponse response(int activeCount, int retainedCount) {
+        return RequestTestUtils.metadataResponse(List.of(BROKER), "review-cluster", 0,
+            List.of(new MetadataResponse.TopicMetadata(Errors.NONE, TOPIC, TOPIC_ID, false,
+                IntStream.range(0, retainedCount).mapToObj(partition -> new MetadataResponse.PartitionMetadata(Errors.NONE,
+                    partition(partition), Optional.of(0), Optional.of(1), List.of(0), List.of(0), List.of(),
+                    partition >= activeCount)).collect(Collectors.toList()), MetadataResponse.AUTHORIZED_OPERATIONS_OMITTED)));
     }
 
     @SuppressWarnings("removal") // Both constructors are deprecated; the fixture needs a previous generation.

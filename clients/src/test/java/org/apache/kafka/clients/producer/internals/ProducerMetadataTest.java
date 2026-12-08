@@ -41,6 +41,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -261,7 +262,7 @@ public class ProducerMetadataTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    public void testDrainingPartitionsExcludedFromProducerMetadata(boolean partialUpdate) {
+    public void testDrainingPartitionsExcludedFromProducerClusterView(boolean partialUpdate) {
         String topic = "draining-topic";
         String otherTopic = "other-topic";
         metadata.add(topic, 0);
@@ -278,8 +279,15 @@ public class ProducerMetadataTest {
         assertEquals(2, metadata.fetch().availablePartitionsForTopic(topic).size());
         assertTrue(metadata.partitionMetadataIfCurrent(new TopicPartition(topic, 0)).isPresent());
         assertTrue(metadata.partitionMetadataIfCurrent(new TopicPartition(topic, 1)).isPresent());
-        assertTrue(metadata.partitionMetadataIfCurrent(new TopicPartition(topic, 2)).isEmpty());
-        assertTrue(metadata.partitionMetadataIfCurrent(new TopicPartition(topic, 3)).isEmpty());
+        // The draining partitions are not offered to partition selection, but they stay cached with
+        // their leader, so that batches that are already queued for them can still be sent.
+        for (int partition = 2; partition < 4; partition++) {
+            TopicPartition draining = new TopicPartition(topic, partition);
+            assertNull(metadata.fetch().partition(draining));
+            assertNull(metadata.fetch().leaderFor(draining));
+            assertTrue(metadata.partitionMetadataIfCurrent(draining).get().isDraining);
+            assertNotNull(metadata.fetchMetadataSnapshot().leaderFor(draining));
+        }
         if (partialUpdate) {
             assertEquals(1, metadata.fetch().partitionCountForTopic(otherTopic));
         }

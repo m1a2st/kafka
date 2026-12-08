@@ -170,7 +170,7 @@ public class ProducerMetadata extends Metadata {
     }
 
     @Override
-    protected boolean retainPartition(MetadataResponse.PartitionMetadata partitionMetadata) {
+    protected boolean inClusterView(MetadataResponse.PartitionMetadata partitionMetadata) {
         return !partitionMetadata.isDraining;
     }
 

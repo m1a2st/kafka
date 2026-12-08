@@ -26,6 +26,7 @@ import org.apache.kafka.common.requests.MetadataResponse;
 import org.apache.kafka.common.requests.MetadataResponse.PartitionMetadata;
 
 import java.net.InetSocketAddress;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -55,6 +56,20 @@ public class MetadataSnapshot {
     private final Map<String, Uuid> topicIds;
     private final Map<Uuid, String> topicNames;
     private final Cluster clusterInstance;
+    /**
+     * Which of the cached partitions the cluster view lists. The cluster view is what new records are routed with;
+     * a partition that it does not list is still known here, so that what is already queued for it can be sent.
+     */
+    private final Predicate<PartitionMetadata> inClusterView;
+    /**
+     * For each node that leads a cached partition which the cluster view does not list: every cached partition that
+     * the node leads, the listed ones first. Empty unless a client excludes partitions from its cluster view.
+     */
+    private final Map<Integer, List<PartitionInfo>> partitionsByLeaderOfHiddenPartitions;
+    /**
+     * The leaders of the cached partitions that the cluster view does not list.
+     */
+    private final Map<TopicPartition, Node> hiddenPartitionLeaders;
 
     public MetadataSnapshot(String clusterId,
                   Map<Integer, Node> nodes,
@@ -64,7 +79,23 @@ public class MetadataSnapshot {
                   Set<String> internalTopics,
                   Node controller,
                   Map<String, Uuid> topicIds) {
-        this(clusterId, nodes, partitions, unauthorizedTopics, invalidTopics, internalTopics, controller, topicIds, null);
+        this(clusterId, nodes, partitions, unauthorizedTopics, invalidTopics, internalTopics, controller, topicIds, (Cluster) null);
+    }
+
+    /**
+     * @param inClusterView Which of the partitions the cluster view lists. The other partitions stay cached with
+     *                      their leaders but are not offered to partition selection.
+     */
+    MetadataSnapshot(String clusterId,
+                     Map<Integer, Node> nodes,
+                     Collection<PartitionMetadata> partitions,
+                     Set<String> unauthorizedTopics,
+                     Set<String> invalidTopics,
+                     Set<String> internalTopics,
+                     Node controller,
+                     Map<String, Uuid> topicIds,
+                     Predicate<PartitionMetadata> inClusterView) {
+        this(clusterId, nodes, partitions, unauthorizedTopics, invalidTopics, internalTopics, controller, topicIds, null, inClusterView);
     }
 
     // Visible for testing
@@ -77,7 +108,22 @@ public class MetadataSnapshot {
         Node controller,
         Map<String, Uuid> topicIds,
         Cluster clusterInstance) {
+        this(clusterId, nodes, partitions, unauthorizedTopics, invalidTopics, internalTopics, controller, topicIds,
+            clusterInstance, partition -> true);
+    }
+
+    private MetadataSnapshot(String clusterId,
+        Map<Integer, Node> nodes,
+        Collection<PartitionMetadata> partitions,
+        Set<String> unauthorizedTopics,
+        Set<String> invalidTopics,
+        Set<String> internalTopics,
+        Node controller,
+        Map<String, Uuid> topicIds,
+        Cluster clusterInstance,
+        Predicate<PartitionMetadata> inClusterView) {
         this.clusterId = clusterId;
+        this.inClusterView = inClusterView;
         this.nodes = Collections.unmodifiableMap(nodes);
         this.unauthorizedTopics = Collections.unmodifiableSet(unauthorizedTopics);
         this.invalidTopics = Collections.unmodifiableSet(invalidTopics);
@@ -94,15 +140,43 @@ public class MetadataSnapshot {
         }
         this.metadataByPartition = Collections.unmodifiableMap(tmpMetadataByPartition);
 
+        Map<Integer, List<PartitionInfo>> tmpHiddenPartitionsByLeader = new HashMap<>();
+        Map<TopicPartition, Node> tmpHiddenPartitionLeaders = new HashMap<>();
         if (clusterInstance == null) {
+            for (PartitionMetadata p : tmpMetadataByPartition.values()) {
+                if (!inClusterView.test(p)) {
+                    PartitionInfo partitionInfo = MetadataResponse.toPartitionInfo(p, nodes);
+                    if (partitionInfo.leader() != null) {
+                        tmpHiddenPartitionsByLeader.computeIfAbsent(partitionInfo.leader().id(), id -> new ArrayList<>()).add(partitionInfo);
+                        tmpHiddenPartitionLeaders.put(p.topicPartition, partitionInfo.leader());
+                    }
+                }
+            }
             this.clusterInstance = computeClusterView();
         } else {
             this.clusterInstance = clusterInstance;
         }
+        Map<Integer, List<PartitionInfo>> tmpPartitionsByLeader = new HashMap<>();
+        for (Map.Entry<Integer, List<PartitionInfo>> entry : tmpHiddenPartitionsByLeader.entrySet()) {
+            List<PartitionInfo> listed = this.clusterInstance.partitionsForNode(entry.getKey());
+            List<PartitionInfo> all = new ArrayList<>(listed.size() + entry.getValue().size());
+            all.addAll(listed);
+            all.addAll(entry.getValue());
+            tmpPartitionsByLeader.put(entry.getKey(), Collections.unmodifiableList(all));
+        }
+        this.partitionsByLeaderOfHiddenPartitions = Collections.unmodifiableMap(tmpPartitionsByLeader);
+        this.hiddenPartitionLeaders = Collections.unmodifiableMap(tmpHiddenPartitionLeaders);
     }
 
     Optional<PartitionMetadata> partitionMetadata(TopicPartition topicPartition) {
         return Optional.ofNullable(metadataByPartition.get(topicPartition));
+    }
+
+    /**
+     * Whether the partition is cached, including a partition that the cluster view does not list.
+     */
+    public boolean hasPartition(TopicPartition topicPartition) {
+        return metadataByPartition.containsKey(topicPartition);
     }
 
     Map<String, Uuid> topicIds() {
@@ -119,6 +193,27 @@ public class MetadataSnapshot {
 
     public Cluster cluster() {
         return clusterInstance;
+    }
+
+    /**
+     * The leader of a cached partition, including a partition that the cluster view does not list.
+     *
+     * @return the leader, or null if the partition is not cached or has no known leader.
+     */
+    public Node leaderFor(TopicPartition tp) {
+        Node leader = clusterInstance.leaderFor(tp);
+        if (leader != null || hiddenPartitionLeaders.isEmpty()) {
+            return leader;
+        }
+        return hiddenPartitionLeaders.get(tp);
+    }
+
+    /**
+     * The cached partitions led by the given node, including the partitions that the cluster view does not list.
+     */
+    public List<PartitionInfo> partitionsForNode(int nodeId) {
+        List<PartitionInfo> all = partitionsByLeaderOfHiddenPartitions.get(nodeId);
+        return all != null ? all : clusterInstance.partitionsForNode(nodeId);
     }
 
     /**
@@ -164,6 +259,20 @@ public class MetadataSnapshot {
                             Node newController,
                             Map<String, Uuid> addTopicIds,
                             BiPredicate<String, Boolean> retainTopic) {
+        return mergeWith(newClusterId, newNodes, addPartitions, addUnauthorizedTopics, addInvalidTopics, addInternalTopics,
+            newController, addTopicIds, retainTopic, inClusterView);
+    }
+
+    MetadataSnapshot mergeWith(String newClusterId,
+                            Map<Integer, Node> newNodes,
+                            Collection<PartitionMetadata> addPartitions,
+                            Set<String> addUnauthorizedTopics,
+                            Set<String> addInvalidTopics,
+                            Set<String> addInternalTopics,
+                            Node newController,
+                            Map<String, Uuid> addTopicIds,
+                            BiPredicate<String, Boolean> retainTopic,
+                            Predicate<PartitionMetadata> inClusterView) {
 
         Predicate<String> shouldRetainTopic = topic -> retainTopic.test(topic, internalTopics.contains(topic));
 
@@ -196,7 +305,7 @@ public class MetadataSnapshot {
         Set<String> newInternalTopics = fillSet(addInternalTopics, internalTopics, shouldRetainTopic);
 
         return new MetadataSnapshot(newClusterId, newNodes, newMetadataByPartition.values(), newUnauthorizedTopics,
-                newInvalidTopics, newInternalTopics, newController, newTopicIds);
+                newInvalidTopics, newInternalTopics, newController, newTopicIds, inClusterView);
     }
 
     /**
@@ -221,6 +330,7 @@ public class MetadataSnapshot {
     private Cluster computeClusterView() {
         List<PartitionInfo> partitionInfos = metadataByPartition.values()
                 .stream()
+                .filter(inClusterView)
                 .map(metadata -> MetadataResponse.toPartitionInfo(metadata, nodes))
                 .collect(Collectors.toList());
         return new Cluster(clusterId, nodes.values(), partitionInfos, unauthorizedTopics,

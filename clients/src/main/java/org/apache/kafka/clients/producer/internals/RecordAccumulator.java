@@ -777,6 +777,8 @@ public class RecordAccumulator {
             TopicPartition part = entry.getKey();
 
             Node leader = null;
+            // Whether the partition has an entry in the queue sizes, from which the load statistics are built.
+            boolean inQueueSizes = false;
             // Advance queueSizesIndex so that we properly index available
             // partitions.  Do it here so that it's done for all code paths.
             // Only look up the partition here when queue sizes is not null,
@@ -793,6 +795,7 @@ public class RecordAccumulator {
                     assert queueSizesIndex < queueSizes.length;
                     partitionIds[queueSizesIndex] = part.partition();
                     partitionLeaderRacks[queueSizesIndex] = leader.rack();
+                    inQueueSizes = true;
                 }
             }
 
@@ -824,9 +827,12 @@ public class RecordAccumulator {
 
                 dequeSize = deque.size();
 
-                // We didn't get leader when queue sizes is null so get it now
-                if (queueSizes == null) {
-                    leader = cluster.leaderFor(part);
+                // We didn't get leader when queue sizes is null so get it now. The leader is also still
+                // unknown for a partition that new records are no longer routed to, such as a draining
+                // partition: the cluster does not list it, but the batches that are queued for it are
+                // still sent to its leader.
+                if (leader == null) {
+                    leader = metadataSnapshot.leaderFor(part);
                 }
                 // Check batch ready as a short-circuit to avoid expensive per-batch computation.
                 checkBatchReady = leader != null && !readyNodes.contains(leader) && !isMuted(part);
@@ -844,7 +850,7 @@ public class RecordAccumulator {
                 // Note that entries are currently not removed from batches when deque is empty.
                 unknownLeaderTopics.add(part.topic());
             } else {
-                if (queueSizes != null) {
+                if (inQueueSizes) {
                     queueSizes[queueSizesIndex] = dequeSize;
                     if (partitionAvailabilityTimeoutMs > 0) {
                         // Check if we want to exclude the partition from the list of available partitions
@@ -987,7 +993,8 @@ public class RecordAccumulator {
 
     private List<ProducerBatch> drainBatchesForOneNode(MetadataSnapshot metadataSnapshot, Node node, int maxSize, long now) {
         int size = 0;
-        List<PartitionInfo> parts = metadataSnapshot.cluster().partitionsForNode(node.id());
+        // Includes the partitions that new records are no longer routed to but that still have queued batches.
+        List<PartitionInfo> parts = metadataSnapshot.partitionsForNode(node.id());
         List<ProducerBatch> ready = new ArrayList<>();
         if (parts.isEmpty())
             return ready;
