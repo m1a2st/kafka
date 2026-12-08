@@ -19,29 +19,31 @@ package kafka.cluster
 import java.net.InetAddress
 import com.yammer.metrics.core.Metric
 import kafka.utils._
-import org.apache.kafka.common.errors.{ApiException, FencedLeaderEpochException, InconsistentTopicIdException, InvalidTxnStateException, NotLeaderOrFollowerException, OffsetNotAvailableException, OffsetOutOfRangeException, PolicyViolationException, UnknownLeaderEpochException}
+import org.apache.kafka.common.errors.{ApiException, FencedLeaderEpochException, InconsistentTopicIdException, InvalidTxnStateException, NotEnoughReplicasException, NotLeaderOrFollowerException, OffsetNotAvailableException, OffsetOutOfRangeException, PolicyViolationException, UnknownLeaderEpochException}
 import org.apache.kafka.common.message.{AlterPartitionResponseData, FetchResponseData}
 import org.apache.kafka.common.protocol.{ApiKeys, Errors}
 import org.apache.kafka.common.record.internal.FileRecords.TimestampAndOffset
 import org.apache.kafka.common.record.internal._
 import org.apache.kafka.common.record.TimestampType
 import org.apache.kafka.common.requests.{AlterPartitionResponse, FetchRequest, ListOffsetsRequest, RequestHeader}
-import org.apache.kafka.common.utils.Time
+import org.apache.kafka.common.utils.{Time, Utils}
+import org.apache.kafka.common.utils.internals.BufferSupplier
 import org.apache.kafka.common.{DirectoryId, IsolationLevel, TopicPartition, Uuid}
+import org.apache.kafka.image.LocalReplicaChanges.WriteState
 import org.apache.kafka.metadata.{KRaftMetadataCache, LeaderRecoveryState, MetadataCache, PartitionRegistration}
 import org.apache.kafka.server.config.ReplicationConfigs
 import org.apache.kafka.server.replica.Replica
 import org.junit.jupiter.api.Assertions._
 import org.junit.jupiter.api.Test
 import org.mockito.ArgumentMatchers
-import org.mockito.ArgumentMatchers.{any, anyBoolean, anyInt, anyLong}
+import org.mockito.ArgumentMatchers.{any, anyBoolean, anyInt, anyLong, anyShort}
 import org.mockito.Mockito._
 import org.mockito.invocation.InvocationOnMock
 
 import java.lang.{Long => JLong}
 import java.nio.ByteBuffer
 import java.util.Optional
-import java.util.concurrent.{ConcurrentHashMap, CountDownLatch, Semaphore}
+import java.util.concurrent.{ConcurrentHashMap, CountDownLatch, Executors, Semaphore, TimeUnit, TimeoutException}
 import kafka.server.share.DelayedShareFetch
 import org.apache.kafka.clients.ClientResponse
 import org.apache.kafka.common.compress.Compression
@@ -51,19 +53,19 @@ import org.apache.kafka.common.replica.ClientMetadata
 import org.apache.kafka.common.replica.ClientMetadata.DefaultClientMetadata
 import org.apache.kafka.common.security.auth.{KafkaPrincipal, SecurityProtocol}
 import org.apache.kafka.coordinator.transaction.TransactionLogConfig
-import org.apache.kafka.server.common.{ControllerRequestCompletionHandler, NodeToControllerChannelManager, RequestLocal}
+import org.apache.kafka.server.common.{ControllerRequestCompletionHandler, NodeToControllerChannelManager, RequestLocal, TransactionVersion}
 import org.apache.kafka.server.metrics.KafkaYammerMetrics
-import org.apache.kafka.server.partition.{AlterPartitionListener, AlterPartitionManager, DefaultAlterPartitionManager, OngoingReassignmentState, PartitionListener, PendingShrinkIsr, SimpleAssignmentState}
+import org.apache.kafka.server.partition.{AlterPartitionListener, AlterPartitionManager, DefaultAlterPartitionManager, OngoingReassignmentState, PartitionDrainStatus, PartitionListener, PendingShrinkIsr, SimpleAssignmentState}
 import org.apache.kafka.server.purgatory.{DelayedDeleteRecords, DelayedFetch, DelayedOperationPurgatory, DelayedProduce, TopicPartitionOperationKey}
 import org.apache.kafka.server.share.fetch.DelayedShareFetchPartitionKey
 import org.apache.kafka.server.storage.log.{FetchIsolation, FetchParams, UnexpectedAppendOffsetException}
 import org.apache.kafka.server.util.{KafkaScheduler, MockTime}
 import org.apache.kafka.storage.internals.checkpoint.OffsetCheckpoints
 import org.apache.kafka.storage.internals.epoch.LeaderEpochFileCache
-import org.apache.kafka.storage.internals.log.{AppendOrigin, CleanerConfig, EpochEntry, LocalLog, LogAppendInfo, LogConfig, LogDirFailureChannel, LogLoader, LogManager, LogOffsetMetadata, LogOffsetsListener, LogReadInfo, LogSegments, LogStartOffsetIncrementReason, ProducerStateManager, ProducerStateManagerConfig, UnifiedLog, VerificationGuard}
+import org.apache.kafka.storage.internals.log.{AppendOrigin, CleanerConfig, EpochEntry, LeaderHwChange, LocalLog, LogAppendInfo, LogConfig, LogDirFailureChannel, LogLoader, LogManager, LogOffsetMetadata, LogOffsetsListener, LogReadInfo, LogSegments, LogStartOffsetIncrementReason, ProducerStateManager, ProducerStateManagerConfig, UnifiedLog, VerificationGuard}
 import org.apache.kafka.storage.log.metrics.BrokerTopicStats
 import org.junit.jupiter.params.ParameterizedTest
-import org.junit.jupiter.params.provider.ValueSource
+import org.junit.jupiter.params.provider.{CsvSource, EnumSource, ValueSource}
 
 import java.lang
 import java.util
@@ -4070,5 +4072,1024 @@ class PartitionTest extends AbstractPartitionTest {
 
     partition.setLog(mockLog, false)
     assertThrows(classOf[PolicyViolationException], () =>  partition.deleteRecordsOnLeader(1L))
+  }
+
+  // ---------------------------------------------------------------------------------------------------------
+  // Partition deletion: write fence, seal, drain evaluation by the leader, start offset of a recreated ID
+  // ---------------------------------------------------------------------------------------------------------
+
+  private def drainRegistration(
+    leader: Int,
+    isr: Array[Int],
+    leaderEpoch: Int,
+    partitionEpoch: Int,
+    startLeaderEpoch: Int,
+    startOffset: Long
+  ): PartitionRegistration = {
+    val replicas = Array(brokerId, remoteReplicaId)
+    new PartitionRegistration.Builder()
+      .setLeader(leader)
+      .setLeaderRecoveryState(LeaderRecoveryState.RECOVERED)
+      .setLeaderEpoch(leaderEpoch)
+      .setIsr(isr)
+      .setPartitionEpoch(partitionEpoch)
+      .setReplicas(replicas)
+      .setDirectories(DirectoryId.unassignedArray(replicas.length))
+      .setStartLeaderEpoch(startLeaderEpoch)
+      .setStartOffset(startOffset)
+      .build()
+  }
+
+  /**
+   * Makes the local replica the leader of the partition, whose replicas are this broker and one follower.
+   */
+  private def leadPartition(
+    isr: Array[Int] = Array(brokerId, remoteReplicaId),
+    leaderEpoch: Int = 5,
+    partitionEpoch: Int = 1,
+    startLeaderEpoch: Int = 0,
+    startOffset: Long = 0L,
+    isNew: Boolean = true
+  ): UnifiedLog = {
+    addBrokerEpochToMockMetadataCache(metadataCache, Array(brokerId, remoteReplicaId))
+    partition.makeLeader(drainRegistration(brokerId, isr, leaderEpoch, partitionEpoch, startLeaderEpoch, startOffset),
+      isNew, offsetCheckpoints, topicId)
+    assertTrue(partition.isLeader)
+    assertEquals(leaderEpoch, partition.getLeaderEpoch)
+    assertEquals(partitionEpoch, partition.getPartitionEpoch)
+    partition.localLogOrException
+  }
+
+  /**
+   * Makes the local replica a follower of the other replica of the partition.
+   */
+  private def followPartition(
+    leaderEpoch: Int = 5,
+    partitionEpoch: Int = 1,
+    startLeaderEpoch: Int = 0,
+    startOffset: Long = 0L,
+    isNew: Boolean = true
+  ): UnifiedLog = {
+    partition.makeFollower(drainRegistration(remoteReplicaId, Array(brokerId, remoteReplicaId), leaderEpoch,
+      partitionEpoch, startLeaderEpoch, startOffset), isNew, offsetCheckpoints, topicId)
+    assertFalse(partition.isLeader)
+    partition.localLogOrException
+  }
+
+  /** Has to be called before the log of the partition is created. */
+  private def setTopicMinInSyncReplicas(minInSyncReplicas: Int): Unit =
+    configRepository.setTopicConfig(topicPartition.topic, TopicConfig.MIN_IN_SYNC_REPLICAS_CONFIG, minInSyncReplicas.toString)
+
+  private def appendData(value: String, origin: AppendOrigin = AppendOrigin.CLIENT, requiredAcks: Int = 1): LogAppendInfo =
+    partition.appendRecordsToLeader(MemoryRecords.withRecords(Compression.NONE, new SimpleRecord(value.getBytes)),
+      origin, requiredAcks, RequestLocal.withThreadConfinedCaching)
+
+  private def appendMarker(
+    producerId: Long = 1L,
+    requiredAcks: Int = -1,
+    markerType: ControlRecordType = ControlRecordType.COMMIT
+  ): LogAppendInfo = {
+    partition.appendRecordsToLeader(
+      MemoryRecords.withEndTransactionMarker(producerId, 0.toShort, new EndTransactionMarker(markerType, 0)),
+      AppendOrigin.COORDINATOR, requiredAcks, RequestLocal.withThreadConfinedCaching,
+      transactionVersion = TransactionVersion.TV_1.featureLevel())
+  }
+
+  /** Appends the first record of a transaction, which stays open until its marker is appended. */
+  private def appendOpenTransaction(producerId: Long = 1L): LogAppendInfo = {
+    val records = createTransactionalRecords(util.List.of(new SimpleRecord("in-transaction".getBytes)),
+      baseOffset = 0L, producerId = producerId)
+    val verificationGuard = partition.maybeStartTransactionVerification(producerId, 0, 0.toShort, supportsEpochBump = true)
+    partition.appendRecordsToLeader(records, AppendOrigin.CLIENT, requiredAcks = 1,
+      RequestLocal.withThreadConfinedCaching, verificationGuard)
+  }
+
+  /** The follower fetches up to the log end, which lets the leader advance the high watermark. */
+  private def replicateToFollower(log: UnifiedLog): Unit =
+    fetchFollower(partition, replicaId = remoteReplicaId, fetchOffset = log.logEndOffset, logStartOffset = log.logStartOffset)
+
+  private def recordValues(log: UnifiedLog): List[String] =
+    log.read(log.logStartOffset, 1024 * 1024, FetchIsolation.LOG_END, true).records.batches.asScala
+      .filterNot((batch: RecordBatch) => batch.isControlBatch).flatMap((batch: RecordBatch) => batch.streamingIterator(BufferSupplier.NO_CACHING).asScala)
+      .map(record => Utils.utf8(record.value)).toList
+
+  private def confirmationStatus(leaderEpoch: Int = 5, partitionEpoch: Int = 1, metadataOffset: Long = 1000L): PartitionDrainStatus =
+    partition.partitionDrainStatus(topicId.get, leaderEpoch, partitionEpoch, metadataOffset, isSealed = false).get
+
+  private def finalOffsetStatus(leaderEpoch: Int = 5, partitionEpoch: Int = 1, metadataOffset: Long = 1000L): PartitionDrainStatus =
+    partition.partitionDrainStatus(topicId.get, leaderEpoch, partitionEpoch, metadataOffset, isSealed = true).get
+
+  // ---- Write states and appends ----
+
+  @Test
+  def testDrainWriteStateIsOpenByDefault(): Unit = {
+    assertEquals(WriteState.OPEN, partition.currentDrainWriteState)
+    val log = leadPartition(isr = Array(brokerId))
+    assertEquals(WriteState.OPEN, partition.currentDrainWriteState)
+
+    assertEquals(0L, appendData("value").firstOffset)
+    assertEquals(1L, appendMarker().firstOffset)
+    assertEquals(2L, log.logEndOffset)
+    assertEquals(2L, log.highWatermark)
+  }
+
+  @ParameterizedTest
+  @EnumSource(classOf[AppendOrigin])
+  def testAppendOutcomeOfFencedPartitionByOrigin(origin: AppendOrigin): Unit = {
+    val log = leadPartition(isr = Array(brokerId))
+    appendData("before-the-fence")
+    partition.setDrainWriteState(WriteState.FENCED)
+
+    if (origin == AppendOrigin.COORDINATOR) {
+      // Only the transaction coordinator may still append: the markers of the transactions that are in the log.
+      val info = appendMarker()
+      assertEquals(1L, info.firstOffset)
+      assertEquals(1L, info.lastOffset)
+      assertEquals(2L, log.logEndOffset)
+      assertEquals(2L, log.highWatermark)
+    } else {
+      Seq(-1, 1, 0).foreach { acks =>
+        val exception = assertThrows(classOf[NotLeaderOrFollowerException], () => appendData("rejected", origin, acks))
+        assertTrue(exception.getMessage.contains(topicPartition.toString), exception.getMessage)
+      }
+      assertEquals(1L, log.logEndOffset)
+    }
+    assertEquals(List("before-the-fence"), recordValues(log))
+  }
+
+  @ParameterizedTest
+  @EnumSource(classOf[AppendOrigin])
+  def testAppendOutcomeOfSealedPartitionByOrigin(origin: AppendOrigin): Unit = {
+    val log = leadPartition(isr = Array(brokerId))
+    appendData("before-the-seal")
+    partition.setDrainWriteState(WriteState.SEALED)
+
+    if (origin == AppendOrigin.COORDINATOR) {
+      // A marker is acknowledged without being written.
+      val info = appendMarker()
+      assertEquals(0L, info.numMessages)
+    } else {
+      Seq(-1, 1, 0).foreach { acks =>
+        assertThrows(classOf[NotLeaderOrFollowerException], () => appendData("rejected", origin, acks))
+      }
+    }
+    // Nothing more is appended to a sealed partition, whoever asks.
+    assertEquals(1L, log.logEndOffset)
+    assertEquals(1L, log.highWatermark)
+    assertEquals(List("before-the-seal"), recordValues(log))
+  }
+
+  @ParameterizedTest
+  @EnumSource(value = classOf[WriteState], names = Array("FENCED", "SEALED"))
+  def testIdempotentAndTransactionalDataRejectedWhenNotOpen(state: WriteState): Unit = {
+    val log = leadPartition(isr = Array(brokerId))
+    partition.setDrainWriteState(state)
+
+    val idempotent = createIdempotentRecords(util.List.of(new SimpleRecord("idempotent".getBytes)), baseOffset = 0L)
+    assertThrows(classOf[NotLeaderOrFollowerException], () => partition.appendRecordsToLeader(idempotent,
+      AppendOrigin.CLIENT, requiredAcks = -1, RequestLocal.withThreadConfinedCaching))
+    val transactional = createTransactionalRecords(util.List.of(new SimpleRecord("transactional".getBytes)), baseOffset = 0L)
+    assertThrows(classOf[NotLeaderOrFollowerException], () => partition.appendRecordsToLeader(transactional,
+      AppendOrigin.CLIENT, requiredAcks = -1, RequestLocal.withThreadConfinedCaching))
+
+    assertEquals(0L, log.logEndOffset)
+    assertTrue(log.firstUnstableOffset().isEmpty)
+  }
+
+  @ParameterizedTest
+  @EnumSource(value = classOf[ControlRecordType], names = Array("COMMIT", "ABORT"))
+  def testFencedPartitionAppendsMarkerOfOpenTransaction(markerType: ControlRecordType): Unit = {
+    val log = leadPartition()
+    appendOpenTransaction()
+    replicateToFollower(log)
+    assertEquals(Optional.of(0L), log.firstUnstableOffset())
+
+    partition.setDrainWriteState(WriteState.FENCED)
+    val info = appendMarker(markerType = markerType)
+
+    assertEquals(1L, info.firstOffset)
+    assertEquals(1L, info.lastOffset)
+    assertEquals(2L, log.logEndOffset)
+    // The marker is appended like any record: it is committed once the follower has it.
+    assertEquals(1L, log.highWatermark)
+    assertTrue(log.firstUnstableOffset().isPresent)
+    assertEquals((false, Errors.NONE), partition.checkEnoughReplicasReachOffset(info.lastOffset + 1))
+    replicateToFollower(log)
+    assertEquals(2L, log.highWatermark)
+    assertTrue(log.firstUnstableOffset().isEmpty)
+    assertEquals((true, Errors.NONE), partition.checkEnoughReplicasReachOffset(info.lastOffset + 1))
+  }
+
+  @Test
+  def testFencedPartitionBelowMinIsrRejectsMarkerWithAcksAll(): Unit = {
+    setTopicMinInSyncReplicas(2)
+    val log = leadPartition(isr = Array(brokerId))
+    assertTrue(partition.isUnderMinIsr)
+    partition.setDrainWriteState(WriteState.FENCED)
+
+    // The write fence admits the marker, and the marker keeps the min.insync.replicas requirement of acks=all.
+    val exception = assertThrows(classOf[NotEnoughReplicasException], () => appendMarker(requiredAcks = -1))
+    assertTrue(exception.getMessage.contains("min.isr"), exception.getMessage)
+    assertEquals(0L, log.logEndOffset)
+
+    // With the whole ISR back, the marker is appended.
+    leadPartition(partitionEpoch = 2, isNew = false)
+    assertEquals(0L, appendMarker(requiredAcks = -1).firstOffset)
+    assertEquals(1L, log.logEndOffset)
+  }
+
+  @ParameterizedTest
+  @CsvSource(Array("COMMIT,-1", "ABORT,-1", "COMMIT,1", "ABORT,0"))
+  def testSealedPartitionAcknowledgesMarkerWithoutAppending(markerType: ControlRecordType, acks: Int): Unit = {
+    val log = leadPartition()
+    appendData("replicated")
+    appendData("unreplicated")
+    fetchFollower(partition, replicaId = remoteReplicaId, fetchOffset = 1L)
+    assertEquals(1L, log.highWatermark)
+    assertEquals(2L, log.logEndOffset)
+    partition.setDrainWriteState(WriteState.SEALED)
+
+    val info = appendMarker(requiredAcks = acks, markerType = markerType)
+
+    // The acknowledgement describes no records: its empty range lies at the high watermark.
+    assertEquals(1L, info.firstOffset)
+    assertEquals(0L, info.lastOffset)
+    assertEquals(0L, info.numMessages)
+    assertEquals(0, info.validBytes)
+    assertEquals(log.logStartOffset, info.logStartOffset)
+    assertEquals(LeaderHwChange.SAME, info.leaderHwChange)
+    assertTrue(info.recordErrors.isEmpty)
+    // The log end offset and the high watermark do not move.
+    assertEquals(2L, log.logEndOffset)
+    assertEquals(1L, log.highWatermark)
+    assertEquals(List("replicated", "unreplicated"), recordValues(log))
+    // A caller that waits for the "appended" records to be replicated is satisfied at once.
+    assertEquals((true, Errors.NONE), partition.checkEnoughReplicasReachOffset(info.lastOffset + 1))
+  }
+
+  @Test
+  def testSealedEmptyPartitionAcknowledgesMarkerAtOffsetZero(): Unit = {
+    val log = leadPartition()
+    partition.setDrainWriteState(WriteState.SEALED)
+
+    val info = appendMarker()
+
+    assertEquals(0L, info.firstOffset)
+    assertEquals(-1L, info.lastOffset)
+    assertEquals(0L, info.numMessages)
+    assertEquals(0L, log.logEndOffset)
+    assertEquals(0L, log.highWatermark)
+    assertEquals((true, Errors.NONE), partition.checkEnoughReplicasReachOffset(info.lastOffset + 1))
+  }
+
+  @Test
+  def testSealedPartitionBelowMinIsrAcknowledgesMarker(): Unit = {
+    setTopicMinInSyncReplicas(2)
+    val log = leadPartition(isr = Array(brokerId))
+    assertTrue(partition.isUnderMinIsr)
+    partition.setDrainWriteState(WriteState.SEALED)
+
+    // Nothing is written, so min.insync.replicas has nothing to protect and no acknowledgement to hold back.
+    val info = appendMarker(requiredAcks = -1)
+    assertEquals(0L, info.numMessages)
+    assertEquals(0L, log.logEndOffset)
+    assertEquals((true, Errors.NONE), partition.checkEnoughReplicasReachOffset(info.lastOffset + 1))
+  }
+
+  @Test
+  def testSealedPartitionLeavesAnOpenTransactionOpen(): Unit = {
+    // A partition is sealed only after its leader confirmed that no transaction is open. Should a transaction be
+    // open nevertheless, as after an unclean leader election, its marker is still not written.
+    val log = leadPartition(isr = Array(brokerId))
+    appendOpenTransaction()
+    partition.setDrainWriteState(WriteState.SEALED)
+
+    val info = appendMarker()
+
+    assertEquals(0L, info.numMessages)
+    assertEquals(1L, log.logEndOffset)
+    assertEquals(Optional.of(0L), log.firstUnstableOffset())
+  }
+
+  @ParameterizedTest
+  @EnumSource(value = classOf[WriteState], names = Array("FENCED", "SEALED"))
+  def testMarkerToFollowerOfDrainingPartitionIsRejected(state: WriteState): Unit = {
+    val log = followPartition()
+    partition.setDrainWriteState(state)
+
+    // Neither the fence nor the seal lets a follower answer for the leader.
+    assertThrows(classOf[NotLeaderOrFollowerException], () => appendMarker())
+    assertThrows(classOf[NotLeaderOrFollowerException], () => appendData("rejected"))
+    assertEquals(0L, log.logEndOffset)
+  }
+
+  @ParameterizedTest
+  @EnumSource(classOf[WriteState])
+  def testCheckEnoughReplicasReachOffsetBelowMinIsr(state: WriteState): Unit = {
+    setTopicMinInSyncReplicas(2)
+    val log = leadPartition()
+    appendData("replicated")
+    replicateToFollower(log)
+    assertEquals(1L, log.highWatermark)
+    // The ISR shrinks below min.insync.replicas after the record was replicated.
+    leadPartition(isr = Array(brokerId), partitionEpoch = 2, isNew = false)
+    assertTrue(partition.isUnderMinIsr)
+    partition.setDrainWriteState(state)
+
+    // Only a sealed partition, which appends nothing, ignores the size of the ISR.
+    val expectedError = if (state == WriteState.SEALED) Errors.NONE else Errors.NOT_ENOUGH_REPLICAS_AFTER_APPEND
+    assertEquals((true, expectedError), partition.checkEnoughReplicasReachOffset(1L))
+    assertEquals((true, expectedError), partition.checkEnoughReplicasReachOffset(0L))
+    // An offset that the high watermark has not reached keeps waiting in every state.
+    assertEquals((false, Errors.NONE), partition.checkEnoughReplicasReachOffset(2L))
+  }
+
+  @ParameterizedTest
+  @EnumSource(classOf[WriteState])
+  def testCheckEnoughReplicasReachOffsetOnFollower(state: WriteState): Unit = {
+    followPartition()
+    partition.setDrainWriteState(state)
+
+    assertEquals((false, Errors.NOT_LEADER_OR_FOLLOWER), partition.checkEnoughReplicasReachOffset(0L))
+  }
+
+  // ---- Transitions between the write states ----
+
+  @Test
+  def testDrainWriteStateTransitionsThroughTheDrainAndBackToOpen(): Unit = {
+    val log = leadPartition(isr = Array(brokerId))
+
+    // Write grace period: the partition is open.
+    assertEquals(0L, appendData("open").firstOffset)
+
+    partition.setDrainWriteState(WriteState.FENCED)
+    assertEquals(WriteState.FENCED, partition.currentDrainWriteState)
+    assertThrows(classOf[NotLeaderOrFollowerException], () => appendData("fenced"))
+    assertEquals(1L, appendMarker().firstOffset)
+    assertEquals(2L, log.logEndOffset)
+
+    partition.setDrainWriteState(WriteState.SEALED)
+    assertEquals(WriteState.SEALED, partition.currentDrainWriteState)
+    assertThrows(classOf[NotLeaderOrFollowerException], () => appendData("sealed"))
+    assertEquals(0L, appendMarker().numMessages)
+    assertEquals(2L, log.logEndOffset)
+
+    // Reopening lifts the seal and the write fence: the partition continues with its log.
+    partition.setDrainWriteState(WriteState.OPEN)
+    assertEquals(WriteState.OPEN, partition.currentDrainWriteState)
+    assertEquals(2L, appendData("reopened").firstOffset)
+    assertEquals(3L, appendMarker().firstOffset)
+    assertEquals(4L, log.logEndOffset)
+    assertEquals(List("open", "reopened"), recordValues(log))
+  }
+
+  @ParameterizedTest
+  @CsvSource(Array(
+    "OPEN,OPEN", "OPEN,FENCED", "OPEN,SEALED",
+    "FENCED,OPEN", "FENCED,FENCED", "FENCED,SEALED",
+    "SEALED,OPEN", "SEALED,FENCED", "SEALED,SEALED"))
+  def testEveryDrainWriteStateTransition(from: WriteState, to: WriteState): Unit = {
+    val log = leadPartition(isr = Array(brokerId))
+    partition.setDrainWriteState(from)
+    assertEquals(from, partition.currentDrainWriteState)
+
+    partition.setDrainWriteState(to)
+    assertEquals(to, partition.currentDrainWriteState)
+
+    to match {
+      case WriteState.OPEN =>
+        appendData("data")
+        appendMarker()
+        assertEquals(2L, log.logEndOffset)
+      case WriteState.FENCED =>
+        assertThrows(classOf[NotLeaderOrFollowerException], () => appendData("data"))
+        appendMarker()
+        assertEquals(1L, log.logEndOffset)
+      case WriteState.SEALED =>
+        assertThrows(classOf[NotLeaderOrFollowerException], () => appendData("data"))
+        appendMarker()
+        assertEquals(0L, log.logEndOffset)
+    }
+  }
+
+  @ParameterizedTest
+  @EnumSource(value = classOf[WriteState], names = Array("FENCED", "SEALED"))
+  def testDrainWriteStateSurvivesLeaderAndFollowerTransitions(state: WriteState): Unit = {
+    val log = leadPartition()
+    partition.setDrainWriteState(state)
+
+    followPartition(leaderEpoch = 6, partitionEpoch = 2, isNew = false)
+    assertEquals(state, partition.currentDrainWriteState)
+
+    leadPartition(leaderEpoch = 7, partitionEpoch = 3, isNew = false)
+    assertEquals(state, partition.currentDrainWriteState)
+    assertThrows(classOf[NotLeaderOrFollowerException], () => appendData("rejected"))
+    assertEquals(0L, log.logEndOffset)
+  }
+
+  @Test
+  def testSetDrainWriteStateWaitsForAppendThatAlreadyEnteredThePartition(): Unit = {
+    leadPartition(isr = Array(brokerId))
+    val appendEntered = new CountDownLatch(1)
+    val releaseAppend = new CountDownLatch(1)
+    val slowLog = spy(partition.localLogOrException)
+    doAnswer { invocation =>
+      appendEntered.countDown()
+      assertTrue(releaseAppend.await(15, TimeUnit.SECONDS))
+      invocation.callRealMethod()
+    }.when(slowLog).appendAsLeader(any(), anyInt(), any(), any(), any(), anyShort())
+    partition.setLog(slowLog, false)
+
+    val executor = Executors.newFixedThreadPool(2)
+    try {
+      val append = executor.submit[LogAppendInfo](() => appendData("in-flight"))
+      assertTrue(appendEntered.await(15, TimeUnit.SECONDS))
+
+      // The fence arrives while the append is inside the partition: it waits for the append to finish.
+      val fence = executor.submit[Unit](() => partition.setDrainWriteState(WriteState.FENCED))
+      assertThrows(classOf[TimeoutException], () => fence.get(300, TimeUnit.MILLISECONDS))
+      assertEquals(WriteState.OPEN, partition.currentDrainWriteState)
+
+      releaseAppend.countDown()
+      val info = append.get(15, TimeUnit.SECONDS)
+      fence.get(15, TimeUnit.SECONDS)
+      assertEquals(0L, info.firstOffset)
+      assertEquals(1L, slowLog.logEndOffset)
+      assertEquals(WriteState.FENCED, partition.currentDrainWriteState)
+      // No append that started under the previous state completes after the state was set.
+      assertThrows(classOf[NotLeaderOrFollowerException], () => appendData("after-the-fence"))
+      assertEquals(1L, slowLog.logEndOffset)
+    } finally {
+      releaseAppend.countDown()
+      executor.shutdownNow()
+    }
+  }
+
+  @Test
+  def testPartitionDrainStatusIsEvaluatedExclusivelyWithAppends(): Unit = {
+    leadPartition(isr = Array(brokerId))
+    partition.setDrainWriteState(WriteState.FENCED)
+    val appendEntered = new CountDownLatch(1)
+    val releaseAppend = new CountDownLatch(1)
+    val slowLog = spy(partition.localLogOrException)
+    doAnswer { invocation =>
+      appendEntered.countDown()
+      assertTrue(releaseAppend.await(15, TimeUnit.SECONDS))
+      invocation.callRealMethod()
+    }.when(slowLog).appendAsLeader(any(), anyInt(), any(), any(), any(), anyShort())
+    partition.setLog(slowLog, false)
+
+    val executor = Executors.newFixedThreadPool(2)
+    try {
+      val marker = executor.submit[LogAppendInfo](() => appendMarker())
+      assertTrue(appendEntered.await(15, TimeUnit.SECONDS))
+
+      // The evaluation must not see the log between the append of the marker and the high watermark update.
+      val status = executor.submit[PartitionDrainStatus](() => confirmationStatus())
+      assertThrows(classOf[TimeoutException], () => status.get(300, TimeUnit.MILLISECONDS))
+
+      releaseAppend.countDown()
+      assertEquals(0L, marker.get(15, TimeUnit.SECONDS).firstOffset)
+      assertTrue(status.get(15, TimeUnit.SECONDS).ready())
+      assertEquals(1L, slowLog.logEndOffset)
+      assertEquals(1L, slowLog.highWatermark)
+    } finally {
+      releaseAppend.countDown()
+      executor.shutdownNow()
+    }
+  }
+
+  // ---- Replication and reads are unaffected ----
+
+  @ParameterizedTest
+  @EnumSource(classOf[WriteState])
+  def testFollowerAppendsAreUnaffectedByDrainWriteState(state: WriteState): Unit = {
+    val log = followPartition()
+    partition.setDrainWriteState(state)
+
+    // A follower of a draining partition keeps replicating, so that it can take over the leadership.
+    val records = createRecords(util.List.of(new SimpleRecord("k1".getBytes, "v1".getBytes),
+      new SimpleRecord("k2".getBytes, "v2".getBytes)), baseOffset = 0L, partitionLeaderEpoch = 5)
+    val info = partition.appendRecordsToFollowerOrFutureReplica(records, isFuture = false, partitionLeaderEpoch = 5).get
+
+    assertEquals(0L, info.firstOffset)
+    assertEquals(1L, info.lastOffset)
+    assertEquals(2L, log.logEndOffset)
+    assertEquals(state, partition.currentDrainWriteState)
+  }
+
+  @ParameterizedTest
+  @EnumSource(value = classOf[WriteState], names = Array("FENCED", "SEALED"))
+  def testFencedOrSealedLeaderServesFetchesAndAdvancesHighWatermark(state: WriteState): Unit = {
+    val log = leadPartition()
+    appendData("first")
+    appendData("second")
+    assertEquals(0L, log.highWatermark)
+    partition.setDrainWriteState(state)
+
+    // The follower catches up after the fence or the seal.
+    val followerRead = fetchFollower(partition, replicaId = remoteReplicaId, fetchOffset = 0L)
+    assertEquals(2, followerRead.fetchedData.records.records.asScala.size)
+    assertEquals(0L, log.highWatermark)
+    replicateToFollower(log)
+    assertEquals(2L, log.highWatermark)
+
+    // Consumers read the remaining data.
+    val consumerRead = fetchConsumer(partition, fetchOffset = 0L, leaderEpoch = None, clientMetadata = None)
+    assertEquals(2, consumerRead.fetchedData.records.records.asScala.size)
+    assertEquals(2L, consumerRead.highWatermark)
+  }
+
+  // ---- What the leader reports to the controller ----
+
+  @ParameterizedTest
+  @ValueSource(booleans = Array(true, false))
+  def testPartitionDrainStatusOfFollowerIsEmpty(isSealed: Boolean): Unit = {
+    followPartition()
+    partition.setDrainWriteState(if (isSealed) WriteState.SEALED else WriteState.FENCED)
+
+    assertEquals(None, partition.partitionDrainStatus(topicId.get, 5, 1, 1000L, isSealed))
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = Array(true, false))
+  def testPartitionDrainStatusOfFormerLeaderIsEmpty(isSealed: Boolean): Unit = {
+    leadPartition(isr = Array(brokerId))
+    partition.setDrainWriteState(if (isSealed) WriteState.SEALED else WriteState.FENCED)
+    assertTrue(partition.partitionDrainStatus(topicId.get, 5, 1, 1000L, isSealed).get.ready())
+
+    followPartition(leaderEpoch = 6, partitionEpoch = 2, isNew = false)
+
+    // Neither the epochs of its leadership nor the current ones make a follower report.
+    assertEquals(None, partition.partitionDrainStatus(topicId.get, 5, 1, 1000L, isSealed))
+    assertEquals(None, partition.partitionDrainStatus(topicId.get, 6, 2, 1000L, isSealed))
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = Array(true, false))
+  def testPartitionDrainStatusForAnotherTopicIdIsEmpty(isSealed: Boolean): Unit = {
+    leadPartition(isr = Array(brokerId))
+    partition.setDrainWriteState(if (isSealed) WriteState.SEALED else WriteState.FENCED)
+
+    // A topic of the same name was deleted and created again: the status of its partition is not this one.
+    assertEquals(None, partition.partitionDrainStatus(Uuid.randomUuid(), 5, 1, 1000L, isSealed))
+    assertTrue(partition.partitionDrainStatus(topicId.get, 5, 1, 1000L, isSealed).isDefined)
+  }
+
+  @ParameterizedTest
+  @CsvSource(Array(
+    "OPEN,false,the write fence of the draining partition is not installed",
+    "SEALED,false,the write fence of the draining partition is not installed",
+    "OPEN,true,the seal of the draining partition is not installed",
+    "FENCED,true,the seal of the draining partition is not installed"))
+  def testPartitionDrainStatusRequiresTheMatchingWriteState(state: WriteState, isSealed: Boolean, expectedReason: String): Unit = {
+    leadPartition(isr = Array(brokerId))
+    partition.setDrainWriteState(state)
+
+    // The broker reports only after it has applied the record that fenced or sealed the partition.
+    val status = partition.partitionDrainStatus(topicId.get, 5, 1, 1000L, isSealed).get
+    assertFalse(status.ready())
+    assertEquals(expectedReason, status.blockedReason)
+    assertFalse(status.isFinalOffset)
+    assertEquals(PartitionDrainStatus.NO_LOG_END_OFFSET, status.logEndOffset)
+  }
+
+  @ParameterizedTest
+  @CsvSource(Array("4,1", "6,1", "5,0", "5,2", "4,0", "6,2"))
+  def testPartitionDrainStatusRequiresTheEpochsOfTheAppliedMetadata(expectedLeaderEpoch: Int, expectedPartitionEpoch: Int): Unit = {
+    leadPartition(isr = Array(brokerId), leaderEpoch = 5, partitionEpoch = 1)
+
+    Seq(false -> WriteState.FENCED, true -> WriteState.SEALED).foreach { case (isSealed, state) =>
+      partition.setDrainWriteState(state)
+      val status = partition.partitionDrainStatus(topicId.get, expectedLeaderEpoch, expectedPartitionEpoch, 1000L, isSealed).get
+      assertFalse(status.ready())
+      assertEquals("partition epochs do not match applied metadata", status.blockedReason)
+      // The status names the epochs that it was asked about, and no offset.
+      assertEquals(expectedLeaderEpoch, status.leaderEpoch)
+      assertEquals(expectedPartitionEpoch, status.partitionEpoch)
+      assertFalse(status.isFinalOffset)
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = Array(true, false))
+  def testPartitionDrainStatusWithoutLeaderLog(isSealed: Boolean): Unit = {
+    leadPartition(isr = Array(brokerId))
+    partition.setDrainWriteState(if (isSealed) WriteState.SEALED else WriteState.FENCED)
+    partition.log = None
+
+    val status = partition.partitionDrainStatus(topicId.get, 5, 1, 1000L, isSealed).get
+    assertFalse(status.ready())
+    assertEquals("leader log is unavailable", status.blockedReason)
+    assertFalse(status.isFinalOffset)
+  }
+
+  @Test
+  def testPartitionDrainConfirmationOfFullyReplicatedPartition(): Unit = {
+    val log = leadPartition()
+    appendData("value")
+    replicateToFollower(log)
+    partition.setDrainWriteState(WriteState.FENCED)
+
+    val status = confirmationStatus(metadataOffset = 4711L)
+
+    assertEquals(new PartitionDrainStatus(topicId.get, topicPartition.partition, 5, 1, 4711L,
+      PartitionDrainStatus.NO_LOG_END_OFFSET, ""), status)
+    assertTrue(status.ready())
+    // A confirmation carries no offset: the log of a fenced partition can still grow by markers.
+    assertFalse(status.isFinalOffset)
+    assertEquals(-1L, status.logEndOffset)
+  }
+
+  @Test
+  def testPartitionDrainConfirmationOfEmptyPartition(): Unit = {
+    leadPartition()
+    partition.setDrainWriteState(WriteState.FENCED)
+
+    assertTrue(confirmationStatus().ready())
+  }
+
+  @Test
+  def testPartitionDrainConfirmationBlockedByOpenTransaction(): Unit = {
+    val log = leadPartition()
+    appendOpenTransaction()
+    replicateToFollower(log)
+    assertEquals(log.logEndOffset, log.highWatermark)
+    partition.setDrainWriteState(WriteState.FENCED)
+
+    // The log is fully replicated, and the transaction in it has no outcome yet.
+    val status = confirmationStatus()
+    assertFalse(status.ready())
+    assertEquals("transaction is unresolved or its marker is unreplicated", status.blockedReason)
+    assertFalse(status.isFinalOffset)
+  }
+
+  @ParameterizedTest
+  @EnumSource(value = classOf[ControlRecordType], names = Array("COMMIT", "ABORT"))
+  def testPartitionDrainConfirmationBlockedUntilMarkerIsReplicated(markerType: ControlRecordType): Unit = {
+    val log = leadPartition()
+    appendOpenTransaction()
+    replicateToFollower(log)
+    partition.setDrainWriteState(WriteState.FENCED)
+
+    appendMarker(markerType = markerType)
+    assertEquals(2L, log.logEndOffset)
+    assertEquals(1L, log.highWatermark)
+    assertEquals("transaction is unresolved or its marker is unreplicated", confirmationStatus().blockedReason)
+
+    replicateToFollower(log)
+    assertTrue(log.firstUnstableOffset().isEmpty)
+    assertTrue(confirmationStatus().ready())
+  }
+
+  @Test
+  def testPartitionDrainConfirmationBlockedByOneOfSeveralTransactions(): Unit = {
+    val log = leadPartition(isr = Array(brokerId))
+    appendOpenTransaction(producerId = 1L)
+    appendOpenTransaction(producerId = 2L)
+    partition.setDrainWriteState(WriteState.FENCED)
+
+    appendMarker(producerId = 1L)
+    assertEquals(Optional.of(1L), log.firstUnstableOffset())
+    assertFalse(confirmationStatus().ready())
+
+    appendMarker(producerId = 2L, markerType = ControlRecordType.ABORT)
+    assertTrue(log.firstUnstableOffset().isEmpty)
+    assertTrue(confirmationStatus().ready())
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = Array(true, false))
+  def testPartitionDrainStatusBlockedWhileRecordsAreNotFullyReplicated(isSealed: Boolean): Unit = {
+    val log = leadPartition()
+    appendData("unreplicated")
+    assertEquals(0L, log.highWatermark)
+    assertEquals(1L, log.logEndOffset)
+    partition.setDrainWriteState(if (isSealed) WriteState.SEALED else WriteState.FENCED)
+
+    val blocked = partition.partitionDrainStatus(topicId.get, 5, 1, 1000L, isSealed).get
+    assertFalse(blocked.ready())
+    assertEquals("log records are not fully replicated", blocked.blockedReason)
+    // No offset is reported before consumers can read up to it.
+    assertFalse(blocked.isFinalOffset)
+
+    replicateToFollower(log)
+    val ready = partition.partitionDrainStatus(topicId.get, 5, 1, 1000L, isSealed).get
+    assertTrue(ready.ready())
+    assertEquals(if (isSealed) 1L else PartitionDrainStatus.NO_LOG_END_OFFSET, ready.logEndOffset)
+  }
+
+  @Test
+  def testPartitionDrainConfirmationBlockedWhileIsrChangeIsInFlight(): Unit = {
+    val log = leadPartition()
+    partition.setDrainWriteState(WriteState.FENCED)
+    assertTrue(confirmationStatus().ready())
+
+    // The follower stops fetching, and the leader asks the controller to remove it from the ISR.
+    time.sleep(partition.replicaLagTimeMaxMs + 1)
+    partition.maybeShrinkIsr()
+    assertTrue(partition.partitionState.isInflight)
+    assertEquals(log.logEndOffset, log.highWatermark)
+
+    // The partition epoch is about to change, so a confirmation at the current one would be void at once.
+    val blocked = confirmationStatus()
+    assertFalse(blocked.ready())
+    assertEquals("ISR update is in progress", blocked.blockedReason)
+
+    // The controller commits the new ISR at the next partition epoch.
+    alterPartitionManager.completeIsrUpdate(2)
+    assertFalse(partition.partitionState.isInflight)
+    assertEquals(2, partition.getPartitionEpoch)
+    assertEquals("partition epochs do not match applied metadata", confirmationStatus(partitionEpoch = 1).blockedReason)
+    assertTrue(confirmationStatus(partitionEpoch = 2).ready())
+  }
+
+  @Test
+  def testPartitionDrainConfirmationBlockedWhileIsrExpansionIsInFlight(): Unit = {
+    val log = leadPartition(isr = Array(brokerId))
+    appendData("value")
+    partition.setDrainWriteState(WriteState.FENCED)
+    assertTrue(confirmationStatus().ready())
+
+    // The follower catches up, and the leader asks the controller to add it to the ISR.
+    replicateToFollower(log)
+    assertTrue(partition.partitionState.isInflight)
+    assertEquals(log.logEndOffset, log.highWatermark)
+    assertEquals("ISR update is in progress", confirmationStatus().blockedReason)
+
+    alterPartitionManager.completeIsrUpdate(2)
+    assertFalse(partition.partitionState.isInflight)
+    assertEquals(util.Set.of(brokerId, remoteReplicaId), partition.partitionState.isr)
+    assertTrue(confirmationStatus(partitionEpoch = 2).ready())
+  }
+
+  @Test
+  def testSealedPartitionReportsFinalOffsetWhileIsrChangeIsInFlight(): Unit = {
+    val log = leadPartition(isr = Array(brokerId))
+    appendData("value")
+    partition.setDrainWriteState(WriteState.SEALED)
+    // The follower catches up, and the leader asks the controller to add it to the ISR.
+    replicateToFollower(log)
+    assertTrue(partition.partitionState.isInflight)
+    assertEquals(log.logEndOffset, log.highWatermark)
+
+    // Nothing can be appended to a sealed partition, so its log end is final whatever the ISR becomes.
+    val status = finalOffsetStatus()
+    assertTrue(status.ready())
+    assertEquals(1L, status.logEndOffset)
+  }
+
+  @Test
+  def testSealedPartitionReportsFinalOffset(): Unit = {
+    val log = leadPartition()
+    (1 to 3).foreach(i => appendData(s"value-$i"))
+    replicateToFollower(log)
+    partition.setDrainWriteState(WriteState.SEALED)
+
+    val status = finalOffsetStatus(metadataOffset = 4711L)
+
+    assertEquals(new PartitionDrainStatus(topicId.get, topicPartition.partition, 5, 1, 4711L, 3L, ""), status)
+    assertTrue(status.ready())
+    assertTrue(status.isFinalOffset)
+    // The report does not change the log, and markers that arrive later do not change the offset.
+    appendMarker()
+    assertEquals(status, finalOffsetStatus(metadataOffset = 4711L))
+  }
+
+  @Test
+  def testSealedEmptyPartitionReportsFinalOffsetZero(): Unit = {
+    leadPartition()
+    partition.setDrainWriteState(WriteState.SEALED)
+
+    val status = finalOffsetStatus()
+    assertTrue(status.ready())
+    assertTrue(status.isFinalOffset)
+    assertEquals(0L, status.logEndOffset)
+  }
+
+  @Test
+  def testSealedPartitionReportsFinalOffsetDespiteAnOpenTransaction(): Unit = {
+    // A sealed partition is removed without a new confirmation: only the high watermark matters for the offset.
+    val log = leadPartition(isr = Array(brokerId))
+    appendOpenTransaction()
+    assertTrue(log.firstUnstableOffset().isPresent)
+    partition.setDrainWriteState(WriteState.SEALED)
+
+    val status = finalOffsetStatus()
+    assertTrue(status.ready())
+    assertEquals(1L, status.logEndOffset)
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = Array(true, false))
+  def testPartitionDrainStatusIsReadyWithIsrBelowMinIsr(isSealed: Boolean): Unit = {
+    setTopicMinInSyncReplicas(2)
+    val log = leadPartition()
+    appendData("replicated")
+    replicateToFollower(log)
+    assertEquals(1L, log.highWatermark)
+    // The ISR shrinks below min.insync.replicas after the log was fully replicated.
+    leadPartition(isr = Array(brokerId), partitionEpoch = 2, isNew = false)
+    assertTrue(partition.isUnderMinIsr)
+    partition.setDrainWriteState(if (isSealed) WriteState.SEALED else WriteState.FENCED)
+
+    // No transaction is open and nothing waits for replication: the size of the ISR is no condition.
+    val status = partition.partitionDrainStatus(topicId.get, 5, 2, 1000L, isSealed).get
+    assertTrue(status.ready(), status.blockedReason)
+    assertEquals(if (isSealed) 1L else PartitionDrainStatus.NO_LOG_END_OFFSET, status.logEndOffset)
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = Array(true, false))
+  def testPartitionDrainStatusBelowMinIsrWaitsForUnreplicatedRecords(isSealed: Boolean): Unit = {
+    setTopicMinInSyncReplicas(2)
+    val log = leadPartition()
+    appendData("unreplicated")
+    // The ISR shrinks below min.insync.replicas while a record is unreplicated: a leader below
+    // min.insync.replicas does not advance its high watermark.
+    leadPartition(isr = Array(brokerId), partitionEpoch = 2, isNew = false)
+    assertTrue(partition.isUnderMinIsr)
+    assertEquals(0L, log.highWatermark)
+    partition.setDrainWriteState(if (isSealed) WriteState.SEALED else WriteState.FENCED)
+
+    val blocked = partition.partitionDrainStatus(topicId.get, 5, 2, 1000L, isSealed).get
+    assertFalse(blocked.ready())
+    assertEquals("log records are not fully replicated", blocked.blockedReason)
+
+    // The follower rejoins the ISR and catches up.
+    leadPartition(partitionEpoch = 3, isNew = false)
+    replicateToFollower(log)
+    assertEquals(1L, log.highWatermark)
+    assertTrue(partition.partitionDrainStatus(topicId.get, 5, 3, 1000L, isSealed).get.ready())
+  }
+
+  @Test
+  def testPartitionDrainStatusFollowsTheDrainFromFenceToSeal(): Unit = {
+    val log = leadPartition()
+    appendData("value")
+    replicateToFollower(log)
+
+    // Write grace period: the partition is open and the broker has nothing to report.
+    assertFalse(confirmationStatus().ready())
+
+    partition.setDrainWriteState(WriteState.FENCED)
+    assertTrue(confirmationStatus().ready())
+    assertFalse(finalOffsetStatus().ready())
+
+    partition.setDrainWriteState(WriteState.SEALED)
+    assertFalse(confirmationStatus().ready())
+    assertEquals(1L, finalOffsetStatus().logEndOffset)
+
+    // Reopening the partition ends both.
+    partition.setDrainWriteState(WriteState.OPEN)
+    assertFalse(confirmationStatus().ready())
+    assertFalse(finalOffsetStatus().ready())
+  }
+
+  // ---- Start offset of a partition whose ID was created again ----
+
+  @Test
+  def testMakeLeaderStartsNewEmptyLogAtStartOffset(): Unit = {
+    val log = leadPartition(isr = Array(brokerId), leaderEpoch = 8, startLeaderEpoch = 8, startOffset = 100L)
+
+    // The start offset is the log start offset and the offset of the first new record.
+    assertEquals(100L, log.logStartOffset)
+    assertEquals(100L, log.logEndOffset)
+    assertEquals(100L, log.highWatermark)
+    assertEquals(Optional.of(new EpochEntry(8, 100L)), log.leaderEpochCache.earliestEntry)
+    assertEquals(Optional.of(8: Integer), log.leaderEpochCache.latestEpoch)
+
+    val info = appendData("first-new-record")
+    assertEquals(100L, info.firstOffset)
+    assertEquals(101L, log.logEndOffset)
+    assertEquals(101L, log.highWatermark)
+    assertEquals(100L, log.logStartOffset)
+    assertEquals(List("first-new-record"), recordValues(log))
+    // Leader epochs and offsets continue: nothing in the log is below the start.
+    assertEquals(Optional.of(new EpochEntry(8, 100L)), log.leaderEpochCache.earliestEntry)
+  }
+
+  @Test
+  def testMakeFollowerStartsNewEmptyLogAtStartOffset(): Unit = {
+    val log = followPartition(leaderEpoch = 8, startLeaderEpoch = 8, startOffset = 100L)
+
+    assertEquals(100L, log.logStartOffset)
+    assertEquals(100L, log.logEndOffset)
+    assertEquals(100L, log.highWatermark)
+    assertTrue(log.leaderEpochCache.latestEpoch.isEmpty)
+
+    // The follower then replicates from the leader, whose log starts at the same offset.
+    val records = createRecords(util.List.of(new SimpleRecord("k1".getBytes, "v1".getBytes)), baseOffset = 100L,
+      partitionLeaderEpoch = 8)
+    val info = partition.appendRecordsToFollowerOrFutureReplica(records, isFuture = false, partitionLeaderEpoch = 8).get
+    assertEquals(100L, info.firstOffset)
+    assertEquals(101L, log.logEndOffset)
+    assertEquals(100L, log.logStartOffset)
+    assertEquals(Optional.of(new EpochEntry(8, 100L)), log.leaderEpochCache.earliestEntry)
+  }
+
+  @ParameterizedTest
+  @CsvSource(Array("true,3", "true,6", "false,3", "false,6"))
+  def testStartOffsetLeavesLogThatAlreadyReachesItUntouched(leader: Boolean, startOffset: Long): Unit = {
+    // The replica already holds records of the recreated partition, up to or beyond the start offset.
+    val existingLog = logManager.getOrCreateLog(topicPartition, topicId.toJava)
+    seedLogData(existingLog, numRecords = 6, leaderEpoch = 4)
+
+    val log = if (leader) {
+      leadPartition(isr = Array(brokerId), leaderEpoch = 5, startLeaderEpoch = 4, startOffset = startOffset, isNew = false)
+    } else {
+      followPartition(leaderEpoch = 5, startLeaderEpoch = 4, startOffset = startOffset, isNew = false)
+    }
+
+    assertSame(existingLog, log)
+    assertEquals(0L, log.logStartOffset)
+    assertEquals(6L, log.logEndOffset)
+    assertEquals(6, recordValues(log).size)
+    assertEquals(Optional.of(new EpochEntry(4, 0L)), log.leaderEpochCache.earliestEntry)
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = Array(true, false))
+  def testStartOffsetZeroLeavesLogUntouched(leader: Boolean): Unit = {
+    // A partition ID that was never removed has start offset 0.
+    val existingLog = logManager.getOrCreateLog(topicPartition, topicId.toJava)
+    seedLogData(existingLog, numRecords = 4, leaderEpoch = 4)
+
+    val log = if (leader) leadPartition(isr = Array(brokerId), isNew = false) else followPartition(isNew = false)
+
+    assertSame(existingLog, log)
+    assertEquals(0L, log.logStartOffset)
+    assertEquals(4L, log.logEndOffset)
+    assertEquals(4, recordValues(log).size)
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = Array(true, false))
+  def testStartOffsetZeroLeavesNewEmptyLogAtZero(leader: Boolean): Unit = {
+    val log = if (leader) leadPartition(isr = Array(brokerId)) else followPartition()
+
+    assertEquals(0L, log.logStartOffset)
+    assertEquals(0L, log.logEndOffset)
+    assertEquals(0L, log.highWatermark)
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = Array(true, false))
+  def testStartOffsetRestartsLogThatEndsBeforeIt(leader: Boolean): Unit = {
+    // A replica whose log ends before the start offset holds nothing of the partition.
+    val existingLog = logManager.getOrCreateLog(topicPartition, topicId.toJava)
+    seedLogData(existingLog, numRecords = 3, leaderEpoch = 4)
+
+    val log = if (leader) {
+      leadPartition(isr = Array(brokerId), leaderEpoch = 8, startLeaderEpoch = 8, startOffset = 10L, isNew = false)
+    } else {
+      followPartition(leaderEpoch = 8, startLeaderEpoch = 8, startOffset = 10L, isNew = false)
+    }
+
+    assertSame(existingLog, log)
+    assertEquals(10L, log.logStartOffset)
+    assertEquals(10L, log.logEndOffset)
+    assertEquals(10L, log.highWatermark)
+    assertTrue(recordValues(log).isEmpty)
+    // The leader epochs of the discarded records are gone as well.
+    val expectedEpochs = if (leader) Optional.of(new EpochEntry(8, 10L)) else Optional.empty[EpochEntry]()
+    assertEquals(expectedEpochs, log.leaderEpochCache.earliestEntry)
+  }
+
+  @Test
+  def testStartOffsetIsAppliedOnlyOnce(): Unit = {
+    val log = leadPartition(isr = Array(brokerId), leaderEpoch = 8, partitionEpoch = 1, startLeaderEpoch = 8, startOffset = 100L)
+    appendData("first")
+    appendData("second")
+    assertEquals(102L, log.logEndOffset)
+
+    // Later changes of the partition carry the same start offset and must not restart the log.
+    leadPartition(leaderEpoch = 8, partitionEpoch = 2, startLeaderEpoch = 8, startOffset = 100L, isNew = false)
+    followPartition(leaderEpoch = 9, partitionEpoch = 3, startLeaderEpoch = 8, startOffset = 100L, isNew = false)
+    leadPartition(isr = Array(brokerId), leaderEpoch = 10, partitionEpoch = 4, startLeaderEpoch = 8, startOffset = 100L, isNew = false)
+
+    assertEquals(100L, log.logStartOffset)
+    assertEquals(102L, log.logEndOffset)
+    assertEquals(List("first", "second"), recordValues(log))
+    assertEquals(102L, appendData("third").firstOffset)
+  }
+
+  @Test
+  def testRecreatedPartitionCanBeFencedAndSealedAtItsStartOffset(): Unit = {
+    val log = leadPartition(isr = Array(brokerId), leaderEpoch = 8, startLeaderEpoch = 8, startOffset = 100L)
+
+    // The recreated partition is drained again before anything was written to it.
+    partition.setDrainWriteState(WriteState.FENCED)
+    assertTrue(confirmationStatus(leaderEpoch = 8).ready())
+    partition.setDrainWriteState(WriteState.SEALED)
+    val info = appendMarker()
+    assertEquals(100L, info.firstOffset)
+    assertEquals(100L, info.logStartOffset)
+
+    // Its final offset is the offset at which it started.
+    val status = finalOffsetStatus(leaderEpoch = 8)
+    assertTrue(status.ready())
+    assertEquals(100L, status.logEndOffset)
+    assertEquals(100L, log.logEndOffset)
   }
 }

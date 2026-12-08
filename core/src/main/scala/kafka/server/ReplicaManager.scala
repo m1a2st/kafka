@@ -46,6 +46,7 @@ import org.apache.kafka.common.utils.internals.Exit
 import org.apache.kafka.common.utils.{Time, Utils}
 import org.apache.kafka.coordinator.transaction.{AddPartitionsToTxnConfig, TransactionLogConfig}
 import org.apache.kafka.image.{LocalReplicaChanges, MetadataImage, TopicsDelta}
+import org.apache.kafka.image.LocalReplicaChanges.WriteState
 import org.apache.kafka.logger.StateChangeLogger
 import org.apache.kafka.metadata.LeaderConstants.NO_LEADER
 import org.apache.kafka.metadata.MetadataCache
@@ -179,7 +180,9 @@ class ReplicaManager(val config: KafkaConfig,
   /* epoch of the controller that last changed the leader */
   protected val localBrokerId = config.brokerId
   protected val allPartitions = new ConcurrentHashMap[TopicPartition, HostedPartition[Partition]]
-  private[server] val drainingPartitions: java.util.Set[TopicPartition] = ConcurrentHashMap.newKeySet[TopicPartition]()
+  // The local replicas of draining partitions whose writes are fenced or that are sealed. A replica that is not
+  // listed accepts every write.
+  private[server] val drainWriteStates = new ConcurrentHashMap[TopicPartition, WriteState]
   private val replicaStateChangeLock = new Object
   // Publish the image and its local drain candidates together only after applyDelta has installed their fences.
   @volatile private var appliedDrainState = ReplicaManager.AppliedDrainState(MetadataImage.EMPTY, immutable.Set.empty)
@@ -444,33 +447,30 @@ class ReplicaManager(val config: KafkaConfig,
   }
 
   /**
-   * Evaluate the draining partitions led by this broker.
-   * Report only fences and registrations already installed by applyDelta, independently of loader progress.
+   * Evaluate the draining partitions led by this broker for which the applied metadata is still missing something
+   * that only the leader can supply: a confirmation, at the current partition epoch, that a partition whose
+   * writes are fenced is safe to remove, or the final offset of a partition that is sealed.
+   * Report only fences, seals and registrations already installed by applyDelta, independently of loader progress.
    * Sampling must not take replicaStateChangeLock, which may be held during remote storage cleanup.
-   * The partition's leader/ISR lock guards fresh readiness against the published registration and fence.
+   * The partition's leader/ISR lock guards fresh readiness against the published registration and write state.
    */
-  def partitionDrainStatuses(): util.List[PartitionDrainStatus] = partitionDrainStatuses(onlyUnconfirmed = false)
-
-  /**
-   * Evaluate the draining partitions led by this broker that still need this broker to confirm that they are
-   * safe to remove. Forced drains need no confirmation, and a confirmation that the applied metadata already
-   * holds for the partition's current epoch is not evaluated again.
-   */
-  def unconfirmedPartitionDrainStatuses(): util.List[PartitionDrainStatus] = partitionDrainStatuses(onlyUnconfirmed = true)
-
-  private def partitionDrainStatuses(onlyUnconfirmed: Boolean): util.List[PartitionDrainStatus] = {
+  def pendingPartitionDrainStatuses(): util.List[PartitionDrainStatus] = {
     val appliedState = appliedDrainState
     val appliedImage = appliedState.image
     val statuses = new util.ArrayList[PartitionDrainStatus]()
     appliedState.partitions.foreach { topicPartition =>
       Option(appliedImage.topics().getTopic(topicPartition.topic())).foreach { topic =>
-        Option(topic.partitions().get(topicPartition.partition())).foreach { registration =>
-          val partitionId = topicPartition.partition()
-          val needsConfirmation = !topic.forcedDrainingPartitions().contains(partitionId) && !topic.isDrainConfirmed(partitionId)
-          if (topic.drainingPartitions().contains(partitionId) && registration.leader == localBrokerId &&
-              (!onlyUnconfirmed || needsConfirmation)) {
+        val partitionId = topicPartition.partition()
+        for {
+          registration <- Option(topic.partitions().get(partitionId))
+          drain <- Option(topic.drains().get(partitionId))
+          if registration.leader == localBrokerId && drain.writesFenced()
+        } {
+          val needsConfirmation = !drain.`sealed`() && !drain.isConfirmedAt(registration.partitionEpoch)
+          val needsFinalOffset = drain.`sealed`() && !drain.hasFinalOffset
+          if (needsConfirmation || needsFinalOffset) {
             onlinePartition(topicPartition).flatMap(_.partitionDrainStatus(topic.id(), registration.leaderEpoch,
-              registration.partitionEpoch, appliedImage.provenance().lastContainedOffset())).foreach(statuses.add)
+              registration.partitionEpoch, appliedImage.provenance().lastContainedOffset(), drain.`sealed`())).foreach(statuses.add)
           }
         }
       }
@@ -1416,23 +1416,18 @@ class ReplicaManager(val config: KafkaConfig,
           LogAppendSummary.fromAppendInfo(LogAppendInfo.UNKNOWN_LOG_APPEND_INFO),
           Optional.of(new InvalidTopicException(s"Cannot append to internal topic ${topicIdPartition.topic}")),
           false))
-      } else if (drainingPartitions.contains(topicIdPartition.topicPartition()) &&
-          origin != AppendOrigin.COORDINATOR) {
-        (topicIdPartition, new LogAppendResult(
-          LogAppendSummary.fromAppendInfo(LogAppendInfo.UNKNOWN_LOG_APPEND_INFO),
-          Optional.of(new NotLeaderOrFollowerException(
-            s"Cannot produce to partition ${topicIdPartition.topicPartition()} because it is being deleted")),
-          false))
       } else {
         try {
           val partition = getPartitionOrException(topicIdPartition)
           val info = partition.appendRecordsToLeader(records, origin, requiredAcks, requestLocal,
             verificationGuards.getOrElse(topicIdPartition.topicPartition(), VerificationGuard.SENTINEL), transactionVersion)
           val numAppendedMessages = info.numMessages
+          // A sealed partition acknowledges a transaction marker without writing it: no bytes came in.
+          val numAppendedBytes = if (info.validBytes > 0) records.sizeInBytes else 0
 
           // update stats for successfully appended bytes and messages as bytesInRate and messageInRate
-          brokerTopicStats.topicStats(topicIdPartition.topic).bytesInRate.mark(records.sizeInBytes)
-          brokerTopicStats.allTopicsStats.bytesInRate.mark(records.sizeInBytes)
+          brokerTopicStats.topicStats(topicIdPartition.topic).bytesInRate.mark(numAppendedBytes)
+          brokerTopicStats.allTopicsStats.bytesInRate.mark(numAppendedBytes)
           brokerTopicStats.topicStats(topicIdPartition.topic).messagesInRate.mark(numAppendedMessages)
           brokerTopicStats.allTopicsStats.messagesInRate.mark(numAppendedMessages)
 
@@ -2403,13 +2398,21 @@ class ReplicaManager(val config: KafkaConfig,
             val deletedTopicPartition = previousTopic
               .filter(_ => delta.topicWasDeleted(tp.topic()))
               .flatMap(topic => Option(topic.partitions().get(tp.partition())))
-            // A recreated ID keeps its topic ID and partition number, so a remote delete addressed to them could
-            // also remove segments already uploaded by the new incarnation. The old segments lie outside the new
-            // leader epoch lineage and are reclaimed by the new leader as unreferenced segments instead.
+            // A recreated ID keeps its topic ID and partition number. This broker requests no remote deletion for
+            // an ID that it observes as created again: the segments of the removed data end below the start offset
+            // of the partition and lie outside its leader epoch lineage, so its leader reclaims them.
             val recreated = changedTopic.exists(topicDelta => topicDelta.recreatedPartitions().contains(tp.partition()))
             val deleteRemoteLog = !recreated && (removedWithoutLeader || removedPartition.orElse(deletedTopicPartition)
               .exists(partition => partition.leader == config.nodeId))
-            new StopPartition(tp, true, deleteRemoteLog, false)
+            // A partition that was removed individually ends at its final offset, and its ID starts there when it
+            // is created again. Remote deletion is limited to the segments below that offset, so that a deletion
+            // which runs late can never reach a segment written after a recreation. Deleting a whole topic deletes
+            // every segment: its topic ID is never used again.
+            val finalOffset = changedTopic
+              .filter(topicDelta => topicDelta.removedPartitions().contains(tp.partition()))
+              .flatMap(topicDelta => Option(topicDelta.removedPartitionFinalOffset(tp.partition())))
+            val remoteLogDeletionEndOffset = finalOffset.map(offset => OptionalLong.of(offset)).getOrElse(OptionalLong.empty())
+            new StopPartition(tp, true, deleteRemoteLog, false, remoteLogDeletionEndOffset)
           }
           .toSet
         stateChangeLogger.info(s"Deleting ${deletes.size} partition(s).")
@@ -2422,38 +2425,34 @@ class ReplicaManager(val config: KafkaConfig,
               s"we got an unexpected ${e.getClass.getName} exception: ${e.getMessage}")
           }
         }
-        drainingPartitions.removeAll(localChanges.deletes)
+        localChanges.deletes.forEach(tp => drainWriteStates.remove(tp))
       }
 
-      // A recreated partition ID is a new incarnation and must start from an empty replica. The delta reports
+      // A recreated partition ID continues after deleted data and must start from an empty replica. The delta reports
       // recreations it can observe as deletes above; this also covers a local log that outlived its removal,
       // for example because an earlier delete failed.
-      val previousIncarnations = (localChanges.leaders.asScala ++ localChanges.followers.asScala).collect {
+      val replicasWithRemovedData = (localChanges.leaders.asScala ++ localChanges.followers.asScala).collect {
         case (tp, info) if logManager.getLog(tp).toScala.exists(log =>
-          LogManager.isPreviousIncarnationLog(info.partition.startLeaderEpoch, log)) =>
+          LogManager.holdsRemovedData(info.partition.startLeaderEpoch, log)) =>
           new StopPartition(tp, true, false, false)
       }.toSet
-      if (previousIncarnations.nonEmpty) {
-        stateChangeLogger.info(s"Deleting ${previousIncarnations.size} replica(s) of removed partition incarnations.")
-        stopPartitions(previousIncarnations).foreachEntry { (topicPartition, e) =>
-          stateChangeLogger.error(s"Unable to delete the replica of a removed incarnation of $topicPartition: " +
+      if (replicasWithRemovedData.nonEmpty) {
+        stateChangeLogger.info(s"Deleting ${replicasWithRemovedData.size} replica(s) that hold the data of removed partitions.")
+        stopPartitions(replicasWithRemovedData).foreachEntry { (topicPartition, e) =>
+          stateChangeLogger.error(s"Unable to delete the replica that holds removed data of $topicPartition: " +
             s"${e.getClass.getName}: ${e.getMessage}")
         }
-        previousIncarnations.foreach(sp => drainingPartitions.remove(sp.topicPartition))
+        replicasWithRemovedData.foreach(sp => drainWriteStates.remove(sp.topicPartition))
       }
 
-      // Install produce fences before newly acquired leadership can accept writes.
-      if (!localChanges.resumedPartitions.isEmpty) {
-        localChanges.resumedPartitions.asScala.foreach(tp => onlinePartition(tp).foreach(_.setDraining(false)))
-        drainingPartitions.removeAll(localChanges.resumedPartitions)
-        stateChangeLogger.info(s"Resumed ${localChanges.resumedPartitions.size} partition(s): " +
-          s"${localChanges.resumedPartitions}")
-      }
-      if (!localChanges.drainingPartitions.isEmpty) {
-        drainingPartitions.addAll(localChanges.drainingPartitions)
-        localChanges.drainingPartitions.asScala.foreach(tp => onlinePartition(tp).foreach(_.setDraining(true)))
-        stateChangeLogger.info(s"Marked ${localChanges.drainingPartitions.size} partition(s) as draining: " +
-          s"${localChanges.drainingPartitions}")
+      // Install write fences and seals before newly acquired leadership can accept writes. Only a replica whose
+      // state actually changes is touched: the delta also lists replicas whose drain record did not change.
+      localChanges.writeStates.forEach { (tp, state) =>
+        val previous = if (state == WriteState.OPEN) drainWriteStates.remove(tp) else drainWriteStates.put(tp, state)
+        if (Option(previous).getOrElse(WriteState.OPEN) != state) {
+          onlinePartition(tp).foreach(_.setDrainWriteState(state))
+          stateChangeLogger.info(s"The local replica of draining partition $tp is now $state.")
+        }
       }
 
       // Handle partitions which we are now the leader or follower for.
@@ -2481,7 +2480,18 @@ class ReplicaManager(val config: KafkaConfig,
         // We only want to update the directoryIds if DirectoryAssignment is supported!
         localChanges.directoryIds.forEach(maybeUpdateTopicAssignment)
       }
-      appliedDrainState = ReplicaManager.AppliedDrainState(newImage, drainingPartitions.asScala.toSet)
+      appliedDrainState = ReplicaManager.AppliedDrainState(newImage, drainWriteStates.keySet().asScala.toSet)
+    }
+  }
+
+  /**
+   * Give a partition object the write state that its replica has while the partition is drained. The object may
+   * have been created after the drain records were applied.
+   */
+  private def installDrainWriteState(partition: Partition): Unit = {
+    val state = drainWriteStates.getOrDefault(partition.topicPartition, WriteState.OPEN)
+    if (partition.currentDrainWriteState != state) {
+      partition.setDrainWriteState(state)
     }
   }
 
@@ -2498,7 +2508,7 @@ class ReplicaManager(val config: KafkaConfig,
     localLeaders.foreachEntry { (tp, info) =>
       getOrCreatePartition(tp, delta, info.topicId).foreach { case (partition, isNew) =>
         try {
-          partition.setDraining(drainingPartitions.contains(tp))
+          installDrainWriteState(partition)
           val partitionAssignedDirectoryId = directoryIds.find(_._1.topicPartition() == tp).map(_._2)
           partition.makeLeader(info.partition, isNew, offsetCheckpoints, Some(info.topicId), partitionAssignedDirectoryId)
 
@@ -2533,7 +2543,7 @@ class ReplicaManager(val config: KafkaConfig,
     localFollowers.foreachEntry { (tp, info) =>
       getOrCreatePartition(tp, delta, info.topicId).foreach { case (partition, isNew) =>
         try {
-          partition.setDraining(drainingPartitions.contains(tp))
+          installDrainWriteState(partition)
           followerTopicSet.add(tp.topic)
 
           // We always update the follower state.

@@ -277,6 +277,16 @@ class KafkaApis(val requestChannel: RequestChannel,
   }
 
   /**
+   * Whether a partition can be named by a request that reads or writes committed offsets: it exists, or it was
+   * removed from its topic and its ID has not been created again. A group can hold an offset for a removed
+   * partition, and its members commit their positions while they give the partition up. An ID that the topic
+   * never had is unknown.
+   */
+  private def partitionExistsOrWasRemoved(topic: String, partitionId: Int): Boolean = {
+    metadataCache.getLeaderAndIsr(topic, partitionId).isPresent || metadataCache.isPartitionRemoved(topic, partitionId)
+  }
+
+  /**
    * Handle an offset commit request
    */
   def handleOffsetCommitRequest(
@@ -330,13 +340,15 @@ class KafkaApis(val requestChannel: RequestChannel,
             // to the response with UNKNOWN_TOPIC_OR_PARTITION.
             responseBuilder.addPartitions(Uuid.ZERO_UUID, topic.name, topic.partitions, _.partitionIndex, Errors.UNKNOWN_TOPIC_OR_PARTITION)
           } else {
-            // Otherwise, we check all partitions to ensure that they all exist.
+            // Otherwise, we check all partitions to ensure that they all exist. A partition that was removed
+            // from its topic is passed on as well: a member that is giving it up still commits its position, and
+            // the group coordinator decides what to do with it.
             val topicWithValidPartitions = new OffsetCommitRequestData.OffsetCommitRequestTopic()
               .setTopicId(topic.topicId)
               .setName(topic.name)
 
             topic.partitions.forEach { partition =>
-              if (metadataCache.getLeaderAndIsr(topic.name, partition.partitionIndex).isPresent) {
+              if (partitionExistsOrWasRemoved(topic.name, partition.partitionIndex)) {
                 topicWithValidPartitions.partitions.add(partition)
               } else {
                 responseBuilder.addPartition(
@@ -2151,13 +2163,14 @@ class KafkaApis(val requestChannel: RequestChannel,
             responseBuilder.addPartitions(
               Uuid.ZERO_UUID, topic.name, topic.partitions, _.partitionIndex, Errors.UNKNOWN_TOPIC_OR_PARTITION)
           } else {
-            // Otherwise, we check all partitions to ensure that they all exist.
+            // Otherwise, we check all partitions to ensure that they all exist. As for OffsetCommit, a partition
+            // that was removed from its topic is passed on to the group coordinator.
             val topicWithValidPartitions = new TxnOffsetCommitRequestData.TxnOffsetCommitRequestTopic()
               .setTopicId(topic.topicId)
               .setName(topic.name)
 
             topic.partitions.forEach { partition =>
-              if (metadataCache.getLeaderAndIsr(topic.name, partition.partitionIndex).isPresent()) {
+              if (partitionExistsOrWasRemoved(topic.name, partition.partitionIndex)) {
                 topicWithValidPartitions.partitions.add(partition)
               } else {
                 responseBuilder.addPartition(topic.topicId, topic.name, partition.partitionIndex, Errors.UNKNOWN_TOPIC_OR_PARTITION)
@@ -2478,11 +2491,12 @@ class KafkaApis(val requestChannel: RequestChannel,
           // to the response with UNKNOWN_TOPIC_OR_PARTITION.
           responseBuilder.addPartitions(topic.name, topic.partitions, _.partitionIndex, Errors.UNKNOWN_TOPIC_OR_PARTITION)
         } else {
-          // Otherwise, we check all partitions to ensure that they all exist.
+          // Otherwise, we check all partitions to ensure that they all exist. The offsets that a group keeps for
+          // a partition that was removed from its topic can be deleted as well.
           val topicWithValidPartitions = new OffsetDeleteRequestData.OffsetDeleteRequestTopic().setName(topic.name)
 
           topic.partitions.forEach { partition =>
-            if (metadataCache.getLeaderAndIsr(topic.name, partition.partitionIndex).isPresent) {
+            if (partitionExistsOrWasRemoved(topic.name, partition.partitionIndex)) {
               topicWithValidPartitions.partitions.add(partition)
             } else {
               responseBuilder.addPartition(topic.name, partition.partitionIndex, Errors.UNKNOWN_TOPIC_OR_PARTITION)

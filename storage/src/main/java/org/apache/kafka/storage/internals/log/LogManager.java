@@ -1894,29 +1894,29 @@ public class LogManager {
     }
 
     /**
-     * Returns true if the given log was written for an earlier incarnation of its partition ID,
-     * that is, for a partition that was removed before the ID was created again.
+     * Returns true if the given log holds data of a partition that was removed before its ID was created again.
      * <p>
-     * A recreated partition starts at a leader epoch above every leader epoch of the removed
-     * incarnations, so each record of the current incarnation carries an epoch of at least
-     * {@code startLeaderEpoch}. A log whose latest epoch is lower cannot belong to it.
+     * A partition ID that is created again after removal starts at a leader epoch above every leader epoch of
+     * the removed partition, so each record written since carries an epoch of at least {@code startLeaderEpoch}.
+     * A log whose latest epoch is lower holds only removed data and must not be adopted.
      *
-     * @param startLeaderEpoch The first leader epoch of the current partition incarnation; 0 if the
-     *                         partition ID has never been recreated.
+     * @param startLeaderEpoch The first leader epoch of the partition since its ID was last created; 0 if the
+     *                         partition ID has never been created again.
      * @param log              The log object to check
-     * @return true if the log belongs to a removed incarnation and must not be reused.
+     * @return true if the log holds removed data and must not be reused.
      */
-    public static boolean isPreviousIncarnationLog(int startLeaderEpoch, UnifiedLog log) {
+    public static boolean holdsRemovedData(int startLeaderEpoch, UnifiedLog log) {
         if (startLeaderEpoch <= 0) {
             return false;
         }
         Optional<Integer> latestEpoch = log.leaderEpochCache().latestEpoch();
-        // An empty log holds nothing from any incarnation and is safe to adopt.
-        boolean previousIncarnation = latestEpoch.map(epoch -> epoch < startLeaderEpoch).orElse(log.logEndOffset() > 0);
-        if (previousIncarnation) {
-            LOG.info("Found log dir {} of a removed partition incarnation: its latest leader epoch {} precedes " +
-                "the start leader epoch {} of the current incarnation.", log, latestEpoch, startLeaderEpoch);
+        // A log without any leader epoch is safe to adopt only if it is empty: it then holds no data at all.
+        boolean removedData = latestEpoch.map(epoch -> epoch < startLeaderEpoch).
+            orElse(log.logEndOffset() > log.logStartOffset());
+        if (removedData) {
+            LOG.info("Found log dir {} that holds data of a removed partition: its latest leader epoch {} precedes " +
+                "the start leader epoch {} of the partition.", log, latestEpoch, startLeaderEpoch);
         }
-        return previousIncarnation;
+        return removedData;
     }
 }

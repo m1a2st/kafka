@@ -35,6 +35,7 @@ import org.apache.kafka.common.requests._
 import org.apache.kafka.common.requests.OffsetsForLeaderEpochResponse.{UNDEFINED_EPOCH, UNDEFINED_EPOCH_OFFSET}
 import org.apache.kafka.common.utils.{Time, Utils}
 import org.apache.kafka.logger.StateChangeLogger
+import org.apache.kafka.image.LocalReplicaChanges.WriteState
 import org.apache.kafka.metadata.{LeaderAndIsr, LeaderRecoveryState, MetadataCache, PartitionRegistration}
 import org.apache.kafka.server.LogDeleteRecordsResult
 import org.apache.kafka.server.common.{MinInSyncReplicas, RequestLocal, TransactionVersion}
@@ -181,7 +182,7 @@ class Partition(val topicPartition: TopicPartition,
   private val remoteReplicasMap = new ConcurrentHashMap[Int, Replica]
   // The read lock is only required when multiple reads are executed and needs to be in a consistent manner
   private val leaderIsrUpdateLock = new ReentrantReadWriteLock
-  @volatile private var draining = false
+  @volatile private var drainWriteState: WriteState = WriteState.OPEN
 
   // lock to prevent the follower replica log update while checking if the log dir could be replaced with future log.
   private val futureLogLock = new Object()
@@ -584,41 +585,74 @@ class Partition(val topicPartition: TopicPartition,
   def getPartitionEpoch: Int = this.partitionEpoch
 
   /**
-   * Fence client appends while preserving coordinator transaction completion.
-   * Taking the write lock waits for appends that already entered the partition.
+   * Set what this replica may append while its partition is drained before removal: every write, only transaction
+   * markers once the writes are fenced, or nothing once the partition is sealed.
+   * Taking the write lock waits for appends that already entered the partition, so no append that started under
+   * the previous state completes after this method returns.
    */
-  def setDraining(value: Boolean): Unit = inWriteLock[Exception](leaderIsrUpdateLock, () => {
-    draining = value
+  def setDrainWriteState(state: WriteState): Unit = inWriteLock[Exception](leaderIsrUpdateLock, () => {
+    drainWriteState = state
   })
 
+  def currentDrainWriteState: WriteState = drainWriteState
+
   /**
-   * Sample readiness exclusively with appends, using the metadata registration installed by ReplicaManager.
+   * Evaluate what the leader can report to the controller about this draining partition, exclusively with
+   * appends and against the metadata registration installed by ReplicaManager.
+   *
+   * For a partition whose writes are fenced, the leader confirms that removal is safe once no transaction is
+   * open and the log is fully replicated. For a sealed partition, it reports the log end offset once the high
+   * watermark has reached it, so that the reported offset is the one up to which consumers could read.
+   *
+   * @param isSealed whether the applied metadata records the partition as sealed.
    */
   def partitionDrainStatus(expectedTopicId: Uuid,
                            expectedLeaderEpoch: Int,
                            expectedPartitionEpoch: Int,
-                           metadataOffset: Long): Option[PartitionDrainStatus] = inWriteLock(leaderIsrUpdateLock, () => {
+                           metadataOffset: Long,
+                           isSealed: Boolean): Option[PartitionDrainStatus] = inWriteLock(leaderIsrUpdateLock, () => {
     if (!isLeader || !topicId.contains(expectedTopicId)) {
       None
     } else {
-      val blockedReason = if (!draining) {
-        "partition draining fence is not installed"
+      var logEndOffset = PartitionDrainStatus.NO_LOG_END_OFFSET
+      val blockedReason = if (isSealed && drainWriteState != WriteState.SEALED) {
+        "the seal of the draining partition is not installed"
+      } else if (!isSealed && drainWriteState != WriteState.FENCED) {
+        "the write fence of the draining partition is not installed"
       } else if (leaderEpoch != expectedLeaderEpoch || partitionEpoch != expectedPartitionEpoch) {
         "partition epochs do not match applied metadata"
       } else {
         leaderLogIfLocal match {
           case None => "leader log is unavailable"
-          case Some(_) if partitionState.isInflight => "ISR update is in progress"
-          case Some(leaderLog) if partitionState.isr.size < effectiveMinIsr(leaderLog) => "insufficient in-sync replicas"
-          case Some(leaderLog) if leaderLog.firstUnstableOffset().isPresent => "transaction is unresolved or its marker is unreplicated"
+          case Some(_) if !isSealed && partitionState.isInflight => "ISR update is in progress"
+          case Some(leaderLog) if !isSealed && leaderLog.firstUnstableOffset().isPresent => "transaction is unresolved or its marker is unreplicated"
           case Some(leaderLog) if leaderLog.highWatermark != leaderLog.logEndOffset => "log records are not fully replicated"
-          case Some(_) => ""
+          case Some(leaderLog) =>
+            if (isSealed) logEndOffset = leaderLog.logEndOffset
+            ""
         }
       }
       Some(new PartitionDrainStatus(expectedTopicId, partitionId, expectedLeaderEpoch, expectedPartitionEpoch,
-        metadataOffset, blockedReason))
+        metadataOffset, logEndOffset, blockedReason))
     }
   })
+
+  /**
+   * A partition ID that is created again after removal continues at the offset at which the removed partition
+   * ended. A replica whose log ends before that offset holds nothing of the partition, so its log starts there:
+   * the start offset is then both the log start offset and the offset of the first new record.
+   */
+  private def maybeStartLogAt(startOffset: Long): Unit = {
+    if (startOffset > 0) {
+      log.foreach { localLog =>
+        if (localLog.logEndOffset < startOffset) {
+          info(s"Starting the log of $topicPartition at offset $startOffset, where the removed partition with " +
+            s"this ID ended.")
+          localLog.truncateFullyAndStartAt(startOffset, Optional.of(startOffset: java.lang.Long))
+        }
+      }
+    }
+  }
 
   /**
    * Make the local replica the leader by resetting LogEndOffset for remote replicas (there could be old LogEndOffset
@@ -667,6 +701,7 @@ class Partition(val topicPartition: TopicPartition,
       )
 
       createLogInAssignedDirectoryId(isNew, highWatermarkCheckpoints, topicId, targetDirectoryId)
+      maybeStartLogAt(partitionRegistration.startOffset)
 
       val leaderLog = localLogOrException
 
@@ -763,6 +798,7 @@ class Partition(val topicPartition: TopicPartition,
       )
 
       createLogInAssignedDirectoryId(isNew, highWatermarkCheckpoints, topicId, targetLogDirectoryId)
+      maybeStartLogAt(partitionRegistration.startOffset)
 
       val followerLog = localLogOrException
       if (isNewLeaderEpoch) {
@@ -1011,7 +1047,9 @@ class Partition(val topicPartition: TopicPartition,
            * The topic may be configured not to accept messages if there are not enough replicas in ISR
            * in this scenario the request was already appended locally and then added to the purgatory before the ISR was shrunk
            */
-          if (minIsr <= curMaximalIsr.size)
+          // A sealed partition appends nothing, so the size of its ISR holds no acknowledgement back: a marker
+          // that it acknowledges without writing has no record that the ISR could fail to hold.
+          if (minIsr <= curMaximalIsr.size || drainWriteState == WriteState.SEALED)
             (true, Errors.NONE)
           else
             (true, Errors.NOT_ENOUGH_REPLICAS_AFTER_APPEND)
@@ -1266,10 +1304,20 @@ class Partition(val topicPartition: TopicPartition,
     transactionVersion: Short = TransactionVersion.TV_UNKNOWN
   ): LogAppendInfo = {
     val (info, leaderHWIncremented) = inReadLock(leaderIsrUpdateLock, () => {
-      if (draining && origin != AppendOrigin.COORDINATOR) {
+      // While a partition is drained, its data writes are fenced and only the transaction coordinator may
+      // still append the markers of transactions that are already in the log.
+      if (drainWriteState != WriteState.OPEN && origin != AppendOrigin.COORDINATOR) {
         throw new NotLeaderOrFollowerException(s"Cannot produce to partition $topicPartition because it is being deleted")
       }
       leaderLogIfLocal match {
+        case Some(leaderLog) if drainWriteState == WriteState.SEALED =>
+          // Nothing more is appended to a sealed partition, so that the offset at which it ends is final. The
+          // partition was sealed after its leader confirmed that no transaction with data in it is open, and no
+          // data has been admitted since, so this marker belongs to a transaction that wrote nothing here. It is
+          // acknowledged without being written, which lets the transaction complete. The acknowledgement waits
+          // for no replication: it is placed at the high watermark, which every in-sync replica has reached.
+          (LogAppendInfo.nothingAppended(leaderLog.highWatermark, leaderLog.logStartOffset), false)
+
         case Some(leaderLog) =>
           val minIsr = effectiveMinIsr(leaderLog)
           val inSyncSize = partitionState.isr.size

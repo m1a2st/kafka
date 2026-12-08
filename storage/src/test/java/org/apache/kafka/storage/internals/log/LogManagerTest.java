@@ -1593,23 +1593,56 @@ public class LogManagerTest {
         assertFalse(LogManager.isStrayReplica(List.of(0, 1, 2), 0, log));
     }
 
-    @Test
-    public void testIsPreviousIncarnationLog() {
+    private static UnifiedLog logWithLatestEpoch(Optional<Integer> latestEpoch, long logStartOffset, long logEndOffset) {
         UnifiedLog log = mock(UnifiedLog.class);
         LeaderEpochFileCache leaderEpochCache = mock(LeaderEpochFileCache.class);
         when(log.leaderEpochCache()).thenReturn(leaderEpochCache);
+        when(leaderEpochCache.latestEpoch()).thenReturn(latestEpoch);
+        when(log.logStartOffset()).thenReturn(logStartOffset);
+        when(log.logEndOffset()).thenReturn(logEndOffset);
+        return log;
+    }
 
-        // The log was last written at leader epoch 4.
-        when(leaderEpochCache.latestEpoch()).thenReturn(Optional.of(4));
-        assertFalse(LogManager.isPreviousIncarnationLog(0, log), "A partition ID that was never recreated");
-        assertFalse(LogManager.isPreviousIncarnationLog(4, log), "A log written by the current incarnation");
-        assertTrue(LogManager.isPreviousIncarnationLog(5, log), "A log written before the ID was recreated");
+    @Test
+    public void testLogOfAPartitionThatWasNeverCreatedAgainHoldsNoRemovedData() {
+        // A start leader epoch of 0: the partition ID was never removed and created again.
+        assertFalse(LogManager.holdsRemovedData(0, logWithLatestEpoch(Optional.of(4), 0L, 100L)));
+        assertFalse(LogManager.holdsRemovedData(0, logWithLatestEpoch(Optional.of(0), 0L, 100L)));
+        assertFalse(LogManager.holdsRemovedData(0, logWithLatestEpoch(Optional.empty(), 0L, 0L)));
+        assertFalse(LogManager.holdsRemovedData(0, logWithLatestEpoch(Optional.empty(), 0L, 100L)));
+        assertFalse(LogManager.holdsRemovedData(-1, logWithLatestEpoch(Optional.of(4), 0L, 100L)));
+    }
 
-        // An empty log holds nothing from a removed incarnation.
-        when(leaderEpochCache.latestEpoch()).thenReturn(Optional.empty());
-        when(log.logEndOffset()).thenReturn(0L);
-        assertFalse(LogManager.isPreviousIncarnationLog(5, log));
-        when(log.logEndOffset()).thenReturn(10L);
-        assertTrue(LogManager.isPreviousIncarnationLog(5, log));
+    @Test
+    public void testLogWrittenBeforeTheRecreationHoldsRemovedData() {
+        // The partition was created again at leader epoch 5: every record since carries an epoch of at least 5.
+        assertTrue(LogManager.holdsRemovedData(5, logWithLatestEpoch(Optional.of(4), 0L, 100L)),
+            "The latest epoch is the final leader epoch of the removed partition");
+        assertTrue(LogManager.holdsRemovedData(5, logWithLatestEpoch(Optional.of(0), 0L, 100L)));
+        assertTrue(LogManager.holdsRemovedData(1, logWithLatestEpoch(Optional.of(0), 0L, 1L)));
+    }
+
+    @Test
+    public void testLogWrittenSinceTheRecreationHoldsNoRemovedData() {
+        assertFalse(LogManager.holdsRemovedData(5, logWithLatestEpoch(Optional.of(5), 100L, 150L)),
+            "A log written at the start leader epoch");
+        assertFalse(LogManager.holdsRemovedData(5, logWithLatestEpoch(Optional.of(9), 100L, 150L)),
+            "A log written at a later leader epoch");
+    }
+
+    @Test
+    public void testEmptyLogHoldsNoRemovedData() {
+        // A new replica of the recreated partition before it has fetched anything.
+        assertFalse(LogManager.holdsRemovedData(5, logWithLatestEpoch(Optional.empty(), 0L, 0L)));
+        // The same replica once its empty log has been started at the start offset of the partition.
+        assertFalse(LogManager.holdsRemovedData(5, logWithLatestEpoch(Optional.empty(), 100L, 100L)),
+            "An empty log that starts at the start offset holds nothing of the removed partition");
+    }
+
+    @Test
+    public void testLogWithRecordsButWithoutLeaderEpochsHoldsRemovedData() {
+        // Without any leader epoch the records cannot be attributed to the partition as it exists now.
+        assertTrue(LogManager.holdsRemovedData(5, logWithLatestEpoch(Optional.empty(), 0L, 10L)));
+        assertTrue(LogManager.holdsRemovedData(5, logWithLatestEpoch(Optional.empty(), 100L, 101L)));
     }
 }

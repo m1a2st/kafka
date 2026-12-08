@@ -51,6 +51,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class PartitionDrainConfirmationManagerTest {
@@ -109,7 +110,7 @@ class PartitionDrainConfirmationManagerTest {
     }
 
     private static PartitionDrainStatus ready(Uuid topicId, int partitionId) {
-        return new PartitionDrainStatus(topicId, partitionId, 5, 9, 1000L, "");
+        return new PartitionDrainStatus(topicId, partitionId, 5, 9, 1000L, PartitionDrainStatus.NO_LOG_END_OFFSET, "");
     }
 
     private static Optional<ClientResponse> response(ConfirmPartitionDrainResponseData data) {
@@ -135,7 +136,7 @@ class PartitionDrainConfirmationManagerTest {
     void testOnlyPartitionsThatAreSafeToRemoveAreConfirmed() {
         statuses = List.of(
             ready(TOPIC_1, 4),
-            new PartitionDrainStatus(TOPIC_1, 5, 1, 2, 1000L, "transaction is unresolved"),
+            new PartitionDrainStatus(TOPIC_1, 5, 1, 2, 1000L, PartitionDrainStatus.NO_LOG_END_OFFSET, "transaction is unresolved"),
             ready(TOPIC_2, 0),
             ready(TOPIC_1, 6));
         manager.maybeConfirm();
@@ -155,7 +156,7 @@ class PartitionDrainConfirmationManagerTest {
 
     @Test
     void testBlockedPartitionsAloneSendNothing() {
-        statuses = List.of(new PartitionDrainStatus(TOPIC_1, 5, 1, 2, 1000L, "insufficient in-sync replicas"));
+        statuses = List.of(new PartitionDrainStatus(TOPIC_1, 5, 1, 2, 1000L, PartitionDrainStatus.NO_LOG_END_OFFSET, "ISR update is in progress"));
         manager.maybeConfirm();
         assertTrue(channelManager.requests.isEmpty());
     }
@@ -267,13 +268,13 @@ class PartitionDrainConfirmationManagerTest {
 
     @Test
     void testBlockedPartitionIsConfirmedOnceItBecomesSafe() {
-        statuses = List.of(new PartitionDrainStatus(TOPIC_1, 5, 5, 9, 1000L, "transaction is unresolved"));
+        statuses = List.of(new PartitionDrainStatus(TOPIC_1, 5, 5, 9, 1000L, PartitionDrainStatus.NO_LOG_END_OFFSET, "transaction is unresolved"));
         manager.maybeConfirm();
         manager.maybeConfirm();
         assertTrue(channelManager.requests.isEmpty());
 
         // The transaction completed, and meanwhile the ISR changed and more metadata was applied.
-        statuses = List.of(new PartitionDrainStatus(TOPIC_1, 5, 5, 10, 1200L, ""));
+        statuses = List.of(new PartitionDrainStatus(TOPIC_1, 5, 5, 10, 1200L, PartitionDrainStatus.NO_LOG_END_OFFSET, ""));
         manager.maybeConfirm();
         assertEquals(1, channelManager.requests.size());
         ConfirmPartitionDrainRequestData.PartitionData sent = channelManager.requests.get(0).topics().get(0).partitions().get(0);
@@ -292,7 +293,7 @@ class PartitionDrainConfirmationManagerTest {
         assertEquals(1, channelManager.requests.size());
 
         // A follower left the ISR: the confirmation for the old partition epoch no longer counts.
-        statuses = List.of(new PartitionDrainStatus(TOPIC_1, 4, 5, 10, 1100L, ""));
+        statuses = List.of(new PartitionDrainStatus(TOPIC_1, 4, 5, 10, 1100L, PartitionDrainStatus.NO_LOG_END_OFFSET, ""));
         manager.maybeConfirm();
         assertEquals(2, channelManager.requests.size());
         assertEquals(10, channelManager.requests.get(1).topics().get(0).partitions().get(0).partitionEpoch());
@@ -346,5 +347,230 @@ class PartitionDrainConfirmationManagerTest {
         Thread.sleep(50);
         assertEquals(sent, channel.requests.size());
         assertEquals(evaluated, evaluations.get());
+    }
+
+    // ---- the final offset of sealed partitions
+
+    private static PartitionDrainStatus sealed(Uuid topicId, int partitionId, long logEndOffset) {
+        return new PartitionDrainStatus(topicId, partitionId, 5, 9, 1000L, logEndOffset, "");
+    }
+
+    private static PartitionDrainStatus sealedButBlocked(Uuid topicId, int partitionId, String reason) {
+        return new PartitionDrainStatus(topicId, partitionId, 5, 9, 1000L, PartitionDrainStatus.NO_LOG_END_OFFSET, reason);
+    }
+
+    private ConfirmPartitionDrainRequestData.PartitionData onlyPartitionOf(int requestIndex) {
+        ConfirmPartitionDrainRequestData request = channelManager.requests.get(requestIndex);
+        assertEquals(1, request.topics().size());
+        assertEquals(1, request.topics().get(0).partitions().size());
+        return request.topics().get(0).partitions().get(0);
+    }
+
+    @Test
+    void testStatusDistinguishesConfirmationFromFinalOffset() {
+        assertFalse(ready(TOPIC_1, 4).isFinalOffset());
+        assertTrue(ready(TOPIC_1, 4).ready());
+        assertTrue(sealed(TOPIC_1, 4, 0L).isFinalOffset());
+        assertTrue(sealed(TOPIC_1, 4, 0L).ready());
+        assertTrue(sealed(TOPIC_1, 4, 123L).isFinalOffset());
+        PartitionDrainStatus blocked = sealedButBlocked(TOPIC_1, 4, "log records are not fully replicated");
+        assertFalse(blocked.ready());
+        assertFalse(blocked.isFinalOffset());
+        assertEquals(-1L, PartitionDrainStatus.NO_LOG_END_OFFSET);
+    }
+
+    @Test
+    void testConfirmationCarriesNoLogEndOffset() {
+        statuses = List.of(ready(TOPIC_1, 4));
+        manager.maybeConfirm();
+
+        assertEquals(-1L, onlyPartitionOf(0).logEndOffset());
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {0L, 1L, 4242L, Long.MAX_VALUE})
+    void testSealedPartitionReportsItsLogEndOffset(long logEndOffset) {
+        statuses = List.of(sealed(TOPIC_1, 4, logEndOffset));
+        manager.maybeConfirm();
+
+        ConfirmPartitionDrainRequestData.PartitionData sent = onlyPartitionOf(0);
+        assertEquals(4, sent.partitionIndex());
+        assertEquals(5, sent.leaderEpoch());
+        assertEquals(9, sent.partitionEpoch());
+        assertEquals(1000L, sent.metadataOffset());
+        assertEquals(logEndOffset, sent.logEndOffset());
+    }
+
+    @Test
+    void testSealedPartitionWhoseLogIsNotFullyReplicatedReportsNothing() {
+        statuses = List.of(sealedButBlocked(TOPIC_1, 4, "log records are not fully replicated"));
+        manager.maybeConfirm();
+        manager.maybeConfirm();
+
+        assertTrue(channelManager.requests.isEmpty());
+    }
+
+    @Test
+    void testSealedPartitionWhoseSealIsNotInstalledReportsNothing() {
+        statuses = List.of(sealedButBlocked(TOPIC_1, 4, "the seal of the draining partition is not installed"));
+        manager.maybeConfirm();
+
+        assertTrue(channelManager.requests.isEmpty());
+    }
+
+    @Test
+    void testFinalOffsetIsReportedOnceTheHighWatermarkReachesTheLogEnd() {
+        statuses = List.of(sealedButBlocked(TOPIC_1, 4, "log records are not fully replicated"));
+        manager.maybeConfirm();
+        assertTrue(channelManager.requests.isEmpty());
+
+        statuses = List.of(sealed(TOPIC_1, 4, 500L));
+        manager.maybeConfirm();
+        assertEquals(500L, onlyPartitionOf(0).logEndOffset());
+    }
+
+    @Test
+    void testFinalOffsetIsRepeatedUntilItIsInTheAppliedMetadata() {
+        statuses = List.of(sealed(TOPIC_1, 4, 500L));
+        manager.maybeConfirm();
+        manager.maybeConfirm();
+        assertEquals(1, channelManager.requests.size(), "Nothing more is sent while the request is in flight");
+
+        // Accepted by the controller, but the record with the final offset has not reached this broker.
+        manager.handleResponse(response(accepting(channelManager.requests.get(0))));
+        manager.maybeConfirm();
+        assertEquals(2, channelManager.requests.size());
+        assertEquals(channelManager.requests.get(0), channelManager.requests.get(1));
+
+        // A lost response and a rejected report are retried as well.
+        manager.handleResponse(Optional.empty());
+        manager.maybeConfirm();
+        assertEquals(3, channelManager.requests.size());
+        ConfirmPartitionDrainResponseData rejected = new ConfirmPartitionDrainResponseData();
+        rejected.topics().add(new ConfirmPartitionDrainResponseData.TopicData().setTopicId(TOPIC_1).setPartitions(List.of(
+            new ConfirmPartitionDrainResponseData.PartitionData().setPartitionIndex(4)
+                .setErrorCode(Errors.INVALID_UPDATE_VERSION.code()))));
+        manager.handleResponse(response(rejected));
+        manager.maybeConfirm();
+        assertEquals(4, channelManager.requests.size());
+
+        // The final offset is recorded, or the partition is removed: there is nothing left to report.
+        manager.handleResponse(response(accepting(channelManager.requests.get(3))));
+        statuses = List.of();
+        manager.maybeConfirm();
+        assertEquals(4, channelManager.requests.size());
+    }
+
+    @Test
+    void testConfirmationIsFollowedByTheFinalOffsetOfTheSamePartition() {
+        // Writes are fenced: the leader confirms that removal is safe.
+        statuses = List.of(ready(TOPIC_1, 4));
+        manager.maybeConfirm();
+        assertEquals(-1L, onlyPartitionOf(0).logEndOffset());
+        manager.handleResponse(response(accepting(channelManager.requests.get(0))));
+
+        // Confirmed and waiting for the deadline: nothing to report.
+        statuses = List.of();
+        manager.maybeConfirm();
+        assertEquals(1, channelManager.requests.size());
+
+        // The controller sealed the partition: the leader reports where it ended.
+        statuses = List.of(sealed(TOPIC_1, 4, 77L));
+        manager.maybeConfirm();
+        assertEquals(77L, onlyPartitionOf(1).logEndOffset());
+    }
+
+    @Test
+    void testConfirmationsAndFinalOffsetsShareARequest() {
+        statuses = List.of(
+            ready(TOPIC_1, 3),
+            sealed(TOPIC_1, 4, 100L),
+            sealedButBlocked(TOPIC_1, 5, "log records are not fully replicated"),
+            sealed(TOPIC_2, 7, 0L),
+            ready(TOPIC_2, 6));
+        manager.maybeConfirm();
+
+        assertEquals(1, channelManager.requests.size());
+        ConfirmPartitionDrainRequestData request = channelManager.requests.get(0);
+        assertEquals(List.of(TOPIC_1, TOPIC_2),
+            request.topics().stream().map(ConfirmPartitionDrainRequestData.TopicData::topicId).toList());
+        assertEquals(List.of(3, 4),
+            request.topics().get(0).partitions().stream().map(ConfirmPartitionDrainRequestData.PartitionData::partitionIndex).toList());
+        assertEquals(List.of(-1L, 100L),
+            request.topics().get(0).partitions().stream().map(ConfirmPartitionDrainRequestData.PartitionData::logEndOffset).toList());
+        assertEquals(List.of(7, 6),
+            request.topics().get(1).partitions().stream().map(ConfirmPartitionDrainRequestData.PartitionData::partitionIndex).toList());
+        assertEquals(List.of(0L, -1L),
+            request.topics().get(1).partitions().stream().map(ConfirmPartitionDrainRequestData.PartitionData::logEndOffset).toList());
+    }
+
+    @Test
+    void testNewLeaderReportsItsOwnFinalOffset() {
+        statuses = List.of(sealed(TOPIC_1, 4, 500L));
+        manager.maybeConfirm();
+        manager.handleResponse(Optional.empty());
+
+        // Leadership moved to this broker again at a higher epoch, and its log ends elsewhere.
+        statuses = List.of(new PartitionDrainStatus(TOPIC_1, 4, 6, 10, 1300L, 480L, ""));
+        manager.maybeConfirm();
+
+        ConfirmPartitionDrainRequestData.PartitionData sent = onlyPartitionOf(1);
+        assertEquals(6, sent.leaderEpoch());
+        assertEquals(10, sent.partitionEpoch());
+        assertEquals(1300L, sent.metadataOffset());
+        assertEquals(480L, sent.logEndOffset());
+    }
+
+    @Test
+    void testFinalOffsetsCountTowardTheRequestLimit() {
+        List<PartitionDrainStatus> many = new ArrayList<>();
+        for (int i = 0; i < ConfirmPartitionDrainRequest.MAX_PARTITIONS_PER_REQUEST + 5; i++) {
+            many.add(i % 2 == 0 ? sealed(TOPIC_1, i, i) : ready(TOPIC_1, i));
+        }
+        statuses = many;
+        manager.maybeConfirm();
+
+        assertEquals(ConfirmPartitionDrainRequest.MAX_PARTITIONS_PER_REQUEST,
+            channelManager.requests.get(0).topics().get(0).partitions().size());
+    }
+
+    @Test
+    void testBlockedPartitionsDoNotCountTowardTheRequestLimit() {
+        List<PartitionDrainStatus> many = new ArrayList<>();
+        for (int i = 0; i < ConfirmPartitionDrainRequest.MAX_PARTITIONS_PER_REQUEST; i++) {
+            many.add(sealedButBlocked(TOPIC_1, i, "log records are not fully replicated"));
+        }
+        many.add(sealed(TOPIC_2, 0, 9L));
+        statuses = many;
+        manager.maybeConfirm();
+
+        assertEquals(TOPIC_2, channelManager.requests.get(0).topics().get(0).topicId());
+        assertEquals(9L, onlyPartitionOf(0).logEndOffset());
+    }
+
+    @Test
+    void testEvaluationIntervalIsFixedAtTwoSeconds() {
+        // The interval is not a configuration: it bounds how long a partition stays sealed.
+        assertEquals(2000L, PartitionDrainConfirmationManager.EVALUATION_INTERVAL_MS);
+    }
+
+    @Test
+    void testNothingIsEvaluatedBeforeTheIntervalElapsesAndOnceAfterIt() throws Exception {
+        MockTime time = new MockTime();
+        RecordingChannelManager channel = new RecordingChannelManager();
+        AtomicInteger evaluations = new AtomicInteger();
+        try (PartitionDrainConfirmationManager periodic = new PartitionDrainConfirmationManager(
+                time, channel, 3, () -> 77L, () -> {
+                    evaluations.incrementAndGet();
+                    return List.of(sealed(TOPIC_1, 4, 12L));
+                }, PartitionDrainConfirmationManager.EVALUATION_INTERVAL_MS)) {
+            time.sleep(PartitionDrainConfirmationManager.EVALUATION_INTERVAL_MS - 1);
+            Thread.sleep(50);
+            assertEquals(0, evaluations.get());
+
+            time.sleep(1);
+            TestUtils.waitForCondition(() -> channel.requests.size() == 1, "The check did not run when its interval elapsed");
+            assertEquals(12L, channel.requests.get(0).topics().get(0).partitions().get(0).logEndOffset());
+        }
     }
 }

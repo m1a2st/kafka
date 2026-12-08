@@ -860,8 +860,9 @@ class ControllerApis(
   }
 
   private def handleDeletePartitions(request: Request): CompletableFuture[Unit] = {
-    def filterAlterAuthorizedTopics(topics: util.Collection[String]): util.Set[String] = {
-      authHelper.filterByAuthorized(request.context, ALTER, TOPIC, topics, (n: String) => n)
+    // Deleting partitions deletes data, so it needs the permission that deleting the topic needs.
+    def filterDeleteAuthorizedTopics(topics: util.Collection[String]): util.Set[String] = {
+      authHelper.filterByAuthorized(request.context, DELETE, TOPIC, topics, (n: String) => n)
     }
     val deletePartitionsRequest = request.body(classOf[DeletePartitionsRequest])
     val controllerMutationQuota = quotas.controllerMutation.newQuotaFor(request.session, request.header, 0)
@@ -870,7 +871,7 @@ class ControllerApis(
       controllerMutationQuotaRecorderFor(controllerMutationQuota))
     val future = deletePartitions(context,
       deletePartitionsRequest.data(),
-      filterAlterAuthorizedTopics)
+      filterDeleteAuthorizedTopics)
     future.handle[Unit] { (responses, exception) =>
       val response = if (exception != null) {
         deletePartitionsRequest.getErrorResponse(exception)
@@ -885,7 +886,7 @@ class ControllerApis(
   def deletePartitions(
     context: ControllerRequestContext,
     request: DeletePartitionsRequestData,
-    getAlterAuthorizedTopics: util.Collection[String] => util.Set[String]
+    getDeleteAuthorizedTopics: util.Collection[String] => util.Set[String]
   ): CompletableFuture[util.List[DeletePartitionsTopicResult]] = {
     val responses = new util.ArrayList[DeletePartitionsTopicResult]()
     val duplicateTopicNames = new util.HashSet[String]()
@@ -903,16 +904,27 @@ class ControllerApis(
         setErrorMessage("Duplicate topic name."))
         topicNames.remove(topicName)
     }
-    val authorizedTopicNames = getAlterAuthorizedTopics(topicNames)
+    val authorizedTopicNames = getDeleteAuthorizedTopics(topicNames)
+    // The switch that disables topic deletion disables partition deletion as well, for validation requests too.
+    // It is evaluated after authorization, so that it reveals nothing about topics the principal may not delete.
+    val deletionEnabled = config.deleteTopicEnable
     val topics = new util.ArrayList[DeletePartitionsTopic]
     topicNames.forEach { topicName =>
-      if (authorizedTopicNames.contains(topicName)) {
-        topics.add(request.topics().find(topicName))
-      } else {
+      if (!authorizedTopicNames.contains(topicName)) {
         responses.add(new DeletePartitionsTopicResult().
           setName(topicName).
           setErrorCode(TOPIC_AUTHORIZATION_FAILED.code))
+      } else if (!deletionEnabled) {
+        responses.add(new DeletePartitionsTopicResult().
+          setName(topicName).
+          setErrorCode(TOPIC_DELETION_DISABLED.code).
+          setErrorMessage(TOPIC_DELETION_DISABLED.message))
+      } else {
+        topics.add(request.topics().find(topicName))
       }
+    }
+    if (topics.isEmpty) {
+      return CompletableFuture.completedFuture(responses)
     }
     controller.deletePartitions(context, topics, request.validateOnly).thenApply { results =>
       results.forEach(response => responses.add(response))

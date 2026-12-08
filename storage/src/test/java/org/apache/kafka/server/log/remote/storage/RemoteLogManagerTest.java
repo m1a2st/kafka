@@ -107,6 +107,7 @@ import java.util.NavigableMap;
 import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.OptionalLong;
 import java.util.Properties;
 import java.util.Set;
 import java.util.TreeMap;
@@ -2603,6 +2604,143 @@ public class RemoteLogManagerTest {
         verify(remoteLogMetadataManager, times(1)).onStopPartitions(any());
         verify(remoteStorageManager, times(8)).deleteLogSegmentData(any());
         verify(remoteLogMetadataManager, times(16)).updateRemoteLogSegmentMetadata(any());
+    }
+
+    /**
+     * A partition that is removed from its topic ends at its final offset, and its ID starts there when it is created
+     * again. Removal deletes only the remote segments that end below that offset.
+     */
+    @ParameterizedTest
+    @CsvSource({
+        // final offset, number of the five segments [0..99], [100..199], ... [400..499] that are deleted
+        "0, 0",
+        "99, 0",
+        "100, 1",
+        "101, 1",
+        "250, 2",
+        "499, 4",
+        "500, 5",
+        "1000, 5"
+    })
+    public void testStopPartitionsDeletesOnlyRemoteSegmentsBelowTheFinalOffset(long finalOffset, int expectedDeleted) throws RemoteStorageException {
+        BiConsumer<TopicPartition, Throwable> errorHandler =
+                (topicPartition, ex) -> fail("shouldn't be called: " + ex);
+        List<RemoteLogSegmentMetadata> segments =
+            listRemoteLogSegmentMetadata(leaderTopicIdPartition, 5, 100, 1024, RemoteLogSegmentState.COPY_SEGMENT_FINISHED);
+        when(remoteLogMetadataManager.listRemoteLogSegments(eq(leaderTopicIdPartition)))
+            .thenAnswer(invocation -> segments.iterator());
+        when(remoteLogMetadataManager.updateRemoteLogSegmentMetadata(any()))
+            .thenReturn(CompletableFuture.completedFuture(null));
+        remoteLogManager.onLeadershipChange(Set.of(mockPartition(leaderTopicIdPartition)), Set.of(), topicIds);
+
+        remoteLogManager.stopPartitions(Set.of(new StopPartition(leaderTopicIdPartition.topicPartition(),
+            true, true, false, OptionalLong.of(finalOffset))), errorHandler);
+
+        ArgumentCaptor<RemoteLogSegmentMetadata> deleted = ArgumentCaptor.forClass(RemoteLogSegmentMetadata.class);
+        verify(remoteStorageManager, times(expectedDeleted)).deleteLogSegmentData(deleted.capture());
+        assertEquals(segments.subList(0, expectedDeleted), deleted.getAllValues());
+        deleted.getAllValues().forEach(segment -> assertTrue(segment.endOffset() < finalOffset));
+        // One started and one finished event for each deleted segment, and none for the segments that are kept.
+        ArgumentCaptor<RemoteLogSegmentMetadataUpdate> updates = ArgumentCaptor.forClass(RemoteLogSegmentMetadataUpdate.class);
+        verify(remoteLogMetadataManager, times(2 * expectedDeleted)).updateRemoteLogSegmentMetadata(updates.capture());
+        Set<RemoteLogSegmentId> expectedIds = segments.subList(0, expectedDeleted).stream()
+            .map(RemoteLogSegmentMetadata::remoteLogSegmentId).collect(Collectors.toSet());
+        assertEquals(expectedIds, updates.getAllValues().stream()
+            .map(RemoteLogSegmentMetadataUpdate::remoteLogSegmentId).collect(Collectors.toSet()));
+        assertEquals(expectedDeleted, updates.getAllValues().stream()
+            .filter(update -> update.state() == RemoteLogSegmentState.DELETE_SEGMENT_STARTED).count());
+        assertEquals(expectedDeleted, updates.getAllValues().stream()
+            .filter(update -> update.state() == RemoteLogSegmentState.DELETE_SEGMENT_FINISHED).count());
+        assertNull(remoteLogManager.leaderCopyTask(leaderTopicIdPartition));
+        assertNull(remoteLogManager.leaderExpirationTask(leaderTopicIdPartition));
+    }
+
+    @Test
+    public void testStopPartitionsKeepsRemoteSegmentsWrittenAfterARecreation() throws RemoteStorageException {
+        BiConsumer<TopicPartition, Throwable> errorHandler =
+                (topicPartition, ex) -> fail("shouldn't be called: " + ex);
+        // The removed partition ended at offset 300. Its ID was created again and the new leader has already
+        // uploaded a segment that starts there, before this broker's deletion ran.
+        RemoteLogSegmentMetadata before1 = createRemoteLogSegmentMetadata(
+            new RemoteLogSegmentId(leaderTopicIdPartition, Uuid.randomUuid()), 0, 149, 1024, List.of(new EpochEntry(0, 0L)),
+            RemoteLogSegmentState.COPY_SEGMENT_FINISHED);
+        RemoteLogSegmentMetadata before2 = createRemoteLogSegmentMetadata(
+            new RemoteLogSegmentId(leaderTopicIdPartition, Uuid.randomUuid()), 150, 299, 1024, List.of(new EpochEntry(2, 150L)),
+            RemoteLogSegmentState.COPY_SEGMENT_FINISHED);
+        RemoteLogSegmentMetadata after = createRemoteLogSegmentMetadata(
+            new RemoteLogSegmentId(leaderTopicIdPartition, Uuid.randomUuid()), 300, 420, 1024, List.of(new EpochEntry(3, 300L)),
+            RemoteLogSegmentState.COPY_SEGMENT_FINISHED);
+        when(remoteLogMetadataManager.listRemoteLogSegments(eq(leaderTopicIdPartition)))
+            .thenAnswer(invocation -> List.of(before1, after, before2).iterator());
+        when(remoteLogMetadataManager.updateRemoteLogSegmentMetadata(any()))
+            .thenReturn(CompletableFuture.completedFuture(null));
+        remoteLogManager.onLeadershipChange(Set.of(mockPartition(leaderTopicIdPartition)), Set.of(), topicIds);
+
+        remoteLogManager.stopPartitions(Set.of(new StopPartition(leaderTopicIdPartition.topicPartition(),
+            true, true, false, OptionalLong.of(300L))), errorHandler);
+
+        verify(remoteStorageManager).deleteLogSegmentData(before1);
+        verify(remoteStorageManager).deleteLogSegmentData(before2);
+        verify(remoteStorageManager, never()).deleteLogSegmentData(after);
+        verify(remoteLogMetadataManager, times(4)).updateRemoteLogSegmentMetadata(any());
+    }
+
+    @Test
+    public void testStopPartitionsWithoutABoundDeletesEveryRemoteSegment() throws RemoteStorageException {
+        BiConsumer<TopicPartition, Throwable> errorHandler =
+                (topicPartition, ex) -> fail("shouldn't be called: " + ex);
+        // Deleting a whole topic: its topic ID is never used again, so nothing has to be kept.
+        when(remoteLogMetadataManager.listRemoteLogSegments(eq(leaderTopicIdPartition)))
+            .thenAnswer(invocation -> listRemoteLogSegmentMetadata(leaderTopicIdPartition, 5, 100, 1024, RemoteLogSegmentState.COPY_SEGMENT_FINISHED).iterator());
+        when(remoteLogMetadataManager.updateRemoteLogSegmentMetadata(any()))
+            .thenReturn(CompletableFuture.completedFuture(null));
+        remoteLogManager.onLeadershipChange(Set.of(mockPartition(leaderTopicIdPartition)), Set.of(), topicIds);
+
+        remoteLogManager.stopPartitions(Set.of(new StopPartition(leaderTopicIdPartition.topicPartition(),
+            true, true, false, OptionalLong.empty())), errorHandler);
+
+        verify(remoteStorageManager, times(5)).deleteLogSegmentData(any());
+        verify(remoteLogMetadataManager, times(10)).updateRemoteLogSegmentMetadata(any());
+    }
+
+    @Test
+    public void testStopPartitionsWithABoundButWithoutRemoteDeletionDeletesNothing() throws RemoteStorageException {
+        BiConsumer<TopicPartition, Throwable> errorHandler =
+                (topicPartition, ex) -> fail("shouldn't be called: " + ex);
+        // What a broker requests for a partition ID that it observes as created again: no remote deletion at all.
+        remoteLogManager.onLeadershipChange(Set.of(mockPartition(leaderTopicIdPartition)), Set.of(), topicIds);
+
+        remoteLogManager.stopPartitions(Set.of(new StopPartition(leaderTopicIdPartition.topicPartition(),
+            true, false, false, OptionalLong.of(300L))), errorHandler);
+
+        verify(remoteStorageManager, never()).deleteLogSegmentData(any());
+        verify(remoteLogMetadataManager, never()).updateRemoteLogSegmentMetadata(any());
+        assertNull(remoteLogManager.leaderCopyTask(leaderTopicIdPartition));
+    }
+
+    @Test
+    public void testStopPartitionsAppliesEachPartitionsOwnBound() throws RemoteStorageException {
+        BiConsumer<TopicPartition, Throwable> errorHandler =
+                (topicPartition, ex) -> fail("shouldn't be called: " + ex);
+        when(remoteLogMetadataManager.listRemoteLogSegments(eq(leaderTopicIdPartition)))
+            .thenAnswer(invocation -> listRemoteLogSegmentMetadata(leaderTopicIdPartition, 5, 100, 1024, RemoteLogSegmentState.COPY_SEGMENT_FINISHED).iterator());
+        when(remoteLogMetadataManager.listRemoteLogSegments(eq(followerTopicIdPartition)))
+            .thenAnswer(invocation -> listRemoteLogSegmentMetadata(followerTopicIdPartition, 3, 100, 1024, RemoteLogSegmentState.COPY_SEGMENT_FINISHED).iterator());
+        when(remoteLogMetadataManager.updateRemoteLogSegmentMetadata(any()))
+            .thenReturn(CompletableFuture.completedFuture(null));
+        remoteLogManager.onLeadershipChange(Set.of(mockPartition(leaderTopicIdPartition)),
+            Set.of(mockPartition(followerTopicIdPartition)), topicIds);
+
+        remoteLogManager.stopPartitions(Set.of(
+            new StopPartition(leaderTopicIdPartition.topicPartition(), true, true, false, OptionalLong.of(200L)),
+            new StopPartition(followerTopicIdPartition.topicPartition(), true, true, false, OptionalLong.empty())), errorHandler);
+
+        ArgumentCaptor<RemoteLogSegmentMetadata> deleted = ArgumentCaptor.forClass(RemoteLogSegmentMetadata.class);
+        verify(remoteStorageManager, times(5)).deleteLogSegmentData(deleted.capture());
+        assertEquals(2, deleted.getAllValues().stream()
+            .filter(segment -> segment.topicIdPartition().equals(leaderTopicIdPartition)).count());
+        assertEquals(3, deleted.getAllValues().stream()
+            .filter(segment -> segment.topicIdPartition().equals(followerTopicIdPartition)).count());
     }
 
     /**

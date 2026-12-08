@@ -477,8 +477,8 @@ class BrokerServer(
         partitionDrainChannelManager,
         config.brokerId,
         () => lifecycleManager.brokerEpoch,
-        () => replicaManager.unconfirmedPartitionDrainStatuses(),
-        config.partitionDrainConfirmationIntervalMs
+        () => replicaManager.pendingPartitionDrainStatuses(),
+        PartitionDrainConfirmationManager.EVALUATION_INTERVAL_MS
       )
 
       // The FetchSessionCache is divided into config.numIoThreads shards, each responsible

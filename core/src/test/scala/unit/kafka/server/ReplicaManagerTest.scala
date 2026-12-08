@@ -38,12 +38,12 @@ import org.apache.kafka.common.internals.Topic
 import org.apache.kafka.common.message.{DeleteRecordsResponseData, FetchResponseData, ShareFetchResponseData}
 import org.apache.kafka.server.partition.PartitionDrainStatus
 import org.apache.kafka.common.message.OffsetForLeaderEpochResponseData.EpochEndOffset
-import org.apache.kafka.common.metadata.{ClearElrRecord, PartitionChangeRecord, PartitionDrainingRecord, PartitionRecord, RemovePartitionRecord, RemoveTopicRecord, TopicRecord}
+import org.apache.kafka.common.metadata.{ClearElrRecord, PartitionChangeRecord, PartitionRecord, RemovePartitionRecord, RemoveTopicRecord, TopicRecord}
 import org.apache.kafka.common.metrics.Metrics
 import org.apache.kafka.common.metrics.Monitorable
 import org.apache.kafka.common.metrics.PluginMetrics
 import org.apache.kafka.common.network.ListenerName
-import org.apache.kafka.common.protocol.{ApiKeys, Errors}
+import org.apache.kafka.common.protocol.{ApiKeys, ApiMessage, Errors}
 import org.apache.kafka.common.record.internal._
 import org.apache.kafka.common.replica.ClientMetadata.DefaultClientMetadata
 import org.apache.kafka.common.replica.ReplicaView.DefaultReplicaView
@@ -55,17 +55,18 @@ import org.apache.kafka.common.requests.ProduceResponse.PartitionResponse
 import org.apache.kafka.common.requests._
 import org.apache.kafka.common.security.auth.KafkaPrincipal
 import org.apache.kafka.common.utils.{Time, Utils}
-import org.apache.kafka.common.utils.internals.LogContext
+import org.apache.kafka.common.utils.internals.{BufferSupplier, LogContext}
 import org.apache.kafka.coordinator.transaction.{AddPartitionsToTxnConfig, TransactionLogConfig}
 import org.apache.kafka.image._
+import org.apache.kafka.image.LocalReplicaChanges.WriteState
 import org.apache.kafka.image.writer.{ImageWriterOptions, RecordListWriter}
 import org.apache.kafka.metadata.KRaftMetadataCache
 import org.apache.kafka.metadata.LeaderConstants.NO_LEADER
-import org.apache.kafka.metadata.{LeaderRecoveryState, MetadataCache, PartitionRegistration, RecordTestUtils}
+import org.apache.kafka.metadata.{LeaderRecoveryState, MetadataCache, PartitionDrain, PartitionRegistration, RecordTestUtils}
 import org.apache.kafka.metadata.properties.{MetaProperties, MetaPropertiesEnsemble, MetaPropertiesVersion, PropertiesUtils}
 import org.apache.kafka.raft.KRaftConfigs
 import org.apache.kafka.server.LogAppendResult.LogAppendSummary
-import org.apache.kafka.server.common.{DirectoryEventHandler, KRaftVersion, MetadataVersion, OffsetAndEpoch, RequestLocal, StopPartition, TransactionVersion}
+import org.apache.kafka.server.common.{ApiMessageAndVersion, DirectoryEventHandler, KRaftVersion, MetadataVersion, OffsetAndEpoch, RequestLocal, StopPartition, TransactionVersion}
 import org.apache.kafka.server.config.{ReplicationConfigs, ServerLogConfigs}
 import org.apache.kafka.server.log.remote.TopicPartitionLog
 import org.apache.kafka.server.log.remote.storage._
@@ -6207,492 +6208,1245 @@ class ReplicaManagerTest {
     }
   }
 
-  @Test
-  def testInFlightClientAppendCannotCrossInstalledDrainingFence(): Unit = {
-    val replicaManager = setupReplicaManagerWithMockedPurgatories(new MockTimer(time))
-    try {
-      val initialDelta = createLeaderDelta(topicId, topicPartition, leaderId = 0)
-      replicaManager.applyDelta(initialDelta, imageFromTopics(initialDelta.apply()))
-      val partition = spy(replicaManager.onlinePartition(topicPartition).get)
-      replicaManager.addOnlinePartition(topicPartition, partition)
-      var installedFence = false
-      doAnswer { invocation =>
-        // The request has passed ReplicaManager's guard, but has not entered Partition's append lock.
-        val drainDelta = new TopicsDelta(initialDelta.apply())
-        drainDelta.replay(new PartitionDrainingRecord().setTopicId(topicId).setPartitionId(0).setDeadlineMs(10000L))
-        replicaManager.applyDelta(drainDelta, imageFromTopics(drainDelta.apply(), 200L))
-        installedFence = true
-        invocation.callRealMethod()
-      }.when(partition).appendRecordsToLeader(any(), any(), anyInt(), any(), any(), anyShort())
+  // ---------------------------------------------------------------------------------------------------------
+  // Partition deletion: write fence, seal, drain evaluation by the leader, removal and recreation
+  // ---------------------------------------------------------------------------------------------------------
 
-      val records = MemoryRecords.withRecords(Compression.NONE, new SimpleRecord("must-not-append".getBytes))
-      assertEquals(Errors.NOT_LEADER_OR_FOLLOWER,
-        appendRecords(replicaManager, topicPartition, records).assertFired.error)
-      assertTrue(installedFence)
-      assertEquals(0L, partition.log.get.logEndOffset)
-      assertTrue(samplePartitionDrainStatuses(replicaManager).get(0).ready())
+  private val drainAcceptedMs = 1000L
+  private val drainWriteGraceMs = 60000L
+  private val drainTimeoutMs = 3600000L
+
+  /** A drain in its write grace period: metadata reports the partition as draining and writes are accepted. */
+  private def writeGraceDrain: PartitionDrain = PartitionDrain.start(drainAcceptedMs, drainWriteGraceMs, drainTimeoutMs)
+
+  /** A drain whose writes the controller has fenced. */
+  private def fencedDrain: PartitionDrain = writeGraceDrain.fenced(drainAcceptedMs + drainWriteGraceMs)
+
+  /** A drain that the controller sealed after the leader confirmed it at the given partition epoch. */
+  private def sealedDrain(confirmedPartitionEpoch: Int = 0): PartitionDrain =
+    fencedDrain.confirmed(confirmedPartitionEpoch).seal()
+
+  /** A drain that leaves the local replica in the given write state. */
+  private def drainWithWriteState(state: WriteState): PartitionDrain = state match {
+    case WriteState.OPEN => writeGraceDrain
+    case WriteState.FENCED => fencedDrain
+    case WriteState.SEALED => sealedDrain()
+  }
+
+  private def drainTopicRecord: TopicRecord = new TopicRecord().setName(topic).setTopicId(topicId)
+
+  private def brokerIds(ids: Seq[Int]): util.List[Integer] = ids.map(Int.box).asJava
+
+  private def drainPartitionRecord(
+    partitionId: Int,
+    leader: Int = 0,
+    replicas: Seq[Int] = Seq(0, 1),
+    isr: Seq[Int] = null,
+    leaderEpoch: Int = 0
+  ): PartitionRecord = {
+    new PartitionRecord().setTopicId(topicId).setPartitionId(partitionId)
+      .setReplicas(brokerIds(replicas))
+      .setIsr(brokerIds(Option(isr).getOrElse(replicas)))
+      .setLeader(leader).setLeaderEpoch(leaderEpoch).setPartitionEpoch(0)
+  }
+
+  /** A change of the ISR alone, which moves the partition to its next partition epoch. */
+  private def isrChangeRecord(partitionId: Int, isr: Seq[Int]): PartitionChangeRecord =
+    new PartitionChangeRecord().setTopicId(topicId).setPartitionId(partitionId).setIsr(brokerIds(isr))
+
+  /** A change of the leader, which moves the partition to its next leader epoch and partition epoch. */
+  private def leaderChangeRecord(partitionId: Int, leader: Int, isr: Seq[Int] = null): PartitionChangeRecord = {
+    val record = new PartitionChangeRecord().setTopicId(topicId).setPartitionId(partitionId).setLeader(leader)
+    Option(isr).foreach(newIsr => record.setIsr(brokerIds(newIsr)))
+    record
+  }
+
+  /** A change of the replica set, as the steps of a reassignment make it. */
+  private def replicaChangeRecord(partitionId: Int, replicas: Seq[Int], isr: Seq[Int], leader: Int): PartitionChangeRecord =
+    new PartitionChangeRecord().setTopicId(topicId).setPartitionId(partitionId)
+      .setReplicas(brokerIds(replicas)).setIsr(brokerIds(isr)).setLeader(leader)
+      .setDirectories(util.Arrays.asList(DirectoryId.migratingArray(replicas.size): _*))
+
+  private def removePartitionRecord(partitionId: Int, finalOffset: Long): RemovePartitionRecord =
+    new RemovePartitionRecord().setTopicId(topicId).setPartitionId(partitionId).setFinalOffset(finalOffset)
+
+  private def replayRecords(delta: TopicsDelta, records: Seq[ApiMessage]): TopicsDelta =
+    RecordTestUtils.replayAll(delta, records.map(record => new ApiMessageAndVersion(record, 0.toShort)).asJava)
+
+  private def topicsImageOf(records: ApiMessage*): TopicsImage =
+    replayRecords(new TopicsDelta(TopicsImage.EMPTY), records).apply()
+
+  /**
+   * The delta that a broker computes when it loads `target` as a snapshot while it holds `previous`.
+   */
+  private def snapshotDelta(previous: TopicsImage, target: TopicsImage): TopicsDelta = {
+    val writer = new RecordListWriter()
+    target.write(writer, new ImageWriterOptions.Builder(MetadataVersion.IBP_4_5_IV2).build())
+    val delta = new TopicsDelta(previous)
+    RecordTestUtils.replayAll(delta, writer.records())
+    delta.finishSnapshot()
+    delta
+  }
+
+  /**
+   * Publishes metadata to a ReplicaManager the way the metadata loader does: every call builds one delta on
+   * the image that the previous call published, and publishes the new image at a higher metadata offset.
+   */
+  private class DrainMetadata(replicaManager: ReplicaManager) {
+    var topics: TopicsImage = TopicsImage.EMPTY
+    var metadataOffset: Long = 0L
+
+    def deltaOf(records: ApiMessage*): TopicsDelta = replayRecords(new TopicsDelta(topics), records)
+
+    def nextImage(delta: TopicsDelta): MetadataImage = {
+      topics = delta.apply()
+      metadataOffset += 100L
+      imageFromTopics(topics, metadataOffset, MetadataVersion.IBP_4_5_IV2)
+    }
+
+    def applyDelta(delta: TopicsDelta): TopicsDelta = {
+      replicaManager.applyDelta(delta, nextImage(delta))
+      delta
+    }
+
+    def apply(records: ApiMessage*): TopicsDelta = applyDelta(deltaOf(records: _*))
+
+    /** Loads `target` as a snapshot, as a broker does that fell behind the metadata log or that starts. */
+    def applySnapshot(target: TopicsImage): TopicsDelta = applyDelta(snapshotDelta(topics, target))
+
+    /** The image that replaying the records on the published image results in, without publishing it. */
+    def imageAfter(records: ApiMessage*): TopicsImage = deltaOf(records: _*).apply()
+  }
+
+  private def withDrainReplicaManager(enableRemoteStorage: Boolean = false)(
+    test: (ReplicaManager, DrainMetadata) => Unit
+  ): Unit = {
+    val replicaManager = setupReplicaManagerWithMockedPurgatories(new MockTimer(time),
+      enableRemoteStorage = enableRemoteStorage)
+    try {
+      test(replicaManager, new DrainMetadata(replicaManager))
     } finally {
       replicaManager.shutdown(checkpointHW = false)
     }
   }
 
+  private def assertDrainWriteState(replicaManager: ReplicaManager, tp: TopicPartition, expected: WriteState): Unit = {
+    assertEquals(expected, replicaManager.onlinePartition(tp).get.currentDrainWriteState,
+      s"Write state of the partition object of $tp")
+    // Only fenced and sealed replicas are recorded: a replica that is not listed accepts every write.
+    assertEquals(if (expected == WriteState.OPEN) null else expected, replicaManager.drainWriteStates.get(tp),
+      s"Recorded write state of $tp")
+  }
+
+  private def dataRecords(value: String): MemoryRecords =
+    MemoryRecords.withRecords(Compression.NONE, new SimpleRecord(value.getBytes))
+
+  private def produce(replicaManager: ReplicaManager, tp: TopicPartition, value: String,
+                      requiredAcks: Short = 1): PartitionResponse =
+    appendRecords(replicaManager, tp, dataRecords(value), requiredAcks = requiredAcks).assertFired
+
+  private def appendMarker(replicaManager: ReplicaManager, tp: TopicPartition, producerId: Long = 234L,
+                           producerEpoch: Short = 0,
+                           markerType: ControlRecordType = ControlRecordType.COMMIT): CallbackResult[PartitionResponse] =
+    appendRecords(replicaManager, tp,
+      MemoryRecords.withEndTransactionMarker(producerId, producerEpoch, new EndTransactionMarker(markerType, 0)),
+      origin = AppendOrigin.COORDINATOR, requiredAcks = -1, transactionVersion = TransactionVersion.TV_1.featureLevel())
+
+  private def followerFetch(replicaManager: ReplicaManager, tp: TopicPartition, fetchOffset: Long): Unit =
+    fetchPartitionAsFollower(replicaManager, new TopicIdPartition(topicId, tp),
+      new PartitionData(topicId, fetchOffset, 0L, 4096, Optional.empty()), replicaId = 1)
+
+  private def setMinInSyncReplicas(replicaManager: ReplicaManager, tp: TopicPartition, minInSyncReplicas: Int): Unit = {
+    val logProperties = new Properties()
+    logProperties.put(TopicConfig.MIN_IN_SYNC_REPLICAS_CONFIG, minInSyncReplicas.toString)
+    replicaManager.onlinePartition(tp).get.log.get.updateConfig(new LogConfig(logProperties))
+  }
+
+  private def pendingDrainStatuses(replicaManager: ReplicaManager): Map[Int, PartitionDrainStatus] =
+    replicaManager.pendingPartitionDrainStatuses().asScala.map(status => status.partitionId -> status).toMap
+
+  private def logValues(log: UnifiedLog): List[String] =
+    log.read(log.logStartOffset, 1024 * 1024, FetchIsolation.LOG_END, true).records.batches.asScala
+      .filterNot((batch: RecordBatch) => batch.isControlBatch).flatMap((batch: RecordBatch) => batch.streamingIterator(BufferSupplier.NO_CACHING).asScala)
+      .map(record => Utils.utf8(record.value)).toList
+
+  // ---- Installing the write fence and the seal ----
+
   @Test
-  def testOnlyDrainsWithoutACurrentConfirmationAreEvaluatedForConfirmation(): Unit = {
-    val replicaManager = setupReplicaManagerWithMockedPurgatories(new MockTimer(time))
-    try {
-      val replicas = util.List.of[Integer](0, 1)
-      val initialDelta = createLeaderDelta(topicId, topicPartition, leaderId = 0, replicas = replicas, isr = replicas)
-      var topics = initialDelta.apply()
-      replicaManager.applyDelta(initialDelta, imageFromTopics(topics))
-      val partitionEpoch = topics.getTopic(topicId).partitions().get(0).partitionEpoch
+  def testApplyDeltaInstallsWriteFenceThenSealAndReopens(): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      metadata.apply(drainTopicRecord, drainPartitionRecord(0, replicas = Seq(0)))
+      assertDrainWriteState(replicaManager, topicPartition, WriteState.OPEN)
+      assertTrue(replicaManager.drainWriteStates.isEmpty)
 
-      def applyDrain(offset: Long, record: PartitionDrainingRecord): Unit = {
-        val delta = new TopicsDelta(topics)
-        delta.replay(record)
-        topics = delta.apply()
-        replicaManager.applyDelta(delta, imageFromTopics(topics, offset))
+      // The write grace period starts the drain without rejecting anything.
+      metadata.apply(writeGraceDrain.toRecord(topicId, 0))
+      assertDrainWriteState(replicaManager, topicPartition, WriteState.OPEN)
+
+      metadata.apply(fencedDrain.toRecord(topicId, 0))
+      assertDrainWriteState(replicaManager, topicPartition, WriteState.FENCED)
+
+      // The confirmation of the leader does not change what the replica may append.
+      metadata.apply(fencedDrain.confirmed(0).toRecord(topicId, 0))
+      assertDrainWriteState(replicaManager, topicPartition, WriteState.FENCED)
+
+      metadata.apply(sealedDrain().toRecord(topicId, 0))
+      assertDrainWriteState(replicaManager, topicPartition, WriteState.SEALED)
+
+      metadata.apply(sealedDrain().withFinalOffset(0L).toRecord(topicId, 0))
+      assertDrainWriteState(replicaManager, topicPartition, WriteState.SEALED)
+
+      // Reopening the partition cancels the drain, which lifts the seal and the write fence.
+      metadata.apply(PartitionDrain.cancellation(topicId, 0))
+      assertDrainWriteState(replicaManager, topicPartition, WriteState.OPEN)
+      assertTrue(replicaManager.drainWriteStates.isEmpty)
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource(Array(
+    "OPEN,OPEN", "OPEN,FENCED", "OPEN,SEALED",
+    "FENCED,OPEN", "FENCED,FENCED", "FENCED,SEALED",
+    "SEALED,OPEN", "SEALED,FENCED", "SEALED,SEALED"))
+  def testDrainRecordReplacesWriteState(from: WriteState, to: WriteState): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      metadata.apply(drainTopicRecord, drainPartitionRecord(0, replicas = Seq(0)),
+        drainWithWriteState(from).toRecord(topicId, 0))
+      assertDrainWriteState(replicaManager, topicPartition, from)
+
+      // Each record replaces the whole drain state of the partition, whatever the state was before.
+      metadata.apply(drainWithWriteState(to).toRecord(topicId, 0))
+      assertDrainWriteState(replicaManager, topicPartition, to)
+    }
+  }
+
+  @ParameterizedTest
+  @EnumSource(classOf[WriteState])
+  def testCancellationReopensFromEveryWriteState(from: WriteState): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      metadata.apply(drainTopicRecord, drainPartitionRecord(0, replicas = Seq(0)),
+        drainWithWriteState(from).toRecord(topicId, 0))
+      assertDrainWriteState(replicaManager, topicPartition, from)
+
+      metadata.apply(PartitionDrain.cancellation(topicId, 0))
+      assertDrainWriteState(replicaManager, topicPartition, WriteState.OPEN)
+      assertNull(metadata.topics.getTopic(topicId).drains().get(0))
+      assertEquals(Errors.NONE, produce(replicaManager, topicPartition, "after-reopening").error)
+      assertTrue(replicaManager.pendingPartitionDrainStatuses().isEmpty)
+    }
+  }
+
+  @Test
+  def testCancellationAndNewDrainInOneDeltaInstallTheNewState(): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      metadata.apply(drainTopicRecord, drainPartitionRecord(0, replicas = Seq(0)), sealedDrain().toRecord(topicId, 0))
+      assertDrainWriteState(replicaManager, topicPartition, WriteState.SEALED)
+
+      // The partition is reopened and deleted again before this broker applies either record.
+      metadata.apply(PartitionDrain.cancellation(topicId, 0), writeGraceDrain.toRecord(topicId, 0))
+      assertDrainWriteState(replicaManager, topicPartition, WriteState.OPEN)
+      assertEquals(Errors.NONE, produce(replicaManager, topicPartition, "second-grace-period").error)
+
+      metadata.apply(PartitionDrain.cancellation(topicId, 0), fencedDrain.toRecord(topicId, 0))
+      assertDrainWriteState(replicaManager, topicPartition, WriteState.FENCED)
+    }
+  }
+
+  @Test
+  def testWriteGraceDrainInstallsNoFenceAndProduceKeepsWorking(): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      metadata.apply(drainTopicRecord, drainPartitionRecord(0, replicas = Seq(0)))
+      assertEquals(Errors.NONE, produce(replicaManager, topicPartition, "before-the-drain").error)
+
+      metadata.apply(writeGraceDrain.toRecord(topicId, 0))
+      assertTrue(metadata.topics.getTopic(topicId).drainingPartitions().contains(0))
+      assertDrainWriteState(replicaManager, topicPartition, WriteState.OPEN)
+
+      // Every kind of write is accepted exactly as for an active partition.
+      Seq[Short](-1, 1, 0).foreach { acks =>
+        assertEquals(Errors.NONE, produce(replicaManager, topicPartition, s"grace-acks-$acks", acks).error)
       }
-      def drain = new PartitionDrainingRecord().setTopicId(topicId).setPartitionId(0).setDeadlineMs(10000L)
+      assertEquals(Errors.NONE, appendMarker(replicaManager, topicPartition).assertFired.error)
+      val log = replicaManager.onlinePartition(topicPartition).get.log.get
+      assertEquals(5L, log.logEndOffset)
+      // The leader has nothing to report before the controller fences the writes.
+      assertTrue(replicaManager.pendingPartitionDrainStatuses().isEmpty)
+    }
+  }
 
-      applyDrain(200L, drain)
-      val unconfirmed = replicaManager.unconfirmedPartitionDrainStatuses()
-      assertEquals(1, unconfirmed.size)
-      assertEquals(partitionEpoch, unconfirmed.get(0).partitionEpoch())
-      assertEquals(200L, unconfirmed.get(0).metadataOffset())
+  @Test
+  def testBrokerFencesOnlyWhenTheControllerRecordsTheFence(): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      metadata.apply(drainTopicRecord, drainPartitionRecord(0, replicas = Seq(0)), writeGraceDrain.toRecord(topicId, 0))
 
-      // Once the confirmation reaches the applied metadata, the partition needs no further evaluation.
-      applyDrain(201L, drain.setConfirmedPartitionEpoch(partitionEpoch))
-      assertTrue(replicaManager.unconfirmedPartitionDrainStatuses().isEmpty)
-      assertEquals(1, replicaManager.partitionDrainStatuses().size)
+      // The planned fence time and even the deadline pass on the clock of the broker: nothing changes, because
+      // the broker never compares the times of the record with its own clock.
+      time.sleep(drainAcceptedMs + drainWriteGraceMs + drainTimeoutMs + 1)
+      assertTrue(time.milliseconds() > writeGraceDrain.deadlineMs)
+      assertDrainWriteState(replicaManager, topicPartition, WriteState.OPEN)
+      assertEquals(Errors.NONE, produce(replicaManager, topicPartition, "after-the-planned-fence-time").error)
 
-      // A confirmation for a different partition epoch does not cover the current one.
-      applyDrain(202L, drain.setConfirmedPartitionEpoch(partitionEpoch + 1))
-      assertEquals(1, replicaManager.unconfirmedPartitionDrainStatuses().size)
+      metadata.apply(writeGraceDrain.fenced(time.milliseconds()).toRecord(topicId, 0))
+      assertDrainWriteState(replicaManager, topicPartition, WriteState.FENCED)
+      assertEquals(Errors.NOT_LEADER_OR_FOLLOWER, produce(replicaManager, topicPartition, "rejected").error)
+    }
+  }
 
-      // A forced drain is removed without the leader's confirmation.
-      applyDrain(203L, drain.setForce(true))
-      assertTrue(replicaManager.unconfirmedPartitionDrainStatuses().isEmpty)
-      assertEquals(1, replicaManager.partitionDrainStatuses().size)
-    } finally {
-      replicaManager.shutdown(checkpointHW = false)
+  @Test
+  def testZeroGracePeriodFencesInTheRecordThatStartsTheDrain(): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      metadata.apply(drainTopicRecord, drainPartitionRecord(0, replicas = Seq(0)))
+      val immediatelyFenced = PartitionDrain.start(drainAcceptedMs, 0L, drainTimeoutMs)
+      assertTrue(immediatelyFenced.writesFenced)
+
+      metadata.apply(immediatelyFenced.toRecord(topicId, 0))
+      assertDrainWriteState(replicaManager, topicPartition, WriteState.FENCED)
+      assertEquals(Errors.NOT_LEADER_OR_FOLLOWER, produce(replicaManager, topicPartition, "rejected").error)
+    }
+  }
+
+  @Test
+  def testUnchangedWriteStateIsNotInstalledAgain(): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      metadata.apply(drainTopicRecord, drainPartitionRecord(0))
+      val partition = spy(replicaManager.onlinePartition(topicPartition).get)
+      replicaManager.addOnlinePartition(topicPartition, partition)
+
+      metadata.apply(fencedDrain.toRecord(topicId, 0))
+      verify(partition, times(1)).setDrainWriteState(WriteState.FENCED)
+
+      // The delta lists the replica again for every change of the draining partition and of its drain record.
+      metadata.apply(isrChangeRecord(0, Seq(0)))
+      metadata.apply(fencedDrain.confirmed(1).toRecord(topicId, 0))
+      metadata.apply(leaderChangeRecord(0, leader = 0, isr = Seq(0, 1)))
+      assertDrainWriteState(replicaManager, topicPartition, WriteState.FENCED)
+      verify(partition, times(1)).setDrainWriteState(any())
+
+      metadata.apply(sealedDrain(2).toRecord(topicId, 0))
+      metadata.apply(sealedDrain(2).withFinalOffset(0L).toRecord(topicId, 0))
+      verify(partition, times(1)).setDrainWriteState(WriteState.SEALED)
+      verify(partition, times(2)).setDrainWriteState(any())
+    }
+  }
+
+  @Test
+  def testDrainOfOnePartitionLeavesOtherPartitionsOpen(): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      val partitions = (0 until 4).map(new TopicPartition(topic, _))
+      metadata.apply(drainTopicRecord +: partitions.map(tp => drainPartitionRecord(tp.partition, replicas = Seq(0))): _*)
+
+      // The tail of the topic is drained: partition 3 is sealed, partition 2 is fenced.
+      metadata.apply(fencedDrain.toRecord(topicId, 2), sealedDrain().toRecord(topicId, 3))
+
+      assertDrainWriteState(replicaManager, partitions(0), WriteState.OPEN)
+      assertDrainWriteState(replicaManager, partitions(1), WriteState.OPEN)
+      assertDrainWriteState(replicaManager, partitions(2), WriteState.FENCED)
+      assertDrainWriteState(replicaManager, partitions(3), WriteState.SEALED)
+      assertEquals(Errors.NONE, produce(replicaManager, partitions(0), "active").error)
+      assertEquals(Errors.NONE, produce(replicaManager, partitions(1), "active").error)
+      assertEquals(Errors.NOT_LEADER_OR_FOLLOWER, produce(replicaManager, partitions(2), "fenced").error)
+      assertEquals(Errors.NOT_LEADER_OR_FOLLOWER, produce(replicaManager, partitions(3), "sealed").error)
+    }
+  }
+
+  // ---- Produce and transaction markers ----
+
+  @ParameterizedTest
+  @EnumSource(value = classOf[WriteState], names = Array("FENCED", "SEALED"))
+  def testProduceToFencedOrSealedLeaderIsRejected(state: WriteState): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      metadata.apply(drainTopicRecord, drainPartitionRecord(0, replicas = Seq(0)))
+      assertEquals(Errors.NONE, produce(replicaManager, topicPartition, "before-the-fence").error)
+      metadata.apply(drainWithWriteState(state).toRecord(topicId, 0))
+      val log = replicaManager.onlinePartition(topicPartition).get.log.get
+
+      Seq[Short](-1, 1, 0).foreach { acks =>
+        val response = produce(replicaManager, topicPartition, s"rejected-acks-$acks", acks)
+        assertEquals(Errors.NOT_LEADER_OR_FOLLOWER, response.error, s"acks=$acks")
+        assertEquals(-1L, response.baseOffset)
+      }
+      // Idempotent and transactional data is application data as well.
+      val idempotent = MemoryRecords.withIdempotentRecords(Compression.NONE, 77L, 0.toShort, 0,
+        new SimpleRecord("idempotent".getBytes))
+      assertEquals(Errors.NOT_LEADER_OR_FOLLOWER, appendRecords(replicaManager, topicPartition, idempotent).assertFired.error)
+      val transactional = MemoryRecords.withTransactionalRecords(Compression.NONE, 78L, 0.toShort, 0,
+        new SimpleRecord("transactional".getBytes))
+      assertEquals(Errors.NOT_LEADER_OR_FOLLOWER, appendRecords(replicaManager, topicPartition, transactional).assertFired.error)
+
+      assertEquals(1L, log.logEndOffset)
+      assertEquals(List("before-the-fence"), logValues(log))
+      assertTrue(log.firstUnstableOffset().isEmpty)
+    }
+  }
+
+  @ParameterizedTest
+  @EnumSource(value = classOf[WriteState], names = Array("FENCED", "SEALED"))
+  def testProduceToSeveralPartitionsRejectsOnlyTheDrainingOnes(state: WriteState): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      val active = new TopicPartition(topic, 0)
+      val draining = new TopicPartition(topic, 1)
+      metadata.apply(drainTopicRecord, drainPartitionRecord(0, replicas = Seq(0)), drainPartitionRecord(1, replicas = Seq(0)),
+        drainWithWriteState(state).toRecord(topicId, 1))
+
+      // One produce request with a batch for each partition.
+      var responses: util.Map[TopicIdPartition, PartitionResponse] = null
+      replicaManager.appendRecords(
+        timeout = 1000,
+        requiredAcks = -1,
+        internalTopicsAllowed = false,
+        origin = AppendOrigin.CLIENT,
+        entriesPerPartition = Map(
+          new TopicIdPartition(topicId, active) -> dataRecords("accepted"),
+          new TopicIdPartition(topicId, draining) -> dataRecords("rejected")),
+        responseCallback = result => responses = result)
+
+      assertNotNull(responses, "The response must not wait for the rejected partition")
+      assertEquals(Errors.NONE, responses.get(new TopicIdPartition(topicId, active)).error)
+      assertEquals(Errors.NOT_LEADER_OR_FOLLOWER, responses.get(new TopicIdPartition(topicId, draining)).error)
+      assertEquals(1L, replicaManager.onlinePartition(active).get.log.get.logEndOffset)
+      assertEquals(0L, replicaManager.onlinePartition(draining).get.log.get.logEndOffset)
     }
   }
 
   @ParameterizedTest
   @EnumSource(value = classOf[ControlRecordType], names = Array("COMMIT", "ABORT"))
-  def testDrainingTransactionReadinessWaitsForReplicatedMarkers(markerType: ControlRecordType): Unit = {
-    val replicaManager = setupReplicaManagerWithMockedPurgatories(new MockTimer(time))
-    try {
-      val replicas = util.List.of[Integer](0, 1)
-      val initialDelta = createLeaderDelta(topicId, topicPartition, leaderId = 0, replicas = replicas, isr = replicas)
-      replicaManager.applyDelta(initialDelta, imageFromTopics(initialDelta.apply()))
-      val partition = replicaManager.onlinePartition(topicPartition).get
+  def testTransactionMarkerIsAppendedToFencedPartition(markerType: ControlRecordType): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      metadata.apply(drainTopicRecord, drainPartitionRecord(0, replicas = Seq(0)))
       val producerId = 234L
-      val producerEpoch = 0.toShort
-      val records = MemoryRecords.withTransactionalRecords(Compression.NONE, producerId, producerEpoch, 0,
-        new SimpleRecord("transactional-value".getBytes))
-      val dataAppend = appendRecords(replicaManager, topicPartition, records)
-      fetchPartitionAsFollower(replicaManager, new TopicIdPartition(topicId, topicPartition),
-        new PartitionData(topicId, 1L, 0L, 4096, Optional.empty()), replicaId = 1)
-      assertEquals(Errors.NONE, dataAppend.assertFired.error)
-      assertEquals(1L, partition.log.get.highWatermark)
-      assertEquals(1L, partition.log.get.logEndOffset)
-      assertTrue(partition.log.get.firstUnstableOffset().isPresent)
-
-      val drainDelta = new TopicsDelta(initialDelta.apply())
-      drainDelta.replay(new PartitionDrainingRecord().setTopicId(topicId).setPartitionId(0).setDeadlineMs(10000L))
-      replicaManager.applyDelta(drainDelta, imageFromTopics(drainDelta.apply(), 200L))
-      val openTransactionStatus = samplePartitionDrainStatuses(replicaManager).get(0)
-      assertFalse(openTransactionStatus.ready())
-      assertFalse(openTransactionStatus.blockedReason().isEmpty)
-
-      val marker = MemoryRecords.withEndTransactionMarker(producerId, producerEpoch, new EndTransactionMarker(markerType, 0))
-      val markerAppend = appendRecords(replicaManager, topicPartition, marker, origin = AppendOrigin.COORDINATOR,
-        requiredAcks = -1, transactionVersion = TransactionVersion.TV_1.featureLevel())
-      assertFalse(markerAppend.hasFired)
-      assertEquals(2L, partition.log.get.logEndOffset)
-      assertEquals(1L, partition.log.get.highWatermark)
-      assertTrue(partition.log.get.firstUnstableOffset().isPresent)
-      assertFalse(samplePartitionDrainStatuses(replicaManager).get(0).ready())
-
-      fetchPartitionAsFollower(replicaManager, new TopicIdPartition(topicId, topicPartition),
-        new PartitionData(topicId, 2L, 0L, 4096, Optional.empty()), replicaId = 1)
-      assertEquals(Errors.NONE, markerAppend.assertFired.error)
-      assertTrue(partition.log.get.firstUnstableOffset().isEmpty)
-      val readyStatus = samplePartitionDrainStatuses(replicaManager).get(0)
-      assertTrue(readyStatus.ready())
-      assertEquals("", readyStatus.blockedReason())
-      assertEquals(200L, readyStatus.metadataOffset())
-    } finally {
-      replicaManager.shutdown(checkpointHW = false)
-    }
-  }
-
-  @Test
-  def testDrainingPartitionReadinessRequiresMinIsr(): Unit = {
-    val replicaManager = setupReplicaManagerWithMockedPurgatories(new MockTimer(time))
-    try {
-      val initialDelta = createLeaderDelta(topicId, topicPartition, leaderId = 0,
-        replicas = util.List.of[Integer](0, 1), isr = util.List.of[Integer](0))
-      initialDelta.replay(new PartitionDrainingRecord().setTopicId(topicId).setPartitionId(0).setDeadlineMs(10000L))
-      replicaManager.applyDelta(initialDelta, imageFromTopics(initialDelta.apply(), 200L))
-      val partition = replicaManager.onlinePartition(topicPartition).get
-      val logProperties = new Properties()
-      logProperties.put(TopicConfig.MIN_IN_SYNC_REPLICAS_CONFIG, "2")
-      partition.log.get.updateConfig(new LogConfig(logProperties))
-      assertTrue(partition.log.get.firstUnstableOffset().isEmpty)
-      assertEquals(partition.log.get.logEndOffset, partition.log.get.highWatermark)
-      assertFalse(samplePartitionDrainStatuses(replicaManager).get(0).ready())
-
-      val isrDelta = new TopicsDelta(initialDelta.apply())
-      isrDelta.replay(new PartitionChangeRecord().setTopicId(topicId).setPartitionId(0).setIsr(util.List.of[Integer](0, 1)))
-      replicaManager.applyDelta(isrDelta, imageFromTopics(isrDelta.apply(), 300L))
-      assertTrue(samplePartitionDrainStatuses(replicaManager).get(0).ready())
-    } finally {
-      replicaManager.shutdown(checkpointHW = false)
-    }
-  }
-
-  @Test
-  def testDrainingPartitionReadinessWaitsForNonTransactionalReplication(): Unit = {
-    val replicaManager = setupReplicaManagerWithMockedPurgatories(new MockTimer(time))
-    try {
-      val replicas = util.List.of[Integer](0, 1)
-      val initialDelta = createLeaderDelta(topicId, topicPartition, leaderId = 0, replicas = replicas, isr = replicas)
-      replicaManager.applyDelta(initialDelta, imageFromTopics(initialDelta.apply()))
-      val records = MemoryRecords.withRecords(Compression.NONE, new SimpleRecord("unreplicated-value".getBytes))
-      assertEquals(Errors.NONE, appendRecords(replicaManager, topicPartition, records, requiredAcks = 1).assertFired.error)
-
-      val drainDelta = new TopicsDelta(initialDelta.apply())
-      drainDelta.replay(new PartitionDrainingRecord().setTopicId(topicId).setPartitionId(0).setDeadlineMs(10000L))
-      replicaManager.applyDelta(drainDelta, imageFromTopics(drainDelta.apply(), 200L))
+      val transactional = MemoryRecords.withTransactionalRecords(Compression.NONE, producerId, 0.toShort, 0,
+        new SimpleRecord("in-flight-transaction".getBytes))
+      assertEquals(Errors.NONE, appendRecords(replicaManager, topicPartition, transactional).assertFired.error)
       val log = replicaManager.onlinePartition(topicPartition).get.log.get
-      assertTrue(log.firstUnstableOffset().isEmpty)
-      assertEquals(0L, log.highWatermark)
-      assertEquals(1L, log.logEndOffset)
-      assertFalse(samplePartitionDrainStatuses(replicaManager).get(0).ready())
+      assertTrue(log.firstUnstableOffset().isPresent)
 
-      fetchPartitionAsFollower(replicaManager, new TopicIdPartition(topicId, topicPartition),
-        new PartitionData(topicId, 1L, 0L, 4096, Optional.empty()), replicaId = 1)
-      assertTrue(samplePartitionDrainStatuses(replicaManager).get(0).ready())
-    } finally {
-      replicaManager.shutdown(checkpointHW = false)
-    }
-  }
-
-  @Test
-  def testDrainingPartitionReportsAppliedEpochsAndStopsAfterResume(): Unit = {
-    val replicaManager = setupReplicaManagerWithMockedPurgatories(new MockTimer(time))
-    try {
-      val initialDelta = createLeaderDelta(topicId, topicPartition, leaderId = 0)
-      initialDelta.replay(new PartitionDrainingRecord().setTopicId(topicId).setPartitionId(0).setDeadlineMs(10000L))
-      replicaManager.applyDelta(initialDelta, imageFromTopics(initialDelta.apply(), 200L))
-      val firstStatus = samplePartitionDrainStatuses(replicaManager).get(0)
-      assertEquals(topicId, firstStatus.topicId())
-      assertEquals(0, firstStatus.partitionId())
-      assertEquals(0, firstStatus.leaderEpoch())
-      assertEquals(0, firstStatus.partitionEpoch())
-      assertEquals(200L, firstStatus.metadataOffset())
-      assertTrue(firstStatus.ready())
-
-      val updatedDelta = new TopicsDelta(initialDelta.apply())
-      updatedDelta.replay(new PartitionChangeRecord().setTopicId(topicId).setPartitionId(0).setLeader(0))
-      val updatedImage = updatedDelta.apply()
-      replicaManager.applyDelta(updatedDelta, imageFromTopics(updatedImage, 300L))
-      val updatedStatus = samplePartitionDrainStatuses(replicaManager).get(0)
-      assertEquals(1, updatedStatus.leaderEpoch())
-      assertEquals(1, updatedStatus.partitionEpoch())
-      assertEquals(300L, updatedStatus.metadataOffset())
-
-      // Local state can advance through AlterPartition before the matching metadata image is installed.
-      val partition = replicaManager.onlinePartition(topicPartition).get
-      val unmatchedRegistration = updatedImage.getTopic(topicId).partitions().get(0)
-        .merge(new PartitionChangeRecord().setTopicId(topicId).setPartitionId(0).setLeader(0))
-      partition.makeLeader(unmatchedRegistration, isNew = false,
-        new LazyOffsetCheckpoints(replicaManager.highWatermarkCheckpoints.asJava), Some(topicId))
-      assertTrue(samplePartitionDrainStatuses(replicaManager).asScala.forall(status => !status.ready()))
-
-      val resumeDelta = new TopicsDelta(updatedImage)
-      resumeDelta.replay(new PartitionDrainingRecord().setTopicId(topicId).setPartitionId(0).setDeadlineMs(-1L))
-      replicaManager.applyDelta(resumeDelta, imageFromTopics(resumeDelta.apply(), 400L))
-      assertTrue(samplePartitionDrainStatuses(replicaManager).isEmpty)
-    } finally {
-      replicaManager.shutdown(checkpointHW = false)
-    }
-  }
-
-  private def samplePartitionDrainStatuses(replicaManager: ReplicaManager): util.List[PartitionDrainStatus] = {
-    replicaManager.partitionDrainStatuses()
-  }
-
-  @Test
-  def testProduceResumesAfterDrainingCancellationWithoutReplacingLog(): Unit = {
-    val replicaManager = setupReplicaManagerWithMockedPurgatories(new MockTimer(time))
-    try {
-      val initialDelta = createLeaderDelta(topicId, topicPartition, leaderId = 0)
-      replicaManager.applyDelta(initialDelta, imageFromTopics(initialDelta.apply()))
-      val originalLog = replicaManager.onlinePartition(topicPartition).get.log.get
-      val firstRecords = MemoryRecords.withRecords(Compression.NONE, new SimpleRecord("before-drain".getBytes))
-      assertEquals(Errors.NONE, appendRecords(replicaManager, topicPartition, firstRecords).assertFired.error)
-
-      val drainDelta = new TopicsDelta(initialDelta.apply())
-      drainDelta.replay(new PartitionDrainingRecord().setTopicId(topicId).setPartitionId(0)
-        .setDeadlineMs(time.milliseconds() + 10000))
-      replicaManager.applyDelta(drainDelta, imageFromTopics(drainDelta.apply()))
-      val rejectedRecords = MemoryRecords.withRecords(Compression.NONE, new SimpleRecord("rejected".getBytes))
-      assertEquals(Errors.NOT_LEADER_OR_FOLLOWER,
-        appendRecords(replicaManager, topicPartition, rejectedRecords).assertFired.error)
-      assertEquals(1L, originalLog.logEndOffset)
-
-      val resumeDelta = new TopicsDelta(drainDelta.apply())
-      resumeDelta.replay(new PartitionDrainingRecord().setTopicId(topicId).setPartitionId(0).setDeadlineMs(-1L))
-      replicaManager.applyDelta(resumeDelta, imageFromTopics(resumeDelta.apply()))
-
-      val resumedRecords = MemoryRecords.withRecords(Compression.NONE, new SimpleRecord("after-resume".getBytes))
-      val response = appendRecords(replicaManager, topicPartition, resumedRecords).assertFired
+      // The transaction was in flight when the writes were fenced: its marker bypasses the fence.
+      metadata.apply(fencedDrain.toRecord(topicId, 0))
+      val response = appendMarker(replicaManager, topicPartition, producerId, markerType = markerType).assertFired
       assertEquals(Errors.NONE, response.error)
       assertEquals(1L, response.baseOffset)
-      assertSame(originalLog, replicaManager.onlinePartition(topicPartition).get.log.get)
-      val storedValues = originalLog.read(0L, 4096, FetchIsolation.LOG_END, true).records.records().asScala
-        .map(record => Utils.utf8(record.value())).toList
-      assertEquals(List("before-drain", "after-resume"), storedValues)
-    } finally {
-      replicaManager.shutdown(checkpointHW = false)
+      assertEquals(2L, log.logEndOffset)
+      assertEquals(2L, log.highWatermark)
+      assertTrue(log.firstUnstableOffset().isEmpty)
     }
   }
 
   @ParameterizedTest
-  @ValueSource(booleans = Array(true, false))
-  def testDrainingPartitionRejectsProduceAfterLeadershipAcquisition(wasReplica: Boolean): Unit = {
-    val replicaManager = setupReplicaManagerWithMockedPurgatories(new MockTimer(time))
-    try {
-      val replicas = if (wasReplica) util.List.of[Integer](0, 1) else util.List.of[Integer](1)
-      val initialDelta = createLeaderDelta(topicId, topicPartition, leaderId = 1, replicas = replicas, isr = replicas)
-      initialDelta.replay(new PartitionDrainingRecord().setTopicId(topicId).setPartitionId(0)
-        .setDeadlineMs(time.milliseconds() + 10000))
-      replicaManager.applyDelta(initialDelta, imageFromTopics(initialDelta.apply()))
+  @EnumSource(value = classOf[ControlRecordType], names = Array("COMMIT", "ABORT"))
+  def testTransactionMarkerOnFencedPartitionWaitsForReplicationAndBlocksTheConfirmation(markerType: ControlRecordType): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      metadata.apply(drainTopicRecord, drainPartitionRecord(0))
+      val partition = replicaManager.onlinePartition(topicPartition).get
+      val log = partition.log.get
+      val producerId = 234L
+      val records = MemoryRecords.withTransactionalRecords(Compression.NONE, producerId, 0.toShort, 0,
+        new SimpleRecord("transactional-value".getBytes))
+      val dataAppend = appendRecords(replicaManager, topicPartition, records)
+      followerFetch(replicaManager, topicPartition, 1L)
+      assertEquals(Errors.NONE, dataAppend.assertFired.error)
+      assertEquals(1L, log.highWatermark)
+      assertEquals(1L, log.logEndOffset)
+      assertTrue(log.firstUnstableOffset().isPresent)
 
-      val leaderDelta = new TopicsDelta(initialDelta.apply())
-      leaderDelta.replay(new PartitionChangeRecord().setTopicId(topicId).setPartitionId(0)
-        .setReplicas(util.List.of[Integer](0, 1)).setIsr(util.List.of[Integer](0)).setLeader(0)
-        .setDirectories(util.Arrays.asList(DirectoryId.migratingArray(2): _*)))
-      replicaManager.applyDelta(leaderDelta, imageFromTopics(leaderDelta.apply()))
+      // An open transaction blocks the confirmation, although the log is fully replicated.
+      metadata.apply(fencedDrain.toRecord(topicId, 0))
+      val openTransactionStatus = pendingDrainStatuses(replicaManager)(0)
+      assertFalse(openTransactionStatus.ready())
+      assertEquals("transaction is unresolved or its marker is unreplicated", openTransactionStatus.blockedReason())
 
-      val records = MemoryRecords.withRecords(Compression.NONE, new SimpleRecord("rejected".getBytes))
-      assertEquals(Errors.NOT_LEADER_OR_FOLLOWER,
-        appendRecords(replicaManager, topicPartition, records).assertFired.error)
-      assertEquals(0L, replicaManager.onlinePartition(topicPartition).get.log.get.logEndOffset)
-    } finally {
-      replicaManager.shutdown(checkpointHW = false)
+      // The marker keeps acks=all: it is appended, and acknowledged only once the follower has it.
+      val markerAppend = appendMarker(replicaManager, topicPartition, producerId, markerType = markerType)
+      assertFalse(markerAppend.hasFired)
+      assertEquals(2L, log.logEndOffset)
+      assertEquals(1L, log.highWatermark)
+      assertTrue(log.firstUnstableOffset().isPresent)
+      assertEquals("transaction is unresolved or its marker is unreplicated",
+        pendingDrainStatuses(replicaManager)(0).blockedReason())
+
+      followerFetch(replicaManager, topicPartition, 2L)
+      assertEquals(Errors.NONE, markerAppend.assertFired.error)
+      assertTrue(log.firstUnstableOffset().isEmpty)
+      val readyStatus = pendingDrainStatuses(replicaManager)(0)
+      assertTrue(readyStatus.ready())
+      assertEquals("", readyStatus.blockedReason())
+      assertEquals(metadata.metadataOffset, readyStatus.metadataOffset())
+      assertFalse(readyStatus.isFinalOffset)
     }
   }
 
   @Test
-  def testDrainingFenceInstalledBeforeLeadershipBecomesAvailable(): Unit = {
-    val replicaManager = setupReplicaManagerWithMockedPurgatories(new MockTimer(time))
-    try {
-      val initialDelta = createLeaderDelta(topicId, topicPartition, leaderId = 1)
-      initialDelta.replay(new PartitionDrainingRecord().setTopicId(topicId).setPartitionId(0)
-        .setDeadlineMs(time.milliseconds() + 10000))
-      replicaManager.applyDelta(initialDelta, imageFromTopics(initialDelta.apply()))
+  def testTransactionMarkerOnFencedPartitionBelowMinIsrIsRejected(): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      metadata.apply(drainTopicRecord, drainPartitionRecord(0, isr = Seq(0)))
+      setMinInSyncReplicas(replicaManager, topicPartition, 2)
+      metadata.apply(fencedDrain.toRecord(topicId, 0))
+      val log = replicaManager.onlinePartition(topicPartition).get.log.get
+
+      // The fence admits the marker, but the marker keeps the normal min.insync.replicas requirement.
+      assertEquals(Errors.NOT_ENOUGH_REPLICAS, appendMarker(replicaManager, topicPartition).assertFired.error)
+      assertEquals(0L, log.logEndOffset)
+
+      // With the ISR restored, the marker is appended.
+      metadata.apply(isrChangeRecord(0, Seq(0, 1)))
+      val markerAppend = appendMarker(replicaManager, topicPartition)
+      assertFalse(markerAppend.hasFired)
+      assertEquals(1L, log.logEndOffset)
+      followerFetch(replicaManager, topicPartition, 1L)
+      assertEquals(Errors.NONE, markerAppend.assertFired.error)
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource(Array("false,false", "false,true", "true,false", "true,true"))
+  def testTransactionMarkerOnSealedPartitionIsAcknowledgedWithoutWrite(belowMinIsr: Boolean, followerLags: Boolean): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      metadata.apply(drainTopicRecord, drainPartitionRecord(0))
+      setMinInSyncReplicas(replicaManager, topicPartition, 2)
+      val partition = replicaManager.onlinePartition(topicPartition).get
+      val log = partition.log.get
+      assertEquals(Errors.NONE, produce(replicaManager, topicPartition, "before-the-seal").error)
+      if (!followerLags) followerFetch(replicaManager, topicPartition, 1L)
+      if (belowMinIsr) metadata.apply(isrChangeRecord(0, Seq(0)))
+      val highWatermark = if (followerLags) 0L else 1L
+      assertEquals(highWatermark, log.highWatermark)
+      assertEquals(belowMinIsr, partition.isUnderMinIsr)
+
+      metadata.apply(sealedDrain(partition.getPartitionEpoch).toRecord(topicId, 0))
+      assertDrainWriteState(replicaManager, topicPartition, WriteState.SEALED)
+
+      // A marker that arrives after the seal belongs to a transaction that wrote nothing to this partition. It
+      // is answered with success at once: nothing was written that replication or min.insync.replicas could
+      // hold back.
+      Seq(ControlRecordType.COMMIT, ControlRecordType.ABORT).foreach { markerType =>
+        val response = appendMarker(replicaManager, topicPartition, markerType = markerType).assertFired
+        assertEquals(Errors.NONE, response.error)
+        assertEquals(highWatermark, response.baseOffset, "The empty range of the acknowledgement lies at the high watermark")
+      }
+      assertEquals(1L, log.logEndOffset)
+      assertEquals(highWatermark, log.highWatermark)
+      assertEquals(List("before-the-seal"), logValues(log))
+      assertTrue(log.firstUnstableOffset().isEmpty)
+    }
+  }
+
+  @Test
+  def testTransactionMarkerOnSealedPartitionCountsNoBytesOrMessagesIn(): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      metadata.apply(drainTopicRecord, drainPartitionRecord(0, replicas = Seq(0)))
+      val topicStats = replicaManager.brokerTopicStats.topicStats(topicPartition.topic)
+      val allTopicsStats = replicaManager.brokerTopicStats.allTopicsStats
+
+      // A marker that is written to a fenced partition counts like any other append.
+      metadata.apply(fencedDrain.toRecord(topicId, 0))
+      assertEquals(Errors.NONE, appendMarker(replicaManager, topicPartition).assertFired.error)
+      val bytesInAfterWrittenMarker = topicStats.bytesInRate.count
+      val allBytesInAfterWrittenMarker = allTopicsStats.bytesInRate.count
+      val messagesInAfterWrittenMarker = topicStats.messagesInRate.count
+      assertTrue(bytesInAfterWrittenMarker > 0)
+      assertEquals(1L, messagesInAfterWrittenMarker)
+
+      // A sealed partition acknowledges the marker without writing it: nothing came in.
+      metadata.apply(sealedDrain(replicaManager.onlinePartition(topicPartition).get.getPartitionEpoch).toRecord(topicId, 0))
+      assertEquals(Errors.NONE, appendMarker(replicaManager, topicPartition).assertFired.error)
+      assertEquals(bytesInAfterWrittenMarker, topicStats.bytesInRate.count)
+      assertEquals(allBytesInAfterWrittenMarker, allTopicsStats.bytesInRate.count)
+      assertEquals(messagesInAfterWrittenMarker, topicStats.messagesInRate.count)
+      assertEquals(1L, replicaManager.onlinePartition(topicPartition).get.log.get.logEndOffset)
+    }
+  }
+
+  @Test
+  def testTransactionMarkerIsWrittenAgainAfterSealedPartitionIsReopened(): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      metadata.apply(drainTopicRecord, drainPartitionRecord(0, replicas = Seq(0)), sealedDrain().toRecord(topicId, 0))
+      val log = replicaManager.onlinePartition(topicPartition).get.log.get
+      assertEquals(Errors.NONE, appendMarker(replicaManager, topicPartition).assertFired.error)
+      assertEquals(0L, log.logEndOffset)
+
+      metadata.apply(PartitionDrain.cancellation(topicId, 0))
+      assertEquals(Errors.NONE, appendMarker(replicaManager, topicPartition).assertFired.error)
+      assertEquals(1L, log.logEndOffset)
+    }
+  }
+
+  @ParameterizedTest
+  @EnumSource(value = classOf[WriteState], names = Array("FENCED", "SEALED"))
+  def testTransactionMarkerToFollowerOfDrainingPartitionIsRejected(state: WriteState): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      metadata.apply(drainTopicRecord, drainPartitionRecord(0, leader = 1), drainWithWriteState(state).toRecord(topicId, 0))
+      assertDrainWriteState(replicaManager, topicPartition, state)
+
+      // Neither the fence nor the seal makes a follower answer for the leader.
+      assertEquals(Errors.NOT_LEADER_OR_FOLLOWER, appendMarker(replicaManager, topicPartition).assertFired.error)
+      assertEquals(Errors.NOT_LEADER_OR_FOLLOWER, produce(replicaManager, topicPartition, "rejected").error)
+    }
+  }
+
+  @ParameterizedTest
+  @EnumSource(value = classOf[WriteState], names = Array("FENCED", "SEALED"))
+  def testProduceResumesAfterCancellationWithoutReplacingLog(state: WriteState): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      metadata.apply(drainTopicRecord, drainPartitionRecord(0, replicas = Seq(0)))
+      val originalLog = replicaManager.onlinePartition(topicPartition).get.log.get
+      assertEquals(Errors.NONE, produce(replicaManager, topicPartition, "before-drain").error)
+
+      metadata.apply(drainWithWriteState(state).toRecord(topicId, 0))
+      assertEquals(Errors.NOT_LEADER_OR_FOLLOWER, produce(replicaManager, topicPartition, "rejected").error)
+      assertEquals(1L, originalLog.logEndOffset)
+
+      metadata.apply(PartitionDrain.cancellation(topicId, 0))
+      val response = produce(replicaManager, topicPartition, "after-resume")
+      assertEquals(Errors.NONE, response.error)
+      assertEquals(1L, response.baseOffset)
+      assertSame(originalLog, replicaManager.onlinePartition(topicPartition).get.log.get)
+      assertEquals(List("before-drain", "after-resume"), logValues(originalLog))
+    }
+  }
+
+  @Test
+  def testAppendThatReachesThePartitionAfterTheFenceIsRejected(): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      metadata.apply(drainTopicRecord, drainPartitionRecord(0, replicas = Seq(0)))
+      val partition = spy(replicaManager.onlinePartition(topicPartition).get)
+      replicaManager.addOnlinePartition(topicPartition, partition)
+      var installedFence = false
+      doAnswer { invocation =>
+        // The request was routed to the partition, but has not entered its append lock yet.
+        metadata.apply(fencedDrain.toRecord(topicId, 0))
+        installedFence = true
+        invocation.callRealMethod()
+      }.when(partition).appendRecordsToLeader(any(), any(), anyInt(), any(), any(), anyShort())
+
+      assertEquals(Errors.NOT_LEADER_OR_FOLLOWER, produce(replicaManager, topicPartition, "must-not-append").error)
+      assertTrue(installedFence)
+      assertEquals(0L, partition.log.get.logEndOffset)
+      // Nothing was appended behind the fence, so the leader can confirm at once.
+      assertTrue(pendingDrainStatuses(replicaManager)(0).ready())
+    }
+  }
+
+  // ---- Leadership changes and reassignment ----
+
+  @ParameterizedTest
+  @EnumSource(value = classOf[WriteState], names = Array("FENCED", "SEALED"))
+  def testWriteStateSurvivesLeaderAndFollowerTransitions(state: WriteState): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      metadata.apply(drainTopicRecord, drainPartitionRecord(0))
+      metadata.apply(drainWithWriteState(state).toRecord(topicId, 0))
+      val partition = replicaManager.onlinePartition(topicPartition).get
+      assertDrainWriteState(replicaManager, topicPartition, state)
+      assertEquals(1, replicaManager.pendingPartitionDrainStatuses().size)
+
+      // Leader -> follower: the replica keeps the state, and no longer evaluates the drain.
+      metadata.apply(leaderChangeRecord(0, leader = 1))
+      assertFalse(partition.isLeader)
+      assertDrainWriteState(replicaManager, topicPartition, state)
+      assertTrue(replicaManager.pendingPartitionDrainStatuses().isEmpty,
+        "A follower must not report for the leader that it was")
+
+      // Follower without a leader.
+      metadata.apply(leaderChangeRecord(0, leader = NO_LEADER))
+      assertDrainWriteState(replicaManager, topicPartition, state)
+      assertTrue(replicaManager.pendingPartitionDrainStatuses().isEmpty)
+
+      // Follower -> leader: the new leadership starts with the state installed.
+      metadata.apply(leaderChangeRecord(0, leader = 0))
+      assertTrue(partition.isLeader)
+      assertSame(partition, replicaManager.onlinePartition(topicPartition).get)
+      assertDrainWriteState(replicaManager, topicPartition, state)
+      assertEquals(Errors.NOT_LEADER_OR_FOLLOWER, produce(replicaManager, topicPartition, "rejected").error)
+      assertEquals(0L, partition.log.get.logEndOffset)
+      val status = pendingDrainStatuses(replicaManager)(0)
+      assertEquals(3, status.leaderEpoch)
+      assertEquals(3, status.partitionEpoch)
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource(Array("true,FENCED", "true,SEALED", "false,FENCED", "false,SEALED"))
+  def testWriteStateInstalledWhenBrokerBecomesLeaderOfDrainingPartition(wasReplica: Boolean, state: WriteState): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      val replicas = if (wasReplica) Seq(0, 1) else Seq(1)
+      metadata.apply(drainTopicRecord, drainPartitionRecord(0, leader = 1, replicas = replicas))
+      metadata.apply(drainWithWriteState(state).toRecord(topicId, 0))
+      // A broker that hosts no replica of the partition records nothing for it.
+      assertEquals(wasReplica, replicaManager.drainWriteStates.containsKey(topicPartition))
+      assertEquals(wasReplica, replicaManager.onlinePartition(topicPartition).isDefined)
+
+      metadata.apply(replicaChangeRecord(0, replicas = Seq(0, 1), isr = Seq(0), leader = 0))
+
+      assertTrue(replicaManager.onlinePartition(topicPartition).get.isLeader)
+      assertDrainWriteState(replicaManager, topicPartition, state)
+      assertEquals(Errors.NOT_LEADER_OR_FOLLOWER, produce(replicaManager, topicPartition, "rejected").error)
+      assertEquals(0L, replicaManager.onlinePartition(topicPartition).get.log.get.logEndOffset)
+    }
+  }
+
+  @ParameterizedTest
+  @EnumSource(value = classOf[WriteState], names = Array("FENCED", "SEALED"))
+  def testReplicaAddedByReassignmentOfDrainingPartitionGetsWriteState(state: WriteState): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      metadata.apply(drainTopicRecord, drainPartitionRecord(0, leader = 1, replicas = Seq(1)))
+      metadata.apply(drainWithWriteState(state).toRecord(topicId, 0))
+      assertTrue(replicaManager.onlinePartition(topicPartition).isEmpty)
+      assertTrue(replicaManager.drainWriteStates.isEmpty)
+
+      // The reassignment adds this broker as a follower. The drain record is not replayed again: the replica
+      // gets the state from the same metadata as its assignment.
+      metadata.apply(new PartitionChangeRecord().setTopicId(topicId).setPartitionId(0)
+        .setReplicas(brokerIds(Seq(0, 1))).setAddingReplicas(brokerIds(Seq(0)))
+        .setDirectories(util.Arrays.asList(DirectoryId.migratingArray(2): _*)))
+      val partition = replicaManager.onlinePartition(topicPartition).get
+      assertFalse(partition.isLeader)
+      assertDrainWriteState(replicaManager, topicPartition, state)
+      assertTrue(replicaManager.pendingPartitionDrainStatuses().isEmpty)
+
+      // The reassignment completes and moves the leadership to the new replica.
+      metadata.apply(new PartitionChangeRecord().setTopicId(topicId).setPartitionId(0)
+        .setReplicas(brokerIds(Seq(0))).setIsr(brokerIds(Seq(0))).setAddingReplicas(brokerIds(Seq()))
+        .setLeader(0).setDirectories(util.Arrays.asList(DirectoryId.migratingArray(1): _*)))
+      assertTrue(partition.isLeader)
+      assertDrainWriteState(replicaManager, topicPartition, state)
+      assertEquals(Errors.NOT_LEADER_OR_FOLLOWER, produce(replicaManager, topicPartition, "rejected").error)
+      // Every step of the reassignment changed the partition epoch, so the new leader has to report.
+      assertEquals(2, pendingDrainStatuses(replicaManager)(0).partitionEpoch)
+    }
+  }
+
+  @ParameterizedTest
+  @EnumSource(value = classOf[WriteState], names = Array("FENCED", "SEALED"))
+  def testReplicaRemovedByReassignmentOfDrainingPartitionDropsWriteState(state: WriteState): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      metadata.apply(drainTopicRecord, drainPartitionRecord(0), drainWithWriteState(state).toRecord(topicId, 0))
+      assertDrainWriteState(replicaManager, topicPartition, state)
+
+      // The reassignment moves the partition off this broker; the partition keeps draining elsewhere.
+      metadata.apply(replicaChangeRecord(0, replicas = Seq(1), isr = Seq(1), leader = 1))
+
+      assertTrue(replicaManager.onlinePartition(topicPartition).isEmpty)
+      assertTrue(replicaManager.logManager.getLog(topicPartition).isEmpty)
+      assertFalse(replicaManager.drainWriteStates.containsKey(topicPartition))
+      assertTrue(replicaManager.pendingPartitionDrainStatuses().isEmpty)
+      assertTrue(metadata.topics.getTopic(topicId).drainingPartitions().contains(0))
+    }
+  }
+
+  @Test
+  def testWriteFenceInstalledBeforeLeadershipBecomesAvailable(): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      metadata.apply(drainTopicRecord, drainPartitionRecord(0, leader = 1, replicas = Seq(1)), fencedDrain.toRecord(topicId, 0))
 
       val partition = spy(replicaManager.createPartition(topicPartition))
       replicaManager.addOnlinePartition(topicPartition, partition)
       var checkedAppend = false
       doAnswer { invocation =>
         val madeLeader = invocation.callRealMethod()
-        val records = MemoryRecords.withRecords(Compression.NONE, new SimpleRecord("rejected".getBytes))
-        assertEquals(Errors.NOT_LEADER_OR_FOLLOWER,
-          appendRecords(replicaManager, topicPartition, records).assertFired.error)
+        // The broker is the leader now, and the metadata delta is still being applied.
+        assertEquals(Errors.NOT_LEADER_OR_FOLLOWER, produce(replicaManager, topicPartition, "rejected").error)
         checkedAppend = true
         madeLeader
       }.when(partition).makeLeader(any(), anyBoolean(), any(), any(), any())
 
-      val leaderDelta = new TopicsDelta(initialDelta.apply())
-      leaderDelta.replay(new PartitionChangeRecord().setTopicId(topicId).setPartitionId(0)
-        .setReplicas(util.List.of[Integer](0)).setIsr(util.List.of[Integer](0)).setLeader(0))
-      replicaManager.applyDelta(leaderDelta, imageFromTopics(leaderDelta.apply()))
+      metadata.apply(replicaChangeRecord(0, replicas = Seq(0), isr = Seq(0), leader = 0))
       assertTrue(checkedAppend)
-    } finally {
-      replicaManager.shutdown(checkpointHW = false)
+      assertEquals(0L, partition.log.get.logEndOffset)
     }
   }
 
-  @Test
-  def testDrainingPartitionRejectsProduceAfterSnapshotReplay(): Unit = {
-    val replicaManager = setupReplicaManagerWithMockedPurgatories(new MockTimer(time))
-    try {
-      val initialDelta = createLeaderDelta(topicId, topicPartition, leaderId = 0)
-      initialDelta.replay(new PartitionDrainingRecord().setTopicId(topicId).setPartitionId(0)
-        .setDeadlineMs(time.milliseconds() + 10000))
-      val writer = new RecordListWriter()
-      initialDelta.apply().write(writer, new ImageWriterOptions.Builder(MetadataVersion.latestProduction()).build())
-      val snapshotDelta = new TopicsDelta(TopicsImage.EMPTY)
-      RecordTestUtils.replayAll(snapshotDelta, writer.records())
-      replicaManager.applyDelta(snapshotDelta, imageFromTopics(snapshotDelta.apply()))
+  // ---- Snapshots and broker restart ----
 
-      val records = MemoryRecords.withRecords(Compression.NONE, new SimpleRecord("rejected".getBytes))
-      assertEquals(Errors.NOT_LEADER_OR_FOLLOWER,
-        appendRecords(replicaManager, topicPartition, records).assertFired.error)
-    } finally {
-      replicaManager.shutdown(checkpointHW = false)
+  @Test
+  def testRestartInstallsWriteStatesFromSnapshot(): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      // The image that a starting broker loads: one partition for every step, and a fenced partition that the
+      // broker follows.
+      val image = topicsImageOf(
+        drainTopicRecord,
+        drainPartitionRecord(0, replicas = Seq(0)),
+        drainPartitionRecord(1, replicas = Seq(0)),
+        drainPartitionRecord(2, replicas = Seq(0)),
+        drainPartitionRecord(3, replicas = Seq(0)),
+        drainPartitionRecord(4, leader = 1),
+        drainPartitionRecord(5, replicas = Seq(0)),
+        writeGraceDrain.toRecord(topicId, 1),
+        fencedDrain.toRecord(topicId, 2),
+        sealedDrain().toRecord(topicId, 3),
+        fencedDrain.toRecord(topicId, 4),
+        sealedDrain().withFinalOffset(0L).toRecord(topicId, 5))
+
+      metadata.applySnapshot(image)
+
+      val expected = Seq(WriteState.OPEN, WriteState.OPEN, WriteState.FENCED, WriteState.SEALED, WriteState.FENCED,
+        WriteState.SEALED)
+      expected.zipWithIndex.foreach { case (state, partitionId) =>
+        assertDrainWriteState(replicaManager, new TopicPartition(topic, partitionId), state)
+      }
+      assertEquals(Errors.NONE, produce(replicaManager, new TopicPartition(topic, 0), "active").error)
+      assertEquals(Errors.NONE, produce(replicaManager, new TopicPartition(topic, 1), "write-grace").error)
+      assertEquals(Errors.NOT_LEADER_OR_FOLLOWER, produce(replicaManager, new TopicPartition(topic, 2), "fenced").error)
+      assertEquals(Errors.NOT_LEADER_OR_FOLLOWER, produce(replicaManager, new TopicPartition(topic, 3), "sealed").error)
+      // The leader reports what the snapshot is still missing: a confirmation and a final offset.
+      val pending = pendingDrainStatuses(replicaManager)
+      assertEquals(Set(2, 3), pending.keySet)
+      assertFalse(pending(2).isFinalOffset)
+      assertTrue(pending(3).isFinalOffset)
     }
   }
 
-  @Test
-  def testProduceResumesAfterSnapshotOmitsCanceledDrain(): Unit = {
-    val replicaManager = setupReplicaManagerWithMockedPurgatories(new MockTimer(time))
-    try {
-      val initialDelta = createLeaderDelta(topicId, topicPartition, leaderId = 0)
-      initialDelta.replay(new PartitionDrainingRecord().setTopicId(topicId).setPartitionId(0)
-        .setDeadlineMs(time.milliseconds() + 10000))
-      val drainingImage = initialDelta.apply()
-      replicaManager.applyDelta(initialDelta, imageFromTopics(drainingImage))
+  @ParameterizedTest
+  @CsvSource(Array(
+    "OPEN,OPEN", "OPEN,FENCED", "OPEN,SEALED",
+    "FENCED,OPEN", "FENCED,FENCED", "FENCED,SEALED",
+    "SEALED,OPEN", "SEALED,FENCED", "SEALED,SEALED"))
+  def testSnapshotReconcilesWriteStateOfRetainedPartition(from: WriteState, to: WriteState): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      metadata.apply(drainTopicRecord, drainPartitionRecord(0, replicas = Seq(0)),
+        drainWithWriteState(from).toRecord(topicId, 0))
       val originalLog = replicaManager.onlinePartition(topicPartition).get.log.get
-      val rejectedRecords = MemoryRecords.withRecords(Compression.NONE, new SimpleRecord("rejected".getBytes))
-      assertEquals(Errors.NOT_LEADER_OR_FOLLOWER,
-        appendRecords(replicaManager, topicPartition, rejectedRecords).assertFired.error)
+      assertDrainWriteState(replicaManager, topicPartition, from)
 
-      val cancelDelta = new TopicsDelta(drainingImage)
-      cancelDelta.replay(new PartitionDrainingRecord().setTopicId(topicId).setPartitionId(0).setDeadlineMs(-1L))
-      val writer = new RecordListWriter()
-      cancelDelta.apply().write(writer, new ImageWriterOptions.Builder(MetadataVersion.latestProduction()).build())
+      // The broker fell behind and catches up from a snapshot, which holds only the latest drain state.
+      val target = topicsImageOf(drainTopicRecord, drainPartitionRecord(0, replicas = Seq(0)),
+        drainWithWriteState(to).toRecord(topicId, 0))
+      metadata.applySnapshot(target)
 
-      // The broker missed cancellation and catches up from a snapshot containing only active partitions.
-      val snapshotDelta = new TopicsDelta(drainingImage)
-      RecordTestUtils.replayAll(snapshotDelta, writer.records())
-      snapshotDelta.finishSnapshot()
-      replicaManager.applyDelta(snapshotDelta, imageFromTopics(snapshotDelta.apply()))
-
-      val records = MemoryRecords.withRecords(Compression.NONE, new SimpleRecord("after-snapshot".getBytes))
-      assertEquals(Errors.NONE, appendRecords(replicaManager, topicPartition, records).assertFired.error)
+      assertDrainWriteState(replicaManager, topicPartition, to)
       assertSame(originalLog, replicaManager.onlinePartition(topicPartition).get.log.get)
-    } finally {
-      replicaManager.shutdown(checkpointHW = false)
-    }
-  }
-
-  @Test
-  def testRemovingDrainingReplicaClearsProduceFence(): Unit = {
-    val replicaManager = setupReplicaManagerWithMockedPurgatories(new MockTimer(time))
-    try {
-      val initialDelta = createLeaderDelta(topicId, topicPartition, leaderId = 0)
-      initialDelta.replay(new PartitionDrainingRecord().setTopicId(topicId).setPartitionId(0)
-        .setDeadlineMs(time.milliseconds() + 10000))
-      replicaManager.applyDelta(initialDelta, imageFromTopics(initialDelta.apply()))
-      assertTrue(replicaManager.drainingPartitions.contains(topicPartition))
-
-      val removeDelta = new TopicsDelta(initialDelta.apply())
-      removeDelta.replay(new RemovePartitionRecord().setTopicId(topicId).setPartitionId(0))
-      replicaManager.applyDelta(removeDelta, imageFromTopics(removeDelta.apply()))
-      assertFalse(replicaManager.drainingPartitions.contains(topicPartition))
-      assertTrue(replicaManager.onlinePartition(topicPartition).isEmpty)
-    } finally {
-      replicaManager.shutdown(checkpointHW = false)
-    }
-  }
-
-  @Test
-  def testProduceToDrainingPartitionRejected(): Unit = {
-    val replicaManager = setupReplicaManagerWithMockedPurgatories(new MockTimer(time))
-    try {
-      val partition = replicaManager.createPartition(topicPartition)
-      partition.createLogIfNotExists(isNew = false, isFutureReplica = false,
-        new LazyOffsetCheckpoints(replicaManager.highWatermarkCheckpoints.asJava), None)
-      val brokerList = java.util.List.of[Integer](0, 1)
-      val delta = createLeaderDelta(topicId, topicPartition, leaderId = 0, replicas = brokerList, isr = brokerList)
-      val leaderMetadataImage = imageFromTopics(delta.apply())
-      replicaManager.applyDelta(delta, leaderMetadataImage)
-
-      // Mark partition as draining
-      replicaManager.drainingPartitions.add(topicPartition)
-
-      val records = MemoryRecords.withRecords(Compression.NONE, new SimpleRecord("test".getBytes()))
-      val appendResult = appendRecords(replicaManager, topicPartition, records, origin = AppendOrigin.CLIENT)
-      appendResult.onFire { response =>
-        assertEquals(Errors.NOT_LEADER_OR_FOLLOWER, response.error)
-      }
-      assertTrue(appendResult.hasFired)
-    } finally {
-      replicaManager.shutdown(checkpointHW = false)
+      val expectedError = if (to == WriteState.OPEN) Errors.NONE else Errors.NOT_LEADER_OR_FOLLOWER
+      assertEquals(expectedError, produce(replicaManager, topicPartition, "after-snapshot").error)
     }
   }
 
   @ParameterizedTest
-  @ValueSource(booleans = Array(true, false))
-  def testDeletionReviewSnapshotRemovesMissingTailReplica(localLeader: Boolean): Unit = {
-    val replicaManager = setupReplicaManagerWithMockedPurgatories(new MockTimer(time))
-    val tail = new TopicPartition(topic, 1)
-    try {
-      val initialDelta = deletionReviewInitialDelta(localLeader)
-      initialDelta.replay(new PartitionDrainingRecord().setTopicId(topicId).setPartitionId(1).setDeadlineMs(10000L))
-      val initialImage = initialDelta.apply()
-      replicaManager.applyDelta(initialDelta, imageFromTopics(initialImage, metadataVersion = MetadataVersion.IBP_4_4_IV2))
-      val retainedLog = replicaManager.onlinePartition(topicPartition).get.log.get
-      assertTrue(replicaManager.onlinePartition(tail).isDefined)
+  @EnumSource(value = classOf[WriteState], names = Array("FENCED", "SEALED"))
+  def testSnapshotThatOmitsCancelledDrainReopensRetainedLog(state: WriteState): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      metadata.apply(drainTopicRecord, drainPartitionRecord(0, replicas = Seq(0)))
+      assertEquals(Errors.NONE, produce(replicaManager, topicPartition, "before-drain").error)
+      metadata.apply(drainWithWriteState(state).toRecord(topicId, 0))
+      val originalLog = replicaManager.onlinePartition(topicPartition).get.log.get
+      assertEquals(Errors.NOT_LEADER_OR_FOLLOWER, produce(replicaManager, topicPartition, "rejected").error)
 
-      val removalDelta = new TopicsDelta(initialImage)
-      removalDelta.replay(new RemovePartitionRecord().setTopicId(topicId).setPartitionId(1))
-      val writer = new RecordListWriter()
-      removalDelta.apply().write(writer, new ImageWriterOptions.Builder(MetadataVersion.latestTesting()).build())
+      // The broker missed the cancellation: the snapshot retains the partition and has no drain for it.
+      val reopened = metadata.imageAfter(PartitionDrain.cancellation(topicId, 0))
+      assertTrue(reopened.getTopic(topicId).drains().isEmpty)
+      metadata.applySnapshot(reopened)
 
-      // A broker that missed the removal catches up from a full snapshot of the same topic UUID.
-      val snapshotDelta = new TopicsDelta(initialImage)
-      RecordTestUtils.replayAll(snapshotDelta, writer.records())
-      snapshotDelta.finishSnapshot()
-      assertFalse(snapshotDelta.apply().getTopic(topicId).partitions().containsKey(1))
-      replicaManager.applyDelta(snapshotDelta, imageFromTopics(snapshotDelta.apply(), 300L, MetadataVersion.IBP_4_4_IV2))
-
-      assertTrue(replicaManager.onlinePartition(tail).isEmpty,
-        "A replica absent from the new snapshot must be stopped even when its topic still exists")
-      assertTrue(replicaManager.logManager.getLog(tail).isEmpty)
-      assertFalse(replicaManager.drainingPartitions.contains(tail))
-      assertSame(retainedLog, replicaManager.onlinePartition(topicPartition).get.log.get)
-    } finally {
-      replicaManager.shutdown(checkpointHW = false)
+      assertDrainWriteState(replicaManager, topicPartition, WriteState.OPEN)
+      assertEquals(Errors.NONE, produce(replicaManager, topicPartition, "after-snapshot").error)
+      assertSame(originalLog, replicaManager.onlinePartition(topicPartition).get.log.get)
+      assertEquals(List("before-drain", "after-snapshot"), logValues(originalLog))
+      assertTrue(replicaManager.pendingPartitionDrainStatuses().isEmpty)
     }
   }
 
-  @ParameterizedTest
-  @ValueSource(booleans = Array(true, false))
-  def testDeletionReviewClearElrDoesNotRecreateRemovedReplica(localLeader: Boolean): Unit = {
-    val replicaManager = setupReplicaManagerWithMockedPurgatories(new MockTimer(time))
-    val tail = new TopicPartition(topic, 1)
-    try {
-      val initialDelta = deletionReviewInitialDelta(localLeader, withElr = true)
-      initialDelta.replay(new PartitionDrainingRecord().setTopicId(topicId).setPartitionId(1)
-        .setDeadlineMs(1L).setForce(true))
-      val initialImage = initialDelta.apply()
-      replicaManager.applyDelta(initialDelta, imageFromTopics(initialImage, metadataVersion = MetadataVersion.IBP_4_4_IV2))
-      val logProperties = new Properties()
-      logProperties.put(TopicConfig.MIN_IN_SYNC_REPLICAS_CONFIG, "2")
-      replicaManager.onlinePartition(tail).get.log.get.updateConfig(new LogConfig(logProperties))
+  // ---- Evaluation of the draining partitions that the broker leads ----
 
-      val removalDelta = new TopicsDelta(initialImage)
-      removalDelta.replay(new RemovePartitionRecord().setTopicId(topicId).setPartitionId(1))
-      // Force permits deletion below min ISR. A later config change can clear ELR in the same loader batch.
-      removalDelta.replay(new ClearElrRecord().setTopicName(topic))
-      assertFalse(removalDelta.apply().getTopic(topicId).partitions().containsKey(1))
-      replicaManager.applyDelta(removalDelta, imageFromTopics(removalDelta.apply(), 300L, MetadataVersion.IBP_4_4_IV2))
+  @Test
+  def testPendingDrainStatusesListFencedPartitionUntilConfirmedAtCurrentPartitionEpoch(): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      metadata.apply(drainTopicRecord, drainPartitionRecord(0))
+      assertTrue(replicaManager.pendingPartitionDrainStatuses().isEmpty)
 
-      if (localLeader) {
-        val records = MemoryRecords.withRecords(Compression.NONE, new SimpleRecord("after-removal".getBytes))
-        assertEquals(Errors.UNKNOWN_TOPIC_OR_PARTITION,
-          appendRecords(replicaManager, tail, records, requiredAcks = 1).assertFired.error,
-          "A removed leader must not accept new records after ELR reconciliation")
-      }
-      assertTrue(replicaManager.onlinePartition(tail).isEmpty,
-        "Clearing ELR must not recreate a replica that RemovePartitionRecord already deleted")
-      assertTrue(replicaManager.logManager.getLog(tail).isEmpty)
-    } finally {
-      replicaManager.shutdown(checkpointHW = false)
+      metadata.apply(fencedDrain.toRecord(topicId, 0))
+      val unconfirmed = replicaManager.pendingPartitionDrainStatuses()
+      assertEquals(1, unconfirmed.size)
+      assertEquals(new PartitionDrainStatus(topicId, 0, 0, 0, metadata.metadataOffset,
+        PartitionDrainStatus.NO_LOG_END_OFFSET, ""), unconfirmed.get(0))
+      assertTrue(unconfirmed.get(0).ready())
+      assertFalse(unconfirmed.get(0).isFinalOffset)
+
+      // The broker keeps no record of what it has sent: the confirmation is repeated until its record arrives.
+      assertEquals(unconfirmed, replicaManager.pendingPartitionDrainStatuses())
+
+      // Once the confirmation reaches the applied metadata, the partition needs no further evaluation.
+      metadata.apply(fencedDrain.confirmed(0).toRecord(topicId, 0))
+      assertTrue(replicaManager.pendingPartitionDrainStatuses().isEmpty)
+
+      // A change of the ISR moves the partition to the next epoch, which voids the confirmation.
+      metadata.apply(isrChangeRecord(0, Seq(0)))
+      val afterIsrChange = pendingDrainStatuses(replicaManager)(0)
+      assertEquals(0, afterIsrChange.leaderEpoch)
+      assertEquals(1, afterIsrChange.partitionEpoch)
+      assertEquals(metadata.metadataOffset, afterIsrChange.metadataOffset)
+      assertTrue(afterIsrChange.ready())
+
+      metadata.apply(fencedDrain.confirmed(1).toRecord(topicId, 0))
+      assertTrue(replicaManager.pendingPartitionDrainStatuses().isEmpty)
+
+      // A new leader epoch of the same leader voids it as well.
+      metadata.apply(leaderChangeRecord(0, leader = 0))
+      val afterLeaderEpochChange = pendingDrainStatuses(replicaManager)(0)
+      assertEquals(1, afterLeaderEpochChange.leaderEpoch)
+      assertEquals(2, afterLeaderEpochChange.partitionEpoch)
+
+      // A confirmation for any other partition epoch does not cover the current one.
+      metadata.apply(fencedDrain.confirmed(7).toRecord(topicId, 0))
+      assertEquals(2, pendingDrainStatuses(replicaManager)(0).partitionEpoch)
+      metadata.apply(fencedDrain.confirmed(2).toRecord(topicId, 0))
+      assertTrue(replicaManager.pendingPartitionDrainStatuses().isEmpty)
     }
   }
 
   @Test
-  def testReviewDrainHeartbeatSamplingDoesNotWaitForRemoteDeletion(): Unit = {
-    val replicaManager = setupReplicaManagerWithMockedPurgatories(new MockTimer(time),
-      enableRemoteStorage = true)
+  def testPendingDrainStatusesListSealedPartitionUntilFinalOffsetIsRecorded(): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      metadata.apply(drainTopicRecord, drainPartitionRecord(0, replicas = Seq(0)))
+      (1 to 3).foreach(i => assertEquals(Errors.NONE, produce(replicaManager, topicPartition, s"value-$i").error))
+
+      metadata.apply(fencedDrain.toRecord(topicId, 0))
+      assertFalse(pendingDrainStatuses(replicaManager)(0).isFinalOffset)
+      metadata.apply(fencedDrain.confirmed(0).toRecord(topicId, 0))
+      assertTrue(replicaManager.pendingPartitionDrainStatuses().isEmpty)
+
+      // The seal makes the log end final, and the leader reports it.
+      metadata.apply(sealedDrain().toRecord(topicId, 0))
+      val sealedStatuses = replicaManager.pendingPartitionDrainStatuses()
+      assertEquals(util.List.of(new PartitionDrainStatus(topicId, 0, 0, 0, metadata.metadataOffset, 3L, "")), sealedStatuses)
+      assertTrue(sealedStatuses.get(0).isFinalOffset)
+      assertTrue(sealedStatuses.get(0).ready())
+      // The report is repeated until the controller's record of it reaches the broker.
+      assertEquals(sealedStatuses, replicaManager.pendingPartitionDrainStatuses())
+
+      metadata.apply(sealedDrain().withFinalOffset(3L).toRecord(topicId, 0))
+      assertTrue(replicaManager.pendingPartitionDrainStatuses().isEmpty)
+      assertDrainWriteState(replicaManager, topicPartition, WriteState.SEALED)
+    }
+  }
+
+  @Test
+  def testEmptySealedPartitionReportsFinalOffsetZero(): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      metadata.apply(drainTopicRecord, drainPartitionRecord(0, replicas = Seq(0)), sealedDrain().toRecord(topicId, 0))
+
+      val status = pendingDrainStatuses(replicaManager)(0)
+      assertTrue(status.ready())
+      assertTrue(status.isFinalOffset, "Offset 0 is a final offset, not the marker of a confirmation")
+      assertEquals(0L, status.logEndOffset)
+    }
+  }
+
+  @Test
+  def testSealedPartitionNeedsNoConfirmationAtItsCurrentPartitionEpoch(): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      metadata.apply(drainTopicRecord, drainPartitionRecord(0))
+      assertEquals(Errors.NONE, produce(replicaManager, topicPartition, "value").error)
+      followerFetch(replicaManager, topicPartition, 1L)
+      metadata.apply(sealedDrain(0).toRecord(topicId, 0))
+
+      // The leadership moves away and comes back: the confirmation predates the current partition epoch, and
+      // the new leadership reports the final offset all the same.
+      metadata.apply(leaderChangeRecord(0, leader = 1))
+      metadata.apply(leaderChangeRecord(0, leader = 0, isr = Seq(0)))
+      val status = pendingDrainStatuses(replicaManager)(0)
+      assertTrue(status.ready(), status.blockedReason)
+      assertEquals(2, status.leaderEpoch)
+      assertEquals(2, status.partitionEpoch)
+      assertEquals(1L, status.logEndOffset)
+
+      // A recorded final offset stays valid across further changes of the partition epoch.
+      metadata.apply(sealedDrain(0).withFinalOffset(1L).toRecord(topicId, 0))
+      metadata.apply(isrChangeRecord(0, Seq(0, 1)))
+      assertTrue(replicaManager.pendingPartitionDrainStatuses().isEmpty)
+    }
+  }
+
+  @Test
+  def testPendingDrainStatusesSkipPartitionsWithNothingToReport(): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      metadata.apply(
+        drainTopicRecord,
+        drainPartitionRecord(0, replicas = Seq(0)), // active
+        drainPartitionRecord(1, replicas = Seq(0)), // write grace period
+        drainPartitionRecord(2, leader = 1),        // fenced, led by another broker
+        drainPartitionRecord(3, replicas = Seq(0)), // fenced, not confirmed
+        drainPartitionRecord(4, replicas = Seq(0)), // fenced, confirmed at the current partition epoch
+        drainPartitionRecord(5, replicas = Seq(0)), // sealed, final offset not recorded
+        drainPartitionRecord(6, replicas = Seq(0)), // sealed, final offset recorded
+        drainPartitionRecord(7, leader = 1),        // sealed, led by another broker
+        drainPartitionRecord(8, leader = NO_LEADER, isr = Seq(1)), // fenced, without a leader
+        writeGraceDrain.toRecord(topicId, 1),
+        fencedDrain.toRecord(topicId, 2),
+        fencedDrain.toRecord(topicId, 3),
+        fencedDrain.confirmed(0).toRecord(topicId, 4),
+        sealedDrain().toRecord(topicId, 5),
+        sealedDrain().withFinalOffset(0L).toRecord(topicId, 6),
+        sealedDrain().toRecord(topicId, 7),
+        fencedDrain.toRecord(topicId, 8))
+
+      val pending = pendingDrainStatuses(replicaManager)
+      assertEquals(Set(3, 5), pending.keySet)
+      assertEquals(2, replicaManager.pendingPartitionDrainStatuses().size)
+      assertFalse(pending(3).isFinalOffset)
+      assertTrue(pending(5).isFinalOffset)
+      pending.values.foreach { status =>
+        assertTrue(status.ready())
+        assertEquals(topicId, status.topicId)
+        assertEquals(metadata.metadataOffset, status.metadataOffset)
+      }
+    }
+  }
+
+  @Test
+  def testPendingDrainStatusesOfSeveralTopics(): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      val otherTopicId = Uuid.randomUuid()
+      metadata.apply(
+        drainTopicRecord,
+        drainPartitionRecord(0, replicas = Seq(0)),
+        drainPartitionRecord(1, replicas = Seq(0)),
+        new TopicRecord().setName(topic2).setTopicId(otherTopicId),
+        new PartitionRecord().setTopicId(otherTopicId).setPartitionId(0).setReplicas(brokerIds(Seq(0)))
+          .setIsr(brokerIds(Seq(0))).setLeader(0).setLeaderEpoch(4).setPartitionEpoch(9),
+        fencedDrain.toRecord(topicId, 1),
+        sealedDrain(9).toRecord(otherTopicId, 0))
+
+      val statuses = replicaManager.pendingPartitionDrainStatuses().asScala.map(status => status.topicId -> status).toMap
+      assertEquals(Set(topicId, otherTopicId), statuses.keySet)
+      assertEquals(new PartitionDrainStatus(topicId, 1, 0, 0, metadata.metadataOffset,
+        PartitionDrainStatus.NO_LOG_END_OFFSET, ""), statuses(topicId))
+      assertEquals(new PartitionDrainStatus(otherTopicId, 0, 4, 9, metadata.metadataOffset, 0L, ""), statuses(otherTopicId))
+    }
+  }
+
+  @Test
+  def testDrainConfirmationDoesNotRequireMinIsr(): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      metadata.apply(drainTopicRecord, drainPartitionRecord(0))
+      setMinInSyncReplicas(replicaManager, topicPartition, 2)
+      val partition = replicaManager.onlinePartition(topicPartition).get
+      assertEquals(Errors.NONE, produce(replicaManager, topicPartition, "replicated").error)
+      followerFetch(replicaManager, topicPartition, 1L)
+      assertEquals(1L, partition.log.get.highWatermark)
+
+      // The ISR shrinks below min.insync.replicas after the log was fully replicated.
+      metadata.apply(isrChangeRecord(0, Seq(0)))
+      assertTrue(partition.isUnderMinIsr)
+      metadata.apply(fencedDrain.toRecord(topicId, 0))
+
+      // No transaction is open and nothing waits for replication, so removal is safe.
+      val status = pendingDrainStatuses(replicaManager)(0)
+      assertTrue(status.ready(), status.blockedReason)
+      assertEquals(1, status.partitionEpoch)
+
+      // Restoring the ISR voids nothing that was not recorded yet: the leader confirms at the new epoch.
+      metadata.apply(isrChangeRecord(0, Seq(0, 1)))
+      assertFalse(partition.isUnderMinIsr)
+      assertTrue(pendingDrainStatuses(replicaManager)(0).ready())
+      assertEquals(2, pendingDrainStatuses(replicaManager)(0).partitionEpoch)
+    }
+  }
+
+  @Test
+  def testDrainConfirmationOfEmptyPartitionBelowMinIsr(): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      metadata.apply(drainTopicRecord, drainPartitionRecord(0, isr = Seq(0)), fencedDrain.toRecord(topicId, 0))
+      setMinInSyncReplicas(replicaManager, topicPartition, 2)
+      val partition = replicaManager.onlinePartition(topicPartition).get
+      assertTrue(partition.isUnderMinIsr)
+      assertTrue(partition.log.get.firstUnstableOffset().isEmpty)
+      assertEquals(partition.log.get.logEndOffset, partition.log.get.highWatermark)
+
+      assertTrue(pendingDrainStatuses(replicaManager)(0).ready())
+    }
+  }
+
+  @Test
+  def testDrainConfirmationWaitsForNonTransactionalReplication(): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      metadata.apply(drainTopicRecord, drainPartitionRecord(0))
+      assertEquals(Errors.NONE, produce(replicaManager, topicPartition, "unreplicated-value").error)
+
+      metadata.apply(fencedDrain.toRecord(topicId, 0))
+      val log = replicaManager.onlinePartition(topicPartition).get.log.get
+      assertTrue(log.firstUnstableOffset().isEmpty)
+      assertEquals(0L, log.highWatermark)
+      assertEquals(1L, log.logEndOffset)
+      val blocked = pendingDrainStatuses(replicaManager)(0)
+      assertFalse(blocked.ready())
+      assertEquals("log records are not fully replicated", blocked.blockedReason)
+      assertEquals(PartitionDrainStatus.NO_LOG_END_OFFSET, blocked.logEndOffset)
+
+      followerFetch(replicaManager, topicPartition, 1L)
+      assertTrue(pendingDrainStatuses(replicaManager)(0).ready())
+    }
+  }
+
+  @Test
+  def testSealedFinalOffsetWaitsForHighWatermark(): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      metadata.apply(drainTopicRecord, drainPartitionRecord(0))
+      val log = replicaManager.onlinePartition(topicPartition).get.log.get
+      metadata.apply(fencedDrain.toRecord(topicId, 0))
+      assertTrue(pendingDrainStatuses(replicaManager)(0).ready())
+      metadata.apply(fencedDrain.confirmed(0).toRecord(topicId, 0))
+
+      // A transaction that never wrote to the partition ends after the confirmation: its marker still grows
+      // the log of the fenced partition.
+      val markerAppend = appendMarker(replicaManager, topicPartition)
+      assertFalse(markerAppend.hasFired)
+      assertEquals(1L, log.logEndOffset)
+      assertEquals(0L, log.highWatermark)
+
+      metadata.apply(sealedDrain(0).toRecord(topicId, 0))
+      val blocked = pendingDrainStatuses(replicaManager)(0)
+      assertFalse(blocked.ready())
+      assertEquals("log records are not fully replicated", blocked.blockedReason)
+      assertFalse(blocked.isFinalOffset, "No offset is reported before consumers can read up to it")
+
+      // While the follower lags, the sealed leader keeps serving it.
+      followerFetch(replicaManager, topicPartition, 1L)
+      assertEquals(Errors.NONE, markerAppend.assertFired.error)
+      val ready = pendingDrainStatuses(replicaManager)(0)
+      assertTrue(ready.ready())
+      assertEquals(1L, ready.logEndOffset)
+      assertEquals(1L, log.highWatermark)
+    }
+  }
+
+  @Test
+  def testSealedFinalOffsetIsReportedOnceIsrShrinksToTheLeader(): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      metadata.apply(drainTopicRecord, drainPartitionRecord(0))
+      val log = replicaManager.onlinePartition(topicPartition).get.log.get
+      assertEquals(Errors.NONE, produce(replicaManager, topicPartition, "unreplicated").error)
+      metadata.apply(sealedDrain(0).toRecord(topicId, 0))
+      assertFalse(pendingDrainStatuses(replicaManager)(0).ready())
+
+      // The lagging follower leaves the ISR, so the high watermark reaches the log end without it.
+      metadata.apply(isrChangeRecord(0, Seq(0)))
+      assertEquals(1L, log.highWatermark)
+      val status = pendingDrainStatuses(replicaManager)(0)
+      assertTrue(status.ready())
+      assertEquals(1L, status.logEndOffset)
+      assertEquals(1, status.partitionEpoch)
+    }
+  }
+
+  @Test
+  def testSealedPartitionBelowMinIsrReportsFinalOffsetOnlyAfterHighWatermarkCatchesUp(): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      metadata.apply(drainTopicRecord, drainPartitionRecord(0))
+      setMinInSyncReplicas(replicaManager, topicPartition, 2)
+      val partition = replicaManager.onlinePartition(topicPartition).get
+      val log = partition.log.get
+      assertEquals(Errors.NONE, produce(replicaManager, topicPartition, "unreplicated").error)
+      metadata.apply(sealedDrain(0).toRecord(topicId, 0))
+
+      // The ISR shrinks below min.insync.replicas while a record is unreplicated. A leader below
+      // min.insync.replicas does not advance its high watermark, so it has no final offset to report yet.
+      metadata.apply(isrChangeRecord(0, Seq(0)))
+      assertTrue(partition.isUnderMinIsr)
+      assertEquals(0L, log.highWatermark)
+      val blocked = pendingDrainStatuses(replicaManager)(0)
+      assertFalse(blocked.ready())
+      assertEquals("log records are not fully replicated", blocked.blockedReason)
+
+      // The follower returns to the ISR and catches up.
+      metadata.apply(isrChangeRecord(0, Seq(0, 1)))
+      followerFetch(replicaManager, topicPartition, 1L)
+      assertEquals(1L, log.highWatermark)
+      val ready = pendingDrainStatuses(replicaManager)(0)
+      assertTrue(ready.ready())
+      assertEquals(1L, ready.logEndOffset)
+    }
+  }
+
+  @Test
+  def testPendingDrainStatusUsesAppliedEpochsAndStopsAfterReopening(): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      metadata.apply(drainTopicRecord, drainPartitionRecord(0, replicas = Seq(0)), fencedDrain.toRecord(topicId, 0))
+      val firstStatus = pendingDrainStatuses(replicaManager)(0)
+      assertEquals(topicId, firstStatus.topicId())
+      assertEquals(0, firstStatus.partitionId())
+      assertEquals(0, firstStatus.leaderEpoch())
+      assertEquals(0, firstStatus.partitionEpoch())
+      assertEquals(100L, firstStatus.metadataOffset())
+      assertTrue(firstStatus.ready())
+
+      metadata.apply(leaderChangeRecord(0, leader = 0))
+      val updatedStatus = pendingDrainStatuses(replicaManager)(0)
+      assertEquals(1, updatedStatus.leaderEpoch())
+      assertEquals(1, updatedStatus.partitionEpoch())
+      assertEquals(200L, updatedStatus.metadataOffset())
+
+      // Local state can advance through AlterPartition before the matching metadata image is installed. The
+      // broker then reports nothing: it evaluates against metadata that it has fully applied.
+      val partition = replicaManager.onlinePartition(topicPartition).get
+      val unmatchedRegistration = metadata.topics.getTopic(topicId).partitions().get(0)
+        .merge(leaderChangeRecord(0, leader = 0))
+      partition.makeLeader(unmatchedRegistration, isNew = false,
+        new LazyOffsetCheckpoints(replicaManager.highWatermarkCheckpoints.asJava), Some(topicId))
+      val unmatchedStatus = pendingDrainStatuses(replicaManager)(0)
+      assertFalse(unmatchedStatus.ready())
+      assertEquals("partition epochs do not match applied metadata", unmatchedStatus.blockedReason)
+      assertEquals(1, unmatchedStatus.partitionEpoch, "The status names the epochs of the applied metadata")
+
+      metadata.apply(leaderChangeRecord(0, leader = 0))
+      assertTrue(pendingDrainStatuses(replicaManager)(0).ready())
+
+      metadata.apply(PartitionDrain.cancellation(topicId, 0))
+      assertTrue(replicaManager.pendingPartitionDrainStatuses().isEmpty)
+    }
+  }
+
+  @ParameterizedTest
+  @EnumSource(value = classOf[WriteState], names = Array("FENCED", "SEALED"))
+  def testOfflinePartitionIsNotEvaluated(state: WriteState): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      metadata.apply(drainTopicRecord, drainPartitionRecord(0, replicas = Seq(0)), drainPartitionRecord(1, replicas = Seq(0)),
+        drainWithWriteState(state).toRecord(topicId, 0), drainWithWriteState(state).toRecord(topicId, 1))
+      assertEquals(Set(0, 1), pendingDrainStatuses(replicaManager).keySet)
+
+      // The log directory of partition 0 fails: its leader has no log to report on.
+      replicaManager.markPartitionOffline(topicPartition)
+
+      assertEquals(Set(1), pendingDrainStatuses(replicaManager).keySet)
+      assertEquals(Errors.KAFKA_STORAGE_ERROR, produce(replicaManager, topicPartition, "offline").error)
+    }
+  }
+
+  @ParameterizedTest
+  @EnumSource(value = classOf[WriteState], names = Array("FENCED", "SEALED"))
+  def testTopicCreatedAgainWithTheSameNameIsNotFenced(state: WriteState): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      metadata.apply(drainTopicRecord, drainPartitionRecord(0, replicas = Seq(0)),
+        drainWithWriteState(state).toRecord(topicId, 0))
+      assertDrainWriteState(replicaManager, topicPartition, state)
+      val drainedLog = replicaManager.onlinePartition(topicPartition).get.log.get
+
+      // The topic is deleted while its partition drains, and a topic of the same name is created in the same
+      // delta. The write state belongs to the partition of the deleted topic ID.
+      val newTopicId = Uuid.randomUuid()
+      metadata.apply(
+        new RemoveTopicRecord().setTopicId(topicId),
+        new TopicRecord().setName(topic).setTopicId(newTopicId),
+        new PartitionRecord().setTopicId(newTopicId).setPartitionId(0).setReplicas(brokerIds(Seq(0)))
+          .setIsr(brokerIds(Seq(0))).setLeader(0).setLeaderEpoch(0).setPartitionEpoch(0))
+
+      val partition = replicaManager.onlinePartition(topicPartition).get
+      assertEquals(Some(newTopicId), partition.topicId)
+      assertNotSame(drainedLog, partition.log.get)
+      assertDrainWriteState(replicaManager, topicPartition, WriteState.OPEN)
+      assertTrue(replicaManager.pendingPartitionDrainStatuses().isEmpty)
+      partition.appendRecordsToLeader(dataRecords("new-topic"), AppendOrigin.CLIENT, requiredAcks = -1,
+        RequestLocal.noCaching)
+      assertEquals(1L, partition.log.get.logEndOffset)
+    }
+  }
+
+  @Test
+  def testPendingDrainStatusesAreEmptyBeforeAnyMetadataIsApplied(): Unit = {
+    withDrainReplicaManager() { (replicaManager, _) =>
+      assertTrue(replicaManager.pendingPartitionDrainStatuses().isEmpty)
+      assertTrue(replicaManager.drainWriteStates.isEmpty)
+    }
+  }
+
+  @Test
+  def testDrainEvaluationDoesNotWaitForRemoteDeletion(): Unit = {
+    val replicaManager = setupReplicaManagerWithMockedPurgatories(new MockTimer(time), enableRemoteStorage = true)
+    val metadata = new DrainMetadata(replicaManager)
     val remoteDeletionEntered = new CountDownLatch(1)
     val releaseRemoteDeletion = new CountDownLatch(1)
     val cleanupThread = new AtomicReference[Thread]()
@@ -6700,10 +7454,8 @@ class ReplicaManagerTest {
     var removal: CompletableFuture[Void] = null
     var statuses: CompletableFuture[util.List[PartitionDrainStatus]] = null
     try {
-      val initialDelta = deletionReviewInitialDelta(localLeader = true)
-      val initialImage = initialDelta.apply()
-      replicaManager.applyDelta(initialDelta,
-        imageFromTopics(initialImage, metadataVersion = MetadataVersion.IBP_4_4_IV2))
+      metadata.apply(drainTopicRecord, drainPartitionRecord(0, replicas = Seq(0)), drainPartitionRecord(1, isr = Seq(0)),
+        sealedDrain().withFinalOffset(0L).toRecord(topicId, 1))
       reset(mockRemoteLogManager)
       doAnswer((_: InvocationOnMock) => {
         remoteDeletionEntered.countDown()
@@ -6711,40 +7463,31 @@ class ReplicaManagerTest {
         null
       }).when(mockRemoteLogManager).stopPartitions(any(), any())
 
-      val removalDelta = new TopicsDelta(initialImage)
-      removalDelta.replay(new RemovePartitionRecord().setTopicId(topicId).setPartitionId(1))
+      val removalDelta = metadata.deltaOf(removePartitionRecord(1, 0L))
+      val removalImage = metadata.nextImage(removalDelta)
       removal = CompletableFuture.runAsync(() => {
         cleanupThread.set(Thread.currentThread())
-        replicaManager.applyDelta(removalDelta,
-          imageFromTopics(removalDelta.apply(), 300L, MetadataVersion.IBP_4_4_IV2))
+        replicaManager.applyDelta(removalDelta, removalImage)
       })
       assertTrue(remoteDeletionEntered.await(5, TimeUnit.SECONDS))
       val samplingStarted = new CountDownLatch(1)
       statuses = CompletableFuture.supplyAsync(() => {
         samplingThread.set(Thread.currentThread())
         samplingStarted.countDown()
-        replicaManager.partitionDrainStatuses()
+        replicaManager.pendingPartitionDrainStatuses()
       })
       assertTrue(samplingStarted.await(5, TimeUnit.SECONDS))
 
-      // BrokerLifecycleManager calls this supplier synchronously before every heartbeat.
-      // Remote deletion may exceed the broker session timeout and must not prevent heartbeats.
+      // Remote deletion can take long. The evaluation of the other draining partitions must not wait for it.
       try {
-        assertTrue(statuses.get(250, TimeUnit.MILLISECONDS).isEmpty)
+        assertTrue(statuses.get(5, TimeUnit.SECONDS).isEmpty)
       } catch {
         case timeout: java.util.concurrent.TimeoutException =>
           val threads = java.lang.management.ManagementFactory.getThreadMXBean
           val samplingInfo = threads.getThreadInfo(samplingThread.get().getId, 64)
           val cleanupInfo = threads.getThreadInfo(cleanupThread.get().getId, 64)
-          val samplingStack = Option(samplingInfo).map(_.getStackTrace.mkString("\n")).getOrElse("unavailable")
-          val cleanupStack = Option(cleanupInfo).map(_.getStackTrace.mkString("\n")).getOrElse("unavailable")
-          val diagnostic = s"Heartbeat sampling failed to complete while remote deletion was paused. " +
-            s"Sampling thread: $samplingInfo; cleanup thread: $cleanupInfo; timeout: $timeout; " +
-            s"sampling stack:\n$samplingStack\ncleanup stack:\n$cleanupStack"
-          assertNotNull(samplingInfo, diagnostic)
-          assertEquals(Thread.State.BLOCKED, samplingInfo.getThreadState, diagnostic)
-          assertEquals(cleanupThread.get().getId, samplingInfo.getLockOwnerId, diagnostic)
-          assertTrue(false, diagnostic)
+          fail(s"The drain evaluation did not complete while remote deletion was paused: $timeout. " +
+            s"Evaluating thread: $samplingInfo; cleanup thread: $cleanupInfo")
       }
     } finally {
       releaseRemoteDeletion.countDown()
@@ -6756,20 +7499,18 @@ class ReplicaManagerTest {
 
   @ParameterizedTest
   @ValueSource(booleans = Array(true, false))
-  def testDrainHeartbeatUsesCompletedApplyDuringRemoteDeletion(alreadyDraining: Boolean): Unit = {
-    val replicaManager = setupReplicaManagerWithMockedPurgatories(new MockTimer(time),
-      enableRemoteStorage = true)
+  def testDrainEvaluationUsesLastCompletedApplyDuringRemoteDeletion(alreadyFenced: Boolean): Unit = {
+    val replicaManager = setupReplicaManagerWithMockedPurgatories(new MockTimer(time), enableRemoteStorage = true)
+    val metadata = new DrainMetadata(replicaManager)
     val remoteDeletionEntered = new CountDownLatch(1)
     val releaseRemoteDeletion = new CountDownLatch(1)
     var removal: CompletableFuture[Void] = null
     try {
-      val initialDelta = deletionReviewInitialDelta(localLeader = true)
-      if (alreadyDraining) {
-        initialDelta.replay(new PartitionDrainingRecord().setTopicId(topicId).setPartitionId(0).setDeadlineMs(10000L))
-      }
-      val initialImage = initialDelta.apply()
-      replicaManager.applyDelta(initialDelta,
-        imageFromTopics(initialImage, 100L, MetadataVersion.IBP_4_4_IV2))
+      val initialRecords = List[ApiMessage](drainTopicRecord, drainPartitionRecord(0, replicas = Seq(0)),
+        drainPartitionRecord(1, isr = Seq(0)), sealedDrain().withFinalOffset(0L).toRecord(topicId, 1)) ++
+        (if (alreadyFenced) List(fencedDrain.toRecord(topicId, 0)) else Nil)
+      metadata.apply(initialRecords: _*)
+      val appliedOffset = metadata.metadataOffset
       reset(mockRemoteLogManager)
       doAnswer((_: InvocationOnMock) => {
         remoteDeletionEntered.countDown()
@@ -6777,30 +7518,29 @@ class ReplicaManagerTest {
         null
       }).when(mockRemoteLogManager).stopPartitions(any(), any())
 
-      val removalDelta = new TopicsDelta(initialImage)
-      removalDelta.replay(new RemovePartitionRecord().setTopicId(topicId).setPartitionId(1))
-      removalDelta.replay(new PartitionDrainingRecord().setTopicId(topicId).setPartitionId(0).setDeadlineMs(20000L))
-      removal = CompletableFuture.runAsync(() => replicaManager.applyDelta(removalDelta,
-        imageFromTopics(removalDelta.apply(), 300L, MetadataVersion.IBP_4_4_IV2)))
+      // One delta removes partition 1 and replaces the drain record of partition 0.
+      val laterFence = PartitionDrain.start(drainAcceptedMs, 0L, 2 * drainTimeoutMs)
+      val removalDelta = metadata.deltaOf(removePartitionRecord(1, 0L), laterFence.toRecord(topicId, 0))
+      val removalImage = metadata.nextImage(removalDelta)
+      removal = CompletableFuture.runAsync(() => replicaManager.applyDelta(removalDelta, removalImage))
       assertTrue(remoteDeletionEntered.await(5, TimeUnit.SECONDS))
 
-      val statuses = CompletableFuture.supplyAsync(() => replicaManager.partitionDrainStatuses())
+      val statuses = CompletableFuture.supplyAsync(() => replicaManager.pendingPartitionDrainStatuses())
         .get(5, TimeUnit.SECONDS)
-      if (alreadyDraining) {
+      if (alreadyFenced) {
         assertEquals(1, statuses.size())
-        assertEquals(100L, statuses.get(0).metadataOffset(), "An incomplete apply must not advance the reported offset")
+        assertEquals(appliedOffset, statuses.get(0).metadataOffset(), "An incomplete apply must not advance the reported offset")
         assertTrue(statuses.get(0).ready())
       } else {
-        assertTrue(statuses.isEmpty, "The pending drain has not installed its produce fence")
+        assertTrue(statuses.isEmpty, "The drain whose delta is being applied has not installed its write fence")
       }
 
       releaseRemoteDeletion.countDown()
       removal.get(5, TimeUnit.SECONDS)
-      val appliedStatus = replicaManager.partitionDrainStatuses().get(0)
-      assertEquals(300L, appliedStatus.metadataOffset())
+      val appliedStatus = replicaManager.pendingPartitionDrainStatuses().get(0)
+      assertEquals(metadata.metadataOffset, appliedStatus.metadataOffset())
       assertTrue(appliedStatus.ready())
-      assertEquals(Errors.NOT_LEADER_OR_FOLLOWER, appendRecords(replicaManager, topicPartition,
-        MemoryRecords.withRecords(Compression.NONE, new SimpleRecord("fenced".getBytes))).assertFired.error)
+      assertEquals(Errors.NOT_LEADER_OR_FOLLOWER, produce(replicaManager, topicPartition, "fenced").error)
     } finally {
       releaseRemoteDeletion.countDown()
       if (removal != null) removal.get(5, TimeUnit.SECONDS)
@@ -6810,19 +7550,17 @@ class ReplicaManagerTest {
 
   @ParameterizedTest
   @ValueSource(booleans = Array(true, false))
-  def testDrainHeartbeatChecksCurrentPartitionDuringIncompleteApply(resume: Boolean): Unit = {
-    val replicaManager = setupReplicaManagerWithMockedPurgatories(new MockTimer(time),
-      enableRemoteStorage = true)
+  def testDrainEvaluationChecksCurrentPartitionDuringIncompleteApply(reopen: Boolean): Unit = {
+    val replicaManager = setupReplicaManagerWithMockedPurgatories(new MockTimer(time), enableRemoteStorage = true)
+    val metadata = new DrainMetadata(replicaManager)
     val leadershipChangeEntered = new CountDownLatch(1)
     val releaseLeadershipChange = new CountDownLatch(1)
     var update: CompletableFuture[Void] = null
     try {
-      val initialDelta = deletionReviewInitialDelta(localLeader = true)
-      initialDelta.replay(new PartitionDrainingRecord().setTopicId(topicId).setPartitionId(0).setDeadlineMs(10000L))
-      val initialImage = initialDelta.apply()
-      replicaManager.applyDelta(initialDelta,
-        imageFromTopics(initialImage, 100L, MetadataVersion.IBP_4_4_IV2))
-      assertTrue(replicaManager.partitionDrainStatuses().get(0).ready())
+      metadata.apply(drainTopicRecord, drainPartitionRecord(0, replicas = Seq(0)), drainPartitionRecord(1, isr = Seq(0)),
+        fencedDrain.toRecord(topicId, 0))
+      val appliedOffset = metadata.metadataOffset
+      assertTrue(pendingDrainStatuses(replicaManager)(0).ready())
       reset(mockRemoteLogManager)
       doAnswer((_: InvocationOnMock) => {
         leadershipChangeEntered.countDown()
@@ -6830,36 +7568,32 @@ class ReplicaManagerTest {
         null
       }).when(mockRemoteLogManager).onLeadershipChange(any(), any(), any())
 
-      val updateDelta = new TopicsDelta(initialImage)
-      if (resume) {
-        updateDelta.replay(new PartitionDrainingRecord().setTopicId(topicId).setPartitionId(0).setDeadlineMs(-1L))
-        // Transition another partition so the apply pauses after this partition's fence was removed.
-        updateDelta.replay(new PartitionChangeRecord().setTopicId(topicId).setPartitionId(1)
-          .setLeader(1).setIsr(util.List.of[Integer](1)))
+      val updateDelta = if (reopen) {
+        // Another partition changes its leader in the same delta, so that the apply pauses after the write
+        // fence of this partition was lifted.
+        metadata.deltaOf(PartitionDrain.cancellation(topicId, 0), leaderChangeRecord(1, leader = 1, isr = Seq(1)))
       } else {
-        updateDelta.replay(new PartitionChangeRecord().setTopicId(topicId).setPartitionId(0)
-          .setReplicas(util.List.of[Integer](0, 1)).setLeader(1).setIsr(util.List.of[Integer](1))
-          .setDirectories(util.Arrays.asList(DirectoryId.migratingArray(2): _*)))
+        metadata.deltaOf(replicaChangeRecord(0, replicas = Seq(0, 1), isr = Seq(1), leader = 1))
       }
-      update = CompletableFuture.runAsync(() => replicaManager.applyDelta(updateDelta,
-        imageFromTopics(updateDelta.apply(), 300L, MetadataVersion.IBP_4_4_IV2)))
+      val updateImage = metadata.nextImage(updateDelta)
+      update = CompletableFuture.runAsync(() => replicaManager.applyDelta(updateDelta, updateImage))
       assertTrue(leadershipChangeEntered.await(5, TimeUnit.SECONDS))
 
-      val statuses = CompletableFuture.supplyAsync(() => replicaManager.partitionDrainStatuses())
+      val statuses = CompletableFuture.supplyAsync(() => replicaManager.pendingPartitionDrainStatuses())
         .get(5, TimeUnit.SECONDS)
-      if (resume) {
+      if (reopen) {
         assertEquals(1, statuses.size())
-        assertEquals(100L, statuses.get(0).metadataOffset())
-        assertFalse(statuses.get(0).ready(), "The applied image must not reuse readiness after the fence is removed")
-        assertEquals(Errors.NONE, appendRecords(replicaManager, topicPartition,
-          MemoryRecords.withRecords(Compression.NONE, new SimpleRecord("resumed".getBytes))).assertFired.error)
+        assertEquals(appliedOffset, statuses.get(0).metadataOffset())
+        assertFalse(statuses.get(0).ready(), "The applied image must not confirm a partition whose fence is lifted")
+        assertEquals("the write fence of the draining partition is not installed", statuses.get(0).blockedReason)
+        assertEquals(Errors.NONE, produce(replicaManager, topicPartition, "reopened").error)
       } else {
-        assertTrue(statuses.isEmpty, "The former leader must not report readiness from the older applied image")
+        assertTrue(statuses.isEmpty, "The former leader must not report from the image that it applied as leader")
       }
 
       releaseLeadershipChange.countDown()
       update.get(5, TimeUnit.SECONDS)
-      assertTrue(replicaManager.partitionDrainStatuses().isEmpty)
+      assertTrue(replicaManager.pendingPartitionDrainStatuses().isEmpty)
     } finally {
       releaseLeadershipChange.countDown()
       if (update != null) update.get(5, TimeUnit.SECONDS)
@@ -6867,300 +7601,515 @@ class ReplicaManagerTest {
     }
   }
 
+  // ---- Removal ----
+
+  private val tailPartition = new TopicPartition(topic, 1)
+
+  /**
+   * A topic with two partitions. This broker leads partition 0 as its only replica. The tail partition 1 has
+   * the replicas 0 and 1 and is led by this broker or by broker 1, which is then its whole ISR.
+   */
+  private def topicWithTailRecords(localLeader: Boolean, withElr: Boolean = false): List[ApiMessage] = {
+    val leader = if (localLeader) 0 else 1
+    val tail = drainPartitionRecord(1, leader = leader, isr = Seq(leader))
+    if (withElr) tail.setEligibleLeaderReplicas(brokerIds(Seq(1 - leader)))
+    List(drainTopicRecord, drainPartitionRecord(0, replicas = Seq(0)), tail)
+  }
+
+  /** The drain of a tail partition that is ready for removal at the given final offset. */
+  private def readyForRemoval(finalOffset: Long): PartitionDrain = sealedDrain().withFinalOffset(finalOffset)
+
+  private def verifyStoppedRemotePartitions(expected: StopPartition*): Unit =
+    verify(mockRemoteLogManager).stopPartitions(ArgumentMatchers.eq(expected.toSet.asJava), any())
+
   @ParameterizedTest
   @ValueSource(booleans = Array(true, false))
-  def testDeletionReviewRemoteTailCleanupRunsOnLeaderOnly(localLeader: Boolean): Unit = {
-    val replicaManager = setupReplicaManagerWithMockedPurgatories(new MockTimer(time),
-      enableRemoteStorage = true)
-    val tail = new TopicPartition(topic, 1)
-    try {
-      val initialDelta = deletionReviewInitialDelta(localLeader)
-      val initialImage = initialDelta.apply()
-      replicaManager.applyDelta(initialDelta, imageFromTopics(initialImage, metadataVersion = MetadataVersion.IBP_4_4_IV2))
-      assertTrue(replicaManager.logManager.getLog(tail).get.remoteLogEnabled())
+  def testRemovalDeletesLocalLogAndDropsWriteState(localLeader: Boolean): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      metadata.apply(topicWithTailRecords(localLeader): _*)
+      if (localLeader) assertEquals(Errors.NONE, produce(replicaManager, tailPartition, "tail-value").error)
+      val finalOffset = if (localLeader) 1L else 0L
+      metadata.apply(readyForRemoval(finalOffset).toRecord(topicId, 1))
+      assertDrainWriteState(replicaManager, tailPartition, WriteState.SEALED)
+      val retainedLog = replicaManager.onlinePartition(topicPartition).get.log.get
+      val tailLog = replicaManager.onlinePartition(tailPartition).get.log.get
+
+      metadata.apply(removePartitionRecord(1, finalOffset))
+
+      // The partition stops serving, and its log is renamed for deletion in the background.
+      assertTrue(replicaManager.onlinePartition(tailPartition).isEmpty)
+      assertTrue(replicaManager.logManager.getLog(tailPartition).isEmpty)
+      assertTrue(tailLog.dir.getName.endsWith(UnifiedLog.DELETE_DIR_SUFFIX), tailLog.dir.getName)
+      assertFalse(replicaManager.drainWriteStates.containsKey(tailPartition))
+      assertTrue(replicaManager.pendingPartitionDrainStatuses().isEmpty)
+      assertEquals(Errors.UNKNOWN_TOPIC_OR_PARTITION, produce(replicaManager, tailPartition, "after-removal").error)
+      assertEquals(Errors.UNKNOWN_TOPIC_OR_PARTITION, appendMarker(replicaManager, tailPartition).assertFired.error)
+
+      // The retained partition of the same topic is untouched.
+      assertSame(retainedLog, replicaManager.onlinePartition(topicPartition).get.log.get)
+      assertDrainWriteState(replicaManager, topicPartition, WriteState.OPEN)
+      assertEquals(Errors.NONE, produce(replicaManager, topicPartition, "retained").error)
+      assertNotNull(metadata.topics.getTopic(topicId), "The topic itself is retained")
+      assertTrue(metadata.topics.getTopic(topicId).isPartitionRemoved(1))
+    }
+  }
+
+  @Test
+  def testRemovalCompletesProduceWaitingForReplication(): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      metadata.apply(drainTopicRecord, drainPartitionRecord(0, replicas = Seq(0)), drainPartitionRecord(1))
+      val waiting = appendRecords(replicaManager, tailPartition, dataRecords("acks-all"))
+      assertFalse(waiting.hasFired)
+
+      metadata.apply(readyForRemoval(1L).toRecord(topicId, 1), removePartitionRecord(1, 1L))
+
+      // Requests that wait on the removed partition complete through the existing not-leader path.
+      assertTrue(waiting.hasFired)
+      assertNotEquals(Errors.NONE, waiting.assertFired.error)
+    }
+  }
+
+  @Test
+  def testRemovalOfTailKeepsLowerDrainingPartitionsFenced(): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      val partitions = (0 until 4).map(new TopicPartition(topic, _))
+      metadata.apply(drainTopicRecord +: partitions.map(tp => drainPartitionRecord(tp.partition, replicas = Seq(0))): _*)
+      metadata.apply(fencedDrain.toRecord(topicId, 1), sealedDrain().toRecord(topicId, 2),
+        readyForRemoval(0L).toRecord(topicId, 3))
+
+      // Removal proceeds from the highest ID down.
+      metadata.apply(removePartitionRecord(3, 0L))
+      assertTrue(replicaManager.onlinePartition(partitions(3)).isEmpty)
+      assertEquals(Map(partitions(1) -> WriteState.FENCED, partitions(2) -> WriteState.SEALED),
+        replicaManager.drainWriteStates.asScala)
+      assertEquals(Set(1, 2), pendingDrainStatuses(replicaManager).keySet)
+
+      metadata.apply(sealedDrain().withFinalOffset(0L).toRecord(topicId, 2))
+      metadata.apply(removePartitionRecord(2, 0L))
+      assertEquals(Map(partitions(1) -> WriteState.FENCED), replicaManager.drainWriteStates.asScala)
+      assertEquals(Set(1), pendingDrainStatuses(replicaManager).keySet)
+      assertEquals(Errors.NOT_LEADER_OR_FOLLOWER, produce(replicaManager, partitions(1), "still-fenced").error)
+      assertEquals(Errors.NONE, produce(replicaManager, partitions(0), "active").error)
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = Array(true, false))
+  def testRemovalRequestsRemoteDeletionBelowFinalOffsetFromTheLeaderOnly(localLeader: Boolean): Unit = {
+    withDrainReplicaManager(enableRemoteStorage = true) { (replicaManager, metadata) =>
+      metadata.apply(topicWithTailRecords(localLeader): _*)
+      metadata.apply(readyForRemoval(42L).toRecord(topicId, 1))
+      assertTrue(replicaManager.logManager.getLog(tailPartition).get.remoteLogEnabled())
       reset(mockRemoteLogManager)
 
-      val removalDelta = new TopicsDelta(initialImage)
-      removalDelta.replay(new RemovePartitionRecord().setTopicId(topicId).setPartitionId(1))
-      replicaManager.applyDelta(removalDelta, imageFromTopics(removalDelta.apply(), 300L, MetadataVersion.IBP_4_4_IV2))
+      metadata.apply(removePartitionRecord(1, 42L))
 
-      assertTrue(replicaManager.onlinePartition(tail).isEmpty)
-      assertNotNull(removalDelta.apply().getTopic(topicId), "The topic itself is still retained")
-      verify(mockRemoteLogManager).stopPartitions(ArgumentMatchers.eq(
-        Collections.singleton(new StopPartition(tail, true, localLeader, false))), any())
-    } finally {
-      replicaManager.shutdown(checkpointHW = false)
+      assertTrue(replicaManager.onlinePartition(tailPartition).isEmpty)
+      assertTrue(replicaManager.logManager.getLog(tailPartition).isEmpty)
+      // The leader deletes the remote data, bounded by the final offset; a follower only stops its tasks.
+      verifyStoppedRemotePartitions(new StopPartition(tailPartition, true, localLeader, false, OptionalLong.of(42L)))
+    }
+  }
+
+  @Test
+  def testRemovalAtFinalOffsetZeroBoundsRemoteDeletionAtZero(): Unit = {
+    withDrainReplicaManager(enableRemoteStorage = true) { (replicaManager, metadata) =>
+      metadata.apply(topicWithTailRecords(localLeader = true): _*)
+      metadata.apply(readyForRemoval(0L).toRecord(topicId, 1))
+      reset(mockRemoteLogManager)
+
+      metadata.apply(removePartitionRecord(1, 0L))
+
+      // The bound of an empty partition is offset 0, which is not the same as no bound.
+      verifyStoppedRemotePartitions(new StopPartition(tailPartition, true, true, false, OptionalLong.of(0L)))
+    }
+  }
+
+  @Test
+  def testRemovalOfSeveralPartitionsCarriesTheFinalOffsetOfEach(): Unit = {
+    withDrainReplicaManager(enableRemoteStorage = true) { (replicaManager, metadata) =>
+      val partitions = (0 until 3).map(new TopicPartition(topic, _))
+      metadata.apply(drainTopicRecord +: partitions.map(tp => drainPartitionRecord(tp.partition, replicas = Seq(0))): _*)
+      metadata.apply(readyForRemoval(11L).toRecord(topicId, 1), readyForRemoval(22L).toRecord(topicId, 2))
+      reset(mockRemoteLogManager)
+
+      // The broker applies both removals in one delta.
+      metadata.apply(removePartitionRecord(2, 22L), removePartitionRecord(1, 11L))
+
+      verifyStoppedRemotePartitions(
+        new StopPartition(partitions(1), true, true, false, OptionalLong.of(11L)),
+        new StopPartition(partitions(2), true, true, false, OptionalLong.of(22L)))
+      assertTrue(replicaManager.onlinePartition(partitions(0)).isDefined)
+    }
+  }
+
+  @Test
+  def testTopicDeletionRequestsUnboundedRemoteDeletion(): Unit = {
+    withDrainReplicaManager(enableRemoteStorage = true) { (replicaManager, metadata) =>
+      metadata.apply(topicWithTailRecords(localLeader = true): _*)
+      metadata.apply(readyForRemoval(42L).toRecord(topicId, 1))
+      reset(mockRemoteLogManager)
+
+      // Deleting the topic supersedes the drain. Its topic ID is never used again, so every segment is deleted.
+      metadata.apply(new RemoveTopicRecord().setTopicId(topicId))
+
+      verifyStoppedRemotePartitions(
+        new StopPartition(topicPartition, true, true, false),
+        new StopPartition(tailPartition, true, true, false))
+      assertTrue(new StopPartition(tailPartition, true, true, false).remoteLogDeletionEndOffset.isEmpty)
+      assertTrue(replicaManager.onlinePartition(tailPartition).isEmpty)
+      assertTrue(replicaManager.drainWriteStates.isEmpty)
+      assertTrue(replicaManager.pendingPartitionDrainStatuses().isEmpty)
+    }
+  }
+
+  @Test
+  def testRemovalFollowedByTopicDeletionRequestsUnboundedRemoteDeletion(): Unit = {
+    withDrainReplicaManager(enableRemoteStorage = true) { (replicaManager, metadata) =>
+      metadata.apply(topicWithTailRecords(localLeader = true): _*)
+      metadata.apply(readyForRemoval(42L).toRecord(topicId, 1))
+      reset(mockRemoteLogManager)
+
+      metadata.apply(removePartitionRecord(1, 42L), new RemoveTopicRecord().setTopicId(topicId))
+
+      verifyStoppedRemotePartitions(
+        new StopPartition(topicPartition, true, true, false),
+        new StopPartition(tailPartition, true, true, false))
+      assertTrue(replicaManager.drainWriteStates.isEmpty)
     }
   }
 
   @ParameterizedTest
   @CsvSource(Array("true,true", "true,false", "false,true", "false,false"))
-  def testDeletionReviewLeaderlessForcedRemovalCleansRemoteData(localLeader: Boolean, coalesced: Boolean): Unit = {
-    val replicaManager = setupReplicaManagerWithMockedPurgatories(new MockTimer(time), enableRemoteStorage = true)
-    val tail = new TopicPartition(topic, 1)
-    try {
-      val initialDelta = deletionReviewInitialDelta(localLeader)
-      initialDelta.replay(new PartitionDrainingRecord().setTopicId(topicId).setPartitionId(1)
-        .setDeadlineMs(1L).setForce(true))
-      val initialImage = initialDelta.apply()
-      replicaManager.applyDelta(initialDelta, imageFromTopics(initialImage, metadataVersion = MetadataVersion.IBP_4_4_IV2))
-      assertTrue(replicaManager.logManager.getLog(tail).get.remoteLogEnabled())
+  def testRemovalOfLeaderlessPartitionRequestsRemoteDeletionFromAnyReplica(wasLocalLeader: Boolean, coalesced: Boolean): Unit = {
+    withDrainReplicaManager(enableRemoteStorage = true) { (replicaManager, metadata) =>
+      metadata.apply(topicWithTailRecords(wasLocalLeader): _*)
+      // The final offset was recorded while the partition had a leader, so it stays valid without one.
+      metadata.apply(readyForRemoval(42L).toRecord(topicId, 1))
+      assertTrue(replicaManager.logManager.getLog(tailPartition).get.remoteLogEnabled())
 
-      val leaderlessDelta = new TopicsDelta(initialImage)
-      leaderlessDelta.replay(new PartitionChangeRecord().setTopicId(topicId).setPartitionId(1).setLeader(NO_LEADER))
       val removalDelta = if (coalesced) {
-        leaderlessDelta
+        metadata.deltaOf(leaderChangeRecord(1, leader = NO_LEADER), removePartitionRecord(1, 42L))
       } else {
-        val leaderlessImage = leaderlessDelta.apply()
-        replicaManager.applyDelta(leaderlessDelta, imageFromTopics(leaderlessImage, 200L, MetadataVersion.IBP_4_4_IV2))
-        assertFalse(replicaManager.onlinePartition(tail).get.isLeader)
-        assertTrue(replicaManager.logManager.getLog(tail).isPresent)
-        new TopicsDelta(leaderlessImage)
+        metadata.apply(leaderChangeRecord(1, leader = NO_LEADER))
+        assertFalse(replicaManager.onlinePartition(tailPartition).get.isLeader)
+        assertTrue(replicaManager.logManager.getLog(tailPartition).isPresent)
+        metadata.deltaOf(removePartitionRecord(1, 42L))
       }
-      removalDelta.replay(new RemovePartitionRecord().setTopicId(topicId).setPartitionId(1))
       assertEquals(NO_LEADER, removalDelta.changedTopic(topicId).partitionBeforeRemoval(1).leader)
       reset(mockRemoteLogManager)
-      replicaManager.applyDelta(removalDelta, imageFromTopics(removalDelta.apply(), 300L, MetadataVersion.IBP_4_4_IV2))
+      metadata.applyDelta(removalDelta)
 
-      assertTrue(replicaManager.onlinePartition(tail).isEmpty)
-      assertTrue(replicaManager.logManager.getLog(tail).isEmpty)
-      verify(mockRemoteLogManager).stopPartitions(ArgumentMatchers.eq(
-        Collections.singleton(new StopPartition(tail, true, true, false))), any())
-    } finally {
-      replicaManager.shutdown(checkpointHW = false)
+      assertTrue(replicaManager.onlinePartition(tailPartition).isEmpty)
+      assertTrue(replicaManager.logManager.getLog(tailPartition).isEmpty)
+      verifyStoppedRemotePartitions(new StopPartition(tailPartition, true, true, false, OptionalLong.of(42L)))
     }
   }
 
   @ParameterizedTest
   @ValueSource(booleans = Array(true, false))
-  def testDeletionReviewRemoteCleanupUsesLeaderImmediatelyBeforeRemoval(localLeader: Boolean): Unit = {
-    val replicaManager = setupReplicaManagerWithMockedPurgatories(new MockTimer(time), enableRemoteStorage = true)
-    val tail = new TopicPartition(topic, 1)
-    try {
-      val initialDelta = deletionReviewInitialDelta(localLeader)
-      val initialImage = initialDelta.apply()
-      replicaManager.applyDelta(initialDelta, imageFromTopics(initialImage, metadataVersion = MetadataVersion.IBP_4_4_IV2))
-      assertTrue(replicaManager.logManager.getLog(tail).get.remoteLogEnabled())
+  def testRemoteDeletionRequestedByTheLeaderImmediatelyBeforeRemoval(localLeader: Boolean): Unit = {
+    withDrainReplicaManager(enableRemoteStorage = true) { (replicaManager, metadata) =>
+      metadata.apply(topicWithTailRecords(localLeader): _*)
+      metadata.apply(readyForRemoval(42L).toRecord(topicId, 1))
       reset(mockRemoteLogManager)
 
-      val removalDelta = new TopicsDelta(initialImage)
+      // The leadership changes in the delta that removes the partition: the leader of the older image is not
+      // the owner of the remote data.
       val newLeader = if (localLeader) 1 else 0
-      removalDelta.replay(new PartitionChangeRecord().setTopicId(topicId).setPartitionId(1)
-        .setLeader(newLeader).setIsr(util.List.of[Integer](newLeader)))
-      removalDelta.replay(new RemovePartitionRecord().setTopicId(topicId).setPartitionId(1))
-      replicaManager.applyDelta(removalDelta, imageFromTopics(removalDelta.apply(), 300L, MetadataVersion.IBP_4_4_IV2))
+      metadata.apply(leaderChangeRecord(1, leader = newLeader, isr = Seq(newLeader)), removePartitionRecord(1, 42L))
 
-      assertTrue(replicaManager.onlinePartition(tail).isEmpty)
-      verify(mockRemoteLogManager).stopPartitions(ArgumentMatchers.eq(
-        Collections.singleton(new StopPartition(tail, true, !localLeader, false))), any())
-    } finally {
-      replicaManager.shutdown(checkpointHW = false)
+      assertTrue(replicaManager.onlinePartition(tailPartition).isEmpty)
+      verifyStoppedRemotePartitions(new StopPartition(tailPartition, true, !localLeader, false, OptionalLong.of(42L)))
     }
   }
 
   @ParameterizedTest
   @ValueSource(booleans = Array(true, false))
-  def testDeletionReviewRemoteCleanupSkipsFormerReplica(permanentlyRemoved: Boolean): Unit = {
-    val replicaManager = setupReplicaManagerWithMockedPurgatories(new MockTimer(time), enableRemoteStorage = true)
-    val tail = new TopicPartition(topic, 1)
-    try {
-      val initialDelta = deletionReviewInitialDelta(localLeader = true)
-      val initialImage = initialDelta.apply()
-      replicaManager.applyDelta(initialDelta, imageFromTopics(initialImage, metadataVersion = MetadataVersion.IBP_4_4_IV2))
-      assertTrue(replicaManager.logManager.getLog(tail).get.remoteLogEnabled())
+  def testReplicaLostByReassignmentRequestsNoRemoteDeletion(removedInTheSameDelta: Boolean): Unit = {
+    withDrainReplicaManager(enableRemoteStorage = true) { (replicaManager, metadata) =>
+      metadata.apply(topicWithTailRecords(localLeader = true): _*)
+      metadata.apply(readyForRemoval(42L).toRecord(topicId, 1))
       reset(mockRemoteLogManager)
 
-      val reassignmentDelta = new TopicsDelta(initialImage)
-      reassignmentDelta.replay(new PartitionChangeRecord().setTopicId(topicId).setPartitionId(1)
-        .setLeader(1).setReplicas(util.List.of[Integer](1)).setIsr(util.List.of[Integer](1))
-        .setDirectories(util.List.of(DirectoryId.MIGRATING)))
-      if (permanentlyRemoved) {
-        reassignmentDelta.replay(new RemovePartitionRecord().setTopicId(topicId).setPartitionId(1))
-      }
-      val newImage = reassignmentDelta.apply()
-      replicaManager.applyDelta(reassignmentDelta, imageFromTopics(newImage, 300L, MetadataVersion.IBP_4_4_IV2))
-
-      assertTrue(replicaManager.onlinePartition(tail).isEmpty)
-      assertEquals(!permanentlyRemoved, newImage.getTopic(topicId).partitions().containsKey(1))
-      verify(mockRemoteLogManager).stopPartitions(ArgumentMatchers.eq(
-        Collections.singleton(new StopPartition(tail, true, false, false))), any())
-    } finally {
-      replicaManager.shutdown(checkpointHW = false)
-    }
-  }
-
-  @ParameterizedTest
-  @ValueSource(booleans = Array(true, false))
-  def testDeletionReviewSnapshotOmissionCleansRemoteDataFromAnyReplica(localLeader: Boolean): Unit = {
-    val replicaManager = setupReplicaManagerWithMockedPurgatories(new MockTimer(time), enableRemoteStorage = true)
-    val tail = new TopicPartition(topic, 1)
-    try {
-      val initialDelta = deletionReviewInitialDelta(localLeader)
-      val initialImage = initialDelta.apply()
-      replicaManager.applyDelta(initialDelta, imageFromTopics(initialImage, metadataVersion = MetadataVersion.IBP_4_4_IV2))
-      assertTrue(replicaManager.logManager.getLog(tail).get.remoteLogEnabled())
-      reset(mockRemoteLogManager)
-
-      val removalDelta = new TopicsDelta(initialImage)
-      removalDelta.replay(new RemovePartitionRecord().setTopicId(topicId).setPartitionId(1))
-      val writer = new RecordListWriter()
-      removalDelta.apply().write(writer, new ImageWriterOptions.Builder(MetadataVersion.IBP_4_4_IV2).build())
-      val snapshotDelta = new TopicsDelta(initialImage)
-      RecordTestUtils.replayAll(snapshotDelta, writer.records())
-      snapshotDelta.finishSnapshot()
-      replicaManager.applyDelta(snapshotDelta, imageFromTopics(snapshotDelta.apply(), 300L, MetadataVersion.IBP_4_4_IV2))
-
-      assertTrue(replicaManager.onlinePartition(tail).isEmpty)
-      assertTrue(replicaManager.logManager.getLog(tail).isEmpty)
-      verify(mockRemoteLogManager).stopPartitions(ArgumentMatchers.eq(
-        Collections.singleton(new StopPartition(tail, true, true, false))), any())
-    } finally {
-      replicaManager.shutdown(checkpointHW = false)
-    }
-  }
-
-  @Test
-  def testDeletionReviewFormerLeaderStopsReportingReadiness(): Unit = {
-    val replicaManager = setupReplicaManagerWithMockedPurgatories(new MockTimer(time))
-    try {
-      val initialDelta = deletionReviewInitialDelta(localLeader = true)
-      initialDelta.replay(new PartitionDrainingRecord().setTopicId(topicId).setPartitionId(1).setDeadlineMs(10000L))
-      val initialImage = initialDelta.apply()
-      replicaManager.applyDelta(initialDelta, imageFromTopics(initialImage, metadataVersion = MetadataVersion.IBP_4_4_IV2))
-      assertEquals(1, replicaManager.partitionDrainStatuses().size())
-
-      val followerDelta = new TopicsDelta(initialImage)
-      followerDelta.replay(new PartitionChangeRecord().setTopicId(topicId).setPartitionId(1)
-        .setLeader(1).setIsr(util.List.of[Integer](1)))
-      replicaManager.applyDelta(followerDelta, imageFromTopics(followerDelta.apply(), 300L, MetadataVersion.IBP_4_4_IV2))
-
-      assertTrue(replicaManager.partitionDrainStatuses().isEmpty,
-        "A follower must not continue confirming its former leadership's drain readiness")
-      assertTrue(replicaManager.drainingPartitions.contains(new TopicPartition(topic, 1)))
-    } finally {
-      replicaManager.shutdown(checkpointHW = false)
-    }
-  }
-
-  @ParameterizedTest
-  @ValueSource(booleans = Array(true, false))
-  def testRecreatedPartitionStartsFromAnEmptyReplica(snapshot: Boolean): Unit = {
-    val replicaManager = setupReplicaManagerWithMockedPurgatories(new MockTimer(time))
-    val tail = new TopicPartition(topic, 1)
-    try {
-      val initialDelta = deletionReviewInitialDelta(localLeader = true)
-      val initialImage = initialDelta.apply()
-      replicaManager.applyDelta(initialDelta, imageFromTopics(initialImage, metadataVersion = MetadataVersion.IBP_4_4_IV2))
-      val records = MemoryRecords.withRecords(Compression.NONE, new SimpleRecord("old-incarnation".getBytes))
-      assertEquals(Errors.NONE, appendRecords(replicaManager, tail, records).assertFired.error)
-      val originalLog = replicaManager.onlinePartition(tail).get.log.get
-      assertEquals(1L, originalLog.logEndOffset)
-
-      // The partition ID is removed and created again as a new incarnation, above the removed leader epoch.
-      val recreationDelta = new TopicsDelta(initialImage)
-      recreationDelta.replay(new RemovePartitionRecord().setTopicId(topicId).setPartitionId(1))
-      recreationDelta.replay(new PartitionRecord().setTopicId(topicId).setPartitionId(1)
-        .setReplicas(util.List.of[Integer](0, 1)).setIsr(util.List.of[Integer](0))
-        .setLeader(0).setLeaderEpoch(1).setPartitionEpoch(0).setStartLeaderEpoch(1))
-      val appliedDelta = if (snapshot) {
-        // A snapshot holds only the recreated partition, not the removal that preceded it.
-        val writer = new RecordListWriter()
-        recreationDelta.apply().write(writer, new ImageWriterOptions.Builder(MetadataVersion.IBP_4_4_IV2).build())
-        val snapshotDelta = new TopicsDelta(initialImage)
-        RecordTestUtils.replayAll(snapshotDelta, writer.records())
-        snapshotDelta.finishSnapshot()
-        snapshotDelta
+      // The reassignment of the draining partition moves it off this broker, which was its leader.
+      val reassignment = replicaChangeRecord(1, replicas = Seq(1), isr = Seq(1), leader = 1)
+      if (removedInTheSameDelta) {
+        metadata.apply(reassignment, removePartitionRecord(1, 42L))
       } else {
-        recreationDelta
+        metadata.apply(reassignment)
       }
-      replicaManager.applyDelta(appliedDelta, imageFromTopics(appliedDelta.apply(), 300L, MetadataVersion.IBP_4_4_IV2))
 
-      val recreatedLog = replicaManager.onlinePartition(tail).get.log.get
-      assertNotSame(originalLog, recreatedLog, "The replica of the removed incarnation must not be adopted")
-      assertEquals(0L, recreatedLog.logEndOffset)
-      val newRecords = MemoryRecords.withRecords(Compression.NONE, new SimpleRecord("new-incarnation".getBytes))
-      assertEquals(Errors.NONE, appendRecords(replicaManager, tail, newRecords).assertFired.error)
-      assertEquals(1L, recreatedLog.logEndOffset)
-      assertEquals(1, recreatedLog.leaderEpochCache.earliestEntry.get.epoch)
-    } finally {
-      replicaManager.shutdown(checkpointHW = false)
+      assertTrue(replicaManager.onlinePartition(tailPartition).isEmpty)
+      assertTrue(replicaManager.logManager.getLog(tailPartition).isEmpty)
+      assertEquals(!removedInTheSameDelta, metadata.topics.getTopic(topicId).partitions().containsKey(1))
+      // Losing the replica is not the removal of the partition: the shared remote data is left to its leader.
+      val bound = if (removedInTheSameDelta) OptionalLong.of(42L) else OptionalLong.empty()
+      verifyStoppedRemotePartitions(new StopPartition(tailPartition, true, false, false, bound))
+      assertFalse(replicaManager.drainWriteStates.containsKey(tailPartition))
     }
   }
 
-  @Test
-  def testLeftoverLogOfRemovedIncarnationIsReplacedOnRecreation(): Unit = {
-    val replicaManager = setupReplicaManagerWithMockedPurgatories(new MockTimer(time))
-    val tail = new TopicPartition(topic, 1)
-    try {
-      val initialDelta = deletionReviewInitialDelta(localLeader = true)
-      val initialImage = initialDelta.apply()
-      replicaManager.applyDelta(initialDelta, imageFromTopics(initialImage, metadataVersion = MetadataVersion.IBP_4_4_IV2))
-      val records = MemoryRecords.withRecords(Compression.NONE, new SimpleRecord("old-incarnation".getBytes))
-      assertEquals(Errors.NONE, appendRecords(replicaManager, tail, records).assertFired.error)
-      val originalLog = replicaManager.onlinePartition(tail).get.log.get
+  @ParameterizedTest
+  @ValueSource(booleans = Array(true, false))
+  def testSnapshotOmissionDeletesReplicaAndRequestsBoundedRemoteDeletionFromAnyReplica(localLeader: Boolean): Unit = {
+    withDrainReplicaManager(enableRemoteStorage = true) { (replicaManager, metadata) =>
+      metadata.apply(topicWithTailRecords(localLeader): _*)
+      metadata.apply(readyForRemoval(42L).toRecord(topicId, 1))
+      val retainedLog = replicaManager.onlinePartition(topicPartition).get.log.get
+      assertTrue(replicaManager.logManager.getLog(tailPartition).get.remoteLogEnabled())
+      reset(mockRemoteLogManager)
 
-      // The broker starts from an image that already contains the new incarnation, so no delta ever
-      // reports the removal: only the leader epochs of the local log reveal that it is obsolete.
-      val recreatedTopic = new TopicsDelta(initialImage)
-      recreatedTopic.replay(new RemovePartitionRecord().setTopicId(topicId).setPartitionId(1))
-      recreatedTopic.replay(new PartitionRecord().setTopicId(topicId).setPartitionId(1)
-        .setReplicas(util.List.of[Integer](0, 1)).setIsr(util.List.of[Integer](0))
-        .setLeader(0).setLeaderEpoch(1).setPartitionEpoch(0).setStartLeaderEpoch(1))
-      val writer = new RecordListWriter()
-      recreatedTopic.apply().write(writer, new ImageWriterOptions.Builder(MetadataVersion.IBP_4_4_IV2).build())
-      val fromEmptyImage = new TopicsDelta(TopicsImage.EMPTY)
-      RecordTestUtils.replayAll(fromEmptyImage, writer.records())
-      assertTrue(fromEmptyImage.localChanges(0).deletes.isEmpty)
-      replicaManager.applyDelta(fromEmptyImage, imageFromTopics(fromEmptyImage.apply(), 300L, MetadataVersion.IBP_4_4_IV2))
+      // A broker that missed the removal catches up from a snapshot of the same topic ID, which omits the
+      // partition and lists where it ended.
+      val afterRemoval = metadata.imageAfter(removePartitionRecord(1, 42L))
+      assertEquals(42L, afterRemoval.getTopic(topicId).removedPartitions().get(1).finalOffset)
+      val snapshot = metadata.applySnapshot(afterRemoval)
 
-      val recreatedLog = replicaManager.onlinePartition(tail).get.log.get
-      assertNotSame(originalLog, recreatedLog)
-      assertEquals(0L, recreatedLog.logEndOffset)
-      // The retained partition of the same topic keeps its replica.
+      assertNull(snapshot.changedTopic(topicId).partitionBeforeRemoval(1), "A snapshot names no leader before the removal")
+      assertTrue(replicaManager.onlinePartition(tailPartition).isEmpty,
+        "A replica absent from the snapshot must be stopped even when its topic still exists")
+      assertTrue(replicaManager.logManager.getLog(tailPartition).isEmpty)
+      assertFalse(replicaManager.drainWriteStates.containsKey(tailPartition))
+      assertSame(retainedLog, replicaManager.onlinePartition(topicPartition).get.log.get)
+      // Any previously hosted replica may request the idempotent deletion, still bounded by the final offset.
+      verify(mockRemoteLogManager).stopPartitions(ArgumentMatchers.eq(
+        Collections.singleton(new StopPartition(tailPartition, true, true, false, OptionalLong.of(42L)))), any())
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = Array(true, false))
+  def testClearElrInTheRemovingDeltaDoesNotRecreateRemovedReplica(localLeader: Boolean): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      metadata.apply(topicWithTailRecords(localLeader, withElr = true): _*)
+      metadata.apply(readyForRemoval(0L).toRecord(topicId, 1))
+      setMinInSyncReplicas(replicaManager, tailPartition, 2)
+
+      // A later change of min.insync.replicas clears the ELR of the topic in the same batch of the loader.
+      val removalDelta = metadata.deltaOf(removePartitionRecord(1, 0L), new ClearElrRecord().setTopicName(topic))
+      assertFalse(removalDelta.apply().getTopic(topicId).partitions().containsKey(1))
+      metadata.applyDelta(removalDelta)
+
+      if (localLeader) {
+        assertEquals(Errors.UNKNOWN_TOPIC_OR_PARTITION, produce(replicaManager, tailPartition, "after-removal").error,
+          "A removed leader must not accept new records after the ELR is cleared")
+      }
+      assertTrue(replicaManager.onlinePartition(tailPartition).isEmpty,
+        "Clearing the ELR must not recreate a replica that the removal already deleted")
+      assertTrue(replicaManager.logManager.getLog(tailPartition).isEmpty)
       assertTrue(replicaManager.onlinePartition(topicPartition).isDefined)
-    } finally {
-      replicaManager.shutdown(checkpointHW = false)
     }
   }
 
-  private def deletionReviewInitialDelta(localLeader: Boolean, withElr: Boolean = false): TopicsDelta = {
-    val delta = createLeaderDelta(topicId, topicPartition, leaderId = 0)
+  // ---- Recreation of a removed partition ID ----
+
+  /** The registration of a tail partition whose ID was created again after its removal. */
+  private def recreatedTailRecord(localLeader: Boolean, startLeaderEpoch: Int, startOffset: Long): PartitionRecord = {
     val leader = if (localLeader) 0 else 1
-    val tail = new PartitionRecord().setTopicId(topicId).setPartitionId(1)
-      .setReplicas(util.List.of[Integer](0, 1)).setIsr(util.List.of[Integer](leader))
-      .setLeader(leader).setLeaderEpoch(0).setPartitionEpoch(0)
-    if (withElr) {
-      tail.setEligibleLeaderReplicas(util.List.of[Integer](1 - leader))
+    drainPartitionRecord(1, leader = leader, isr = Seq(leader), leaderEpoch = startLeaderEpoch)
+      .setStartLeaderEpoch(startLeaderEpoch).setStartOffset(startOffset)
+  }
+
+  private def assertEmptyLogStartingAt(log: UnifiedLog, startOffset: Long): Unit = {
+    assertEquals(startOffset, log.logStartOffset, "log start offset")
+    assertEquals(startOffset, log.logEndOffset, "log end offset")
+    assertEquals(startOffset, log.highWatermark, "high watermark")
+  }
+
+  @ParameterizedTest
+  @CsvSource(Array("false,true", "false,false", "true,true", "true,false"))
+  def testRecreatedPartitionStartsFromAnEmptyReplicaAtItsStartOffset(snapshot: Boolean, localLeader: Boolean): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      metadata.apply(topicWithTailRecords(localLeader = true): _*)
+      assertEquals(Errors.NONE, produce(replicaManager, tailPartition, "removed-data").error)
+      val originalLog = replicaManager.onlinePartition(tailPartition).get.log.get
+      assertEquals(1L, originalLog.logEndOffset)
+      metadata.apply(readyForRemoval(5L).toRecord(topicId, 1))
+
+      // The ID is removed and created again: it continues above the removed leader epochs, at the final offset.
+      val recreation = List[ApiMessage](removePartitionRecord(1, 5L),
+        recreatedTailRecord(localLeader, startLeaderEpoch = 1, startOffset = 5L))
+      if (snapshot) {
+        // A snapshot holds only the recreated partition, not the removal that preceded it.
+        metadata.applySnapshot(metadata.imageAfter(recreation: _*))
+      } else {
+        metadata.apply(recreation: _*)
+      }
+
+      val partition = replicaManager.onlinePartition(tailPartition).get
+      val recreatedLog = partition.log.get
+      assertNotSame(originalLog, recreatedLog, "The replica that holds the removed data must not be adopted")
+      assertTrue(originalLog.dir.getName.endsWith(UnifiedLog.DELETE_DIR_SUFFIX), originalLog.dir.getName)
+      assertEquals(localLeader, partition.isLeader)
+      assertEquals(1, partition.getLeaderEpoch)
+      assertEmptyLogStartingAt(recreatedLog, 5L)
+      // The recreated partition is not draining.
+      assertDrainWriteState(replicaManager, tailPartition, WriteState.OPEN)
+      assertFalse(metadata.topics.getTopic(topicId).isPartitionRemoved(1))
+
+      if (localLeader) {
+        val response = produce(replicaManager, tailPartition, "first-new-record")
+        assertEquals(Errors.NONE, response.error)
+        assertEquals(5L, response.baseOffset, "The first new record continues at the final offset of the removed data")
+        assertEquals(6L, recreatedLog.logEndOffset)
+        assertEquals(List("first-new-record"), logValues(recreatedLog))
+        val firstEpoch = recreatedLog.leaderEpochCache.earliestEntry.get
+        assertEquals(1, firstEpoch.epoch)
+        assertEquals(5L, firstEpoch.startOffset)
+      }
     }
-    delta.replay(tail)
-    delta
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = Array(true, false))
+  def testRemovalAndRecreationInOneDeltaRequestsNoRemoteDeletion(snapshot: Boolean): Unit = {
+    withDrainReplicaManager(enableRemoteStorage = true) { (replicaManager, metadata) =>
+      metadata.apply(topicWithTailRecords(localLeader = true): _*)
+      metadata.apply(readyForRemoval(5L).toRecord(topicId, 1))
+      val originalLog = replicaManager.onlinePartition(tailPartition).get.log.get
+      reset(mockRemoteLogManager)
+
+      val recreation = List[ApiMessage](removePartitionRecord(1, 5L),
+        recreatedTailRecord(localLeader = true, startLeaderEpoch = 1, startOffset = 5L))
+      val delta = if (snapshot) metadata.applySnapshot(metadata.imageAfter(recreation: _*)) else metadata.apply(recreation: _*)
+
+      // This broker observes the ID as created again. The remaining remote segments end below the start offset
+      // and belong to the leader of the recreated partition, so no remote deletion is requested for them.
+      assertTrue(delta.changedTopic(topicId).recreatedPartitions().contains(1))
+      verify(mockRemoteLogManager).stopPartitions(ArgumentMatchers.eq(
+        Collections.singleton(new StopPartition(tailPartition, true, false, false))), any())
+      val recreatedLog = replicaManager.onlinePartition(tailPartition).get.log.get
+      assertNotSame(originalLog, recreatedLog)
+      assertEmptyLogStartingAt(recreatedLog, 5L)
+      assertFalse(replicaManager.drainWriteStates.containsKey(tailPartition))
+    }
   }
 
   @Test
-  def testCoordinatorOriginBypassesDrainingCheck(): Unit = {
-    val replicaManager = setupReplicaManagerWithMockedPurgatories(new MockTimer(time))
-    try {
-      val partition = replicaManager.createPartition(topicPartition)
-      partition.createLogIfNotExists(isNew = false, isFutureReplica = false,
-        new LazyOffsetCheckpoints(replicaManager.highWatermarkCheckpoints.asJava), None)
-      val brokerList = java.util.List.of[Integer](0)
-      val delta = createLeaderDelta(topicId, topicPartition, leaderId = 0, replicas = brokerList, isr = brokerList)
-      val leaderMetadataImage = imageFromTopics(delta.apply())
-      replicaManager.applyDelta(delta, leaderMetadataImage)
+  def testRecreatedPartitionCanBeDrainedAgain(): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      metadata.apply(topicWithTailRecords(localLeader = true): _*)
+      metadata.apply(readyForRemoval(0L).toRecord(topicId, 1))
+      metadata.apply(removePartitionRecord(1, 0L))
+      metadata.apply(recreatedTailRecord(localLeader = true, startLeaderEpoch = 1, startOffset = 0L))
+      assertDrainWriteState(replicaManager, tailPartition, WriteState.OPEN)
+      assertEquals(Errors.NONE, produce(replicaManager, tailPartition, "second-life").error)
 
-      // Mark partition as draining
-      replicaManager.drainingPartitions.add(topicPartition)
+      // A subsequent drain starts from an empty state.
+      metadata.apply(fencedDrain.toRecord(topicId, 1))
+      assertDrainWriteState(replicaManager, tailPartition, WriteState.FENCED)
+      val status = pendingDrainStatuses(replicaManager)(1)
+      assertTrue(status.ready())
+      assertEquals(1, status.leaderEpoch)
 
-      val records = MemoryRecords.withEndTransactionMarker(1L, 0.toShort, new EndTransactionMarker(ControlRecordType.COMMIT, 0))
-      val appendResult = appendRecords(replicaManager, topicPartition, records, origin = AppendOrigin.COORDINATOR,
-        requiredAcks = -1, transactionVersion = TransactionVersion.TV_1.featureLevel())
-      appendResult.onFire { response =>
-        assertEquals(Errors.NONE, response.error)
-      }
-      assertTrue(appendResult.hasFired)
-      assertEquals(1L, partition.log.get.logEndOffset)
-    } finally {
-      replicaManager.shutdown(checkpointHW = false)
+      metadata.apply(sealedDrain().toRecord(topicId, 1))
+      assertEquals(1L, pendingDrainStatuses(replicaManager)(1).logEndOffset)
+      metadata.apply(readyForRemoval(1L).toRecord(topicId, 1), removePartitionRecord(1, 1L))
+      assertTrue(replicaManager.onlinePartition(tailPartition).isEmpty)
+      val removed = metadata.topics.getTopic(topicId).removedPartitions().get(1)
+      assertEquals(1L, removed.finalOffset)
+      assertEquals(1, removed.finalLeaderEpoch)
+    }
+  }
+
+  /**
+   * A log that the broker still holds for a partition that it does not host at the moment, for example
+   * because an earlier deletion failed. It starts at `startOffset` and holds records of the given leader epoch.
+   */
+  private def leftoverLog(replicaManager: ReplicaManager, tp: TopicPartition, leaderEpoch: Int, numRecords: Int,
+                          startOffset: Long = 0L): UnifiedLog = {
+    val log = replicaManager.logManager.getOrCreateLog(tp, Optional.of(topicId))
+    if (startOffset > 0) log.truncateFullyAndStartAt(startOffset, Optional.of(startOffset: java.lang.Long))
+    (0 until numRecords).foreach { i =>
+      log.appendAsLeader(MemoryRecords.withRecords(Compression.NONE, new SimpleRecord(s"leftover-$i".getBytes)), leaderEpoch)
+    }
+    log
+  }
+
+  @ParameterizedTest
+  @CsvSource(Array("0,1,true", "0,3,true", "2,3,true", "0,1,false", "0,3,false", "2,3,false"))
+  def testLeftoverLogBelowStartLeaderEpochIsDeletedBeforeAdoption(logEpoch: Int, startLeaderEpoch: Int, localLeader: Boolean): Unit = {
+    withDrainReplicaManager(enableRemoteStorage = true) { (replicaManager, metadata) =>
+      // The log holds the data of the removed partition: every record has a leader epoch below the start.
+      val leftover = leftoverLog(replicaManager, tailPartition, logEpoch, numRecords = 3)
+      assertEquals(3L, leftover.logEndOffset)
+
+      // The broker starts from an image that already contains the recreated partition, so that no delta ever
+      // reports the removal: only the leader epochs of the local log reveal that it holds removed data.
+      val recreated = topicsImageOf(drainTopicRecord, drainPartitionRecord(0, replicas = Seq(0)),
+        recreatedTailRecord(localLeader, startLeaderEpoch, startOffset = 3L))
+      val delta = snapshotDelta(TopicsImage.EMPTY, recreated)
+      assertTrue(delta.localChanges(0).deletes.isEmpty)
+      metadata.applyDelta(delta)
+
+      val partition = replicaManager.onlinePartition(tailPartition).get
+      val adoptedLog = partition.log.get
+      assertNotSame(leftover, adoptedLog)
+      assertTrue(leftover.dir.getName.endsWith(UnifiedLog.DELETE_DIR_SUFFIX), leftover.dir.getName)
+      assertEquals(localLeader, partition.isLeader)
+      assertEmptyLogStartingAt(adoptedLog, 3L)
+      // The remote data is not deleted on this path: it belongs to the leader of the recreated partition.
+      verify(mockRemoteLogManager).stopPartitions(ArgumentMatchers.eq(
+        Collections.singleton(new StopPartition(tailPartition, true, false, false))), any())
+      // The retained partition of the same topic gets its replica as usual.
+      assertTrue(replicaManager.onlinePartition(topicPartition).isDefined)
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource(Array("1,1,true", "3,3,true", "4,3,true", "1,1,false", "3,3,false", "4,3,false"))
+  def testLeftoverLogAtOrAboveStartLeaderEpochIsKept(logEpoch: Int, startLeaderEpoch: Int, localLeader: Boolean): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      // The log was written after the recreation: it starts at the start offset of the partition and its
+      // records have leader epochs of the recreated partition.
+      val leftover = leftoverLog(replicaManager, tailPartition, logEpoch, numRecords = 2, startOffset = 5L)
+      assertEquals(7L, leftover.logEndOffset)
+
+      val leader = if (localLeader) 0 else 1
+      val recreated = topicsImageOf(drainTopicRecord, drainPartitionRecord(0, replicas = Seq(0)),
+        drainPartitionRecord(1, leader = leader, isr = Seq(leader), leaderEpoch = logEpoch)
+          .setStartLeaderEpoch(startLeaderEpoch).setStartOffset(5L))
+      metadata.applyDelta(snapshotDelta(TopicsImage.EMPTY, recreated))
+
+      val partition = replicaManager.onlinePartition(tailPartition).get
+      assertSame(leftover, partition.log.get)
+      assertEquals(localLeader, partition.isLeader)
+      assertEquals(5L, leftover.logStartOffset)
+      assertEquals(7L, leftover.logEndOffset)
+      assertEquals(List("leftover-0", "leftover-1"), logValues(leftover))
+    }
+  }
+
+  @Test
+  def testLeftoverLogOfNeverRemovedPartitionIsKept(): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      // The partition ID was never removed: its start leader epoch is 0 and every log may be adopted.
+      val leftover = leftoverLog(replicaManager, tailPartition, leaderEpoch = 0, numRecords = 3)
+
+      metadata.applyDelta(snapshotDelta(TopicsImage.EMPTY, topicsImageOf(topicWithTailRecords(localLeader = true): _*)))
+
+      assertSame(leftover, replicaManager.onlinePartition(tailPartition).get.log.get)
+      assertEquals(0L, leftover.logStartOffset)
+      assertEquals(3L, leftover.logEndOffset)
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = Array(true, false))
+  def testEmptyLeftoverLogIsAdoptedAndStartsAtTheStartOffset(localLeader: Boolean): Unit = {
+    withDrainReplicaManager() { (replicaManager, metadata) =>
+      // An empty log has no leader epoch and holds nothing of the removed partition.
+      val leftover = leftoverLog(replicaManager, tailPartition, leaderEpoch = 0, numRecords = 0)
+      assertTrue(leftover.leaderEpochCache.latestEpoch.isEmpty)
+
+      val recreated = topicsImageOf(drainTopicRecord, drainPartitionRecord(0, replicas = Seq(0)),
+        recreatedTailRecord(localLeader, startLeaderEpoch = 2, startOffset = 9L))
+      metadata.applyDelta(snapshotDelta(TopicsImage.EMPTY, recreated))
+
+      val adoptedLog = replicaManager.onlinePartition(tailPartition).get.log.get
+      assertSame(leftover, adoptedLog)
+      assertEmptyLogStartingAt(adoptedLog, 9L)
     }
   }
 

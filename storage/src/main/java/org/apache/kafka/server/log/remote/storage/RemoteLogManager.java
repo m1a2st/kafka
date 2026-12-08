@@ -554,7 +554,7 @@ public class RemoteLogManager implements Closeable, AsyncOffsetReader {
 
                     if (stopPartition.deleteRemoteLog) {
                         LOGGER.info("Deleting the remote log segments task for partition: {}", tpId);
-                        deleteRemoteLogPartition(tpId);
+                        deleteRemoteLogPartition(tpId, stopPartition.remoteLogDeletionEndOffset);
                     }
                 } else {
                     LOGGER.warn("StopPartition call is not expected for partition: {}", tp);
@@ -578,9 +578,20 @@ public class RemoteLogManager implements Closeable, AsyncOffsetReader {
         }
     }
 
-    private void deleteRemoteLogPartition(TopicIdPartition partition) throws RemoteStorageException, ExecutionException, InterruptedException {
+    /**
+     * Delete the remote log segments of a partition.
+     *
+     * @param endOffsetBound if present, only the segments that end below this offset are deleted. A partition that
+     *                       is removed individually ends at this offset and its ID starts there when it is created
+     *                       again, so the bound separates the removed data from data written after a recreation.
+     */
+    private void deleteRemoteLogPartition(TopicIdPartition partition, OptionalLong endOffsetBound) throws RemoteStorageException, ExecutionException, InterruptedException {
         List<RemoteLogSegmentMetadata> metadataList = new ArrayList<>();
-        remoteLogMetadataManagerPlugin.get().listRemoteLogSegments(partition).forEachRemaining(metadataList::add);
+        remoteLogMetadataManagerPlugin.get().listRemoteLogSegments(partition).forEachRemaining(metadata -> {
+            if (endOffsetBound.isEmpty() || metadata.endOffset() < endOffsetBound.getAsLong()) {
+                metadataList.add(metadata);
+            }
+        });
 
         List<RemoteLogSegmentMetadataUpdate> deleteSegmentStartedEvents = metadataList.stream()
                 .map(metadata ->

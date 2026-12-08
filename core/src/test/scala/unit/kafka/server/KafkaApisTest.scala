@@ -45,6 +45,7 @@ import org.apache.kafka.common.message.ApiMessageType.ListenerType
 import org.apache.kafka.common.message.ConsumerGroupDescribeResponseData.{DescribedGroup, TopicPartitions}
 import org.apache.kafka.common.message.CreateTopicsRequestData.CreatableTopic
 import org.apache.kafka.common.message.CreateTopicsResponseData.CreatableTopicResult
+import org.apache.kafka.common.message.DeletePartitionsRequestData.DeletePartitionsTopic
 import org.apache.kafka.common.message.DeleteShareGroupOffsetsRequestData.DeleteShareGroupOffsetsRequestTopic
 import org.apache.kafka.common.message.DeleteShareGroupOffsetsResponseData.DeleteShareGroupOffsetsResponseTopic
 import org.apache.kafka.common.message.DescribeShareGroupOffsetsRequestData.{DescribeShareGroupOffsetsRequestGroup, DescribeShareGroupOffsetsRequestTopic}
@@ -59,7 +60,7 @@ import org.apache.kafka.common.message.OffsetDeleteRequestData.{OffsetDeleteRequ
 import org.apache.kafka.common.message.OffsetDeleteResponseData.{OffsetDeleteResponsePartition, OffsetDeleteResponsePartitionCollection, OffsetDeleteResponseTopic, OffsetDeleteResponseTopicCollection}
 import org.apache.kafka.common.message.ShareFetchRequestData.{AcknowledgementBatch, ForgottenTopic}
 import org.apache.kafka.common.message.ShareFetchResponseData.{AcquiredRecords, PartitionData, ShareFetchableTopicResponse}
-import org.apache.kafka.common.metadata.{FeatureLevelRecord, PartitionRecord, RegisterBrokerRecord, TopicRecord}
+import org.apache.kafka.common.metadata.{FeatureLevelRecord, PartitionChangeRecord, PartitionRecord, RegisterBrokerRecord, RemovePartitionRecord, RemoveTopicRecord, TopicRecord}
 import org.apache.kafka.common.metadata.RegisterBrokerRecord.{BrokerEndpoint, BrokerEndpointCollection}
 import org.apache.kafka.common.protocol.ApiMessage
 import org.apache.kafka.common.message._
@@ -87,7 +88,8 @@ import org.apache.kafka.coordinator.group.streams.StreamsGroupHeartbeatResult
 import org.apache.kafka.coordinator.share.{ShareCoordinator, ShareCoordinatorTestConfig}
 import org.apache.kafka.coordinator.transaction.{InitProducerIdResult, TransactionLogConfig}
 import org.apache.kafka.image.{MetadataDelta, MetadataImage, MetadataProvenance}
-import org.apache.kafka.metadata.{ConfigRepository, KRaftMetadataCache, MetadataCache, MetadataCacheFixtures, MockConfigRepository, PartitionRegistration}
+import org.apache.kafka.image.LocalReplicaChanges.WriteState
+import org.apache.kafka.metadata.{ConfigRepository, KRaftMetadataCache, MetadataCache, MetadataCacheFixtures, MockConfigRepository, PartitionDrain, PartitionRegistration}
 import org.apache.kafka.network.{Request, SendResponse, Session}
 import org.apache.kafka.network.metrics.{RequestChannelMetrics, RequestMetrics}
 import org.apache.kafka.raft.{KRaftConfigs, QuorumConfig}
@@ -3318,11 +3320,17 @@ class KafkaApisTest extends Logging {
       any())
   }
 
-  @Test
-  def testWriteTxnMarkersOnDrainingPartitionHonorsMinIsr(): Unit = {
-    val topicPartition = new TopicPartition("draining-topic", 0)
+  /**
+   * Runs a test against a real ReplicaManager that leads a partition with two replicas and
+   * min.insync.replicas=2, of which only the leader is in the ISR.
+   */
+  private def withLeaderBelowMinIsr(
+    topicPartition: TopicPartition
+  )(
+    test: (ReplicaManager, Partition, PartitionRecord, LazyOffsetCheckpoints) => Unit
+  ): Unit = {
     val topicId = Uuid.randomUuid()
-    val partitionRecord = new PartitionRecord().setTopicId(topicId).setPartitionId(0)
+    val partitionRecord = new PartitionRecord().setTopicId(topicId).setPartitionId(topicPartition.partition())
       .setReplicas(util.List.of[Integer](brokerId, brokerId + 1)).setIsr(util.List.of[Integer](brokerId))
       .setLeader(brokerId).setLeaderEpoch(0).setPartitionEpoch(0)
     MetadataCacheFixtures.updateCache(metadataCache, util.List.of(
@@ -3352,8 +3360,20 @@ class KafkaApisTest extends Logging {
       val partition = realReplicaManager.createPartition(topicPartition)
       val offsetCheckpoints = new LazyOffsetCheckpoints(realReplicaManager.highWatermarkCheckpoints.asJava)
       partition.makeLeader(new PartitionRegistration(partitionRecord), isNew = true, offsetCheckpoints, Some(topicId))
-      realReplicaManager.drainingPartitions.add(topicPartition)
       kafkaApis = createKafkaApis(replicaManagerOverride = Some(realReplicaManager))
+      test(realReplicaManager, partition, partitionRecord, offsetCheckpoints)
+    } finally {
+      realReplicaManager.shutdown(checkpointHW = false)
+      logManager.shutdown()
+    }
+  }
+
+  @Test
+  def testWriteTxnMarkersOnFencedPartitionHonorsMinIsr(): Unit = {
+    val topicPartition = new TopicPartition("draining-topic", 0)
+    withLeaderBelowMinIsr(topicPartition) { (_, partition, partitionRecord, offsetCheckpoints) =>
+      // The writes of the draining partition are fenced: only transaction markers are still appended.
+      partition.setDrainWriteState(WriteState.FENCED)
 
       val (_, insufficientIsrRequest) = createWriteTxnMarkersRequest(util.List.of(topicPartition))
       kafkaApis.handleWriteTxnMarkersRequest(insufficientIsrRequest, RequestLocal.noCaching)
@@ -3364,21 +3384,294 @@ class KafkaApisTest extends Logging {
       // Keep the same draining partition, but restore enough ISR members to commit the marker.
       val restoredIsrRecord = partitionRecord.duplicate().setIsr(util.List.of[Integer](brokerId, brokerId + 1))
         .setPartitionEpoch(1)
-      partition.makeLeader(new PartitionRegistration(restoredIsrRecord), isNew = false, offsetCheckpoints, Some(topicId))
+      partition.makeLeader(new PartitionRegistration(restoredIsrRecord), isNew = false, offsetCheckpoints, partition.topicId)
+      assertEquals(WriteState.FENCED, partition.currentDrainWriteState)
       val (_, restoredIsrRequest) = createWriteTxnMarkersRequest(util.List.of(topicPartition))
       kafkaApis.handleWriteTxnMarkersRequest(restoredIsrRequest, RequestLocal.noCaching)
       assertEquals(1L, partition.log.get.logEndOffset)
 
-      // acks=-1 waits for the follower, even though the coordinator origin passed the draining guard.
+      // acks=-1 waits for the follower, even though the origin of the marker passed the write fence.
       verify(requestChannel, never()).sendResponse(ArgumentMatchers.eq(restoredIsrRequest), any[AbstractResponse])
       partition.updateFollowerFetchState(partition.getReplica(brokerId + 1).get,
         partition.log.get.logEndOffsetMetadata, 0L, time.milliseconds(), 1L, -1L)
       val restoredIsrResponse = verifyNoThrottling[WriteTxnMarkersResponse](restoredIsrRequest)
       assertEquals(Errors.NONE, restoredIsrResponse.errorsByProducerId().get(1L).get(topicPartition))
-    } finally {
-      realReplicaManager.shutdown(checkpointHW = false)
-      logManager.shutdown()
     }
+  }
+
+  @Test
+  def testWriteTxnMarkersOnSealedPartitionAcknowledgedWithoutWrite(): Unit = {
+    val topicPartition = new TopicPartition("draining-topic", 0)
+    withLeaderBelowMinIsr(topicPartition) { (_, partition, _, _) =>
+      partition.setDrainWriteState(WriteState.SEALED)
+
+      // Nothing is appended to a sealed partition, so neither min.insync.replicas nor replication holds the
+      // acknowledgement back: the transaction that sent the marker wrote no data to this partition.
+      val (_, request) = createWriteTxnMarkersRequest(util.List.of(topicPartition))
+      kafkaApis.handleWriteTxnMarkersRequest(request, RequestLocal.noCaching)
+      val response = verifyNoThrottling[WriteTxnMarkersResponse](request)
+      assertEquals(Errors.NONE, response.errorsByProducerId().get(1L).get(topicPartition))
+      assertEquals(0L, partition.log.get.logEndOffset)
+      assertEquals(0L, partition.log.get.highWatermark)
+      assertTrue(partition.log.get.firstUnstableOffset().isEmpty)
+    }
+  }
+
+  @Test
+  def testWriteTxnMarkersOnSealedPartitionLeavesRecordsAndOtherPartitionsUntouched(): Unit = {
+    val sealedPartition = new TopicPartition("draining-topic", 0)
+    val missingPartition = new TopicPartition("missing-topic", 0)
+    withLeaderBelowMinIsr(sealedPartition) { (_, partition, partitionRecord, offsetCheckpoints) =>
+      // Fill the log while the partition is open, with the whole ISR available.
+      val fullIsrRecord = partitionRecord.duplicate().setIsr(util.List.of[Integer](brokerId, brokerId + 1))
+        .setPartitionEpoch(1)
+      partition.makeLeader(new PartitionRegistration(fullIsrRecord), isNew = false, offsetCheckpoints, partition.topicId)
+      partition.appendRecordsToLeader(
+        MemoryRecords.withRecords(Compression.NONE, new SimpleRecord("before-the-seal".getBytes)),
+        AppendOrigin.CLIENT, requiredAcks = 1, RequestLocal.noCaching)
+      partition.updateFollowerFetchState(partition.getReplica(brokerId + 1).get,
+        partition.log.get.logEndOffsetMetadata, 0L, time.milliseconds(), 1L, -1L)
+      assertEquals(1L, partition.log.get.highWatermark)
+      partition.setDrainWriteState(WriteState.SEALED)
+
+      // One request names the sealed partition and a partition that this broker does not host.
+      val (_, request) = createWriteTxnMarkersRequest(util.List.of(sealedPartition, missingPartition))
+      kafkaApis.handleWriteTxnMarkersRequest(request, RequestLocal.noCaching)
+      val errors = verifyNoThrottling[WriteTxnMarkersResponse](request).errorsByProducerId().get(1L)
+      assertEquals(Errors.NONE, errors.get(sealedPartition))
+      assertEquals(Errors.UNKNOWN_TOPIC_OR_PARTITION, errors.get(missingPartition))
+      assertEquals(1L, partition.log.get.logEndOffset)
+      assertEquals(1L, partition.log.get.highWatermark)
+    }
+  }
+
+  @Test
+  def testDeletePartitionsForwarding(): Unit = {
+    val data = new DeletePartitionsRequestData().setTimeoutMs(30000).setValidateOnly(false)
+    data.topics().add(new DeletePartitionsTopic().setName("foo").setCount(2))
+    data.topics().add(new DeletePartitionsTopic().setName("bar").setCount(1).setAllowCompacted(true))
+    testKraftForwarding(ApiKeys.DELETE_PARTITIONS, new DeletePartitionsRequest.Builder(data))
+  }
+
+  @Test
+  def testValidateOnlyDeletePartitionsForwarding(): Unit = {
+    // The broker neither validates nor authorizes the request: the controller does both.
+    val data = new DeletePartitionsRequestData().setTimeoutMs(1).setValidateOnly(true)
+    data.topics().add(new DeletePartitionsTopic().setName("no-such-topic").setCount(-1))
+    testKraftForwarding(ApiKeys.DELETE_PARTITIONS, new DeletePartitionsRequest.Builder(data))
+    verify(replicaManager, never()).applyDelta(any(), any())
+  }
+
+  @Test
+  def testPartitionDeletionApisListenerScope(): Unit = {
+    // Clients send DeletePartitions to any broker, which forwards it; only brokers send ConfirmPartitionDrain,
+    // and only to the controller.
+    assertTrue(ApiKeys.DELETE_PARTITIONS.forwardable)
+    assertTrue(ApiKeys.apisForListener(ListenerType.BROKER).contains(ApiKeys.DELETE_PARTITIONS))
+    assertTrue(ApiKeys.apisForListener(ListenerType.CONTROLLER).contains(ApiKeys.DELETE_PARTITIONS))
+    assertFalse(ApiKeys.apisForListener(ListenerType.BROKER).contains(ApiKeys.CONFIRM_PARTITION_DRAIN))
+    assertTrue(ApiKeys.apisForListener(ListenerType.CONTROLLER).contains(ApiKeys.CONFIRM_PARTITION_DRAIN))
+    assertFalse(ApiKeys.CONFIRM_PARTITION_DRAIN.forwardable)
+    assertFalse(ApiKeys.DELETE_PARTITIONS.clusterAction)
+  }
+
+  private val drainingTopic = "draining-topic"
+  private val drainNowMs = 1000000L
+  private val drainWriteGraceMs = 600000L
+  private val drainTimeoutMs = 3600000L
+
+  /**
+   * Registers a topic with seven partitions, one for each step that a partition can be in:
+   * 0 is active, 1 is in its write grace period, 2 has its writes fenced, 3 is confirmed by the leader at its
+   * current partition epoch, 4 was confirmed at an earlier partition epoch, 5 is sealed and 6 is sealed with its
+   * final offset recorded.
+   */
+  private def addTopicWithEveryDrainStateToMetadataCache(): Uuid = {
+    val topicId = Uuid.randomUuid()
+    val plaintextListener = ListenerName.forSecurityProtocol(SecurityProtocol.PLAINTEXT)
+    val records = new util.ArrayList[ApiMessage]()
+    records.add(new FeatureLevelRecord().setName(MetadataVersion.FEATURE_NAME)
+      .setFeatureLevel(MetadataVersion.IBP_4_5_IV2.featureLevel()))
+    records.add(createMetadataBroker(0, plaintextListener, 0L))
+    records.add(new TopicRecord().setName(drainingTopic).setTopicId(topicId))
+    (0 until 7).foreach { partition =>
+      records.add(new PartitionRecord().setTopicId(topicId).setPartitionId(partition)
+        .setLeader(0).setLeaderEpoch(1).setPartitionEpoch(0)
+        .setReplicas(util.List.of[Integer](0)).setIsr(util.List.of[Integer](0)))
+    }
+    // The ISR change of partition 4 moves it to partition epoch 1, after its leader confirmed at epoch 0.
+    records.add(new PartitionChangeRecord().setTopicId(topicId).setPartitionId(4).setIsr(util.List.of[Integer](0)))
+    val writeGrace = PartitionDrain.start(drainNowMs, drainWriteGraceMs, drainTimeoutMs)
+    val fenced = writeGrace.fenced(drainNowMs + drainWriteGraceMs)
+    records.add(writeGrace.toRecord(topicId, 1))
+    records.add(fenced.toRecord(topicId, 2))
+    records.add(fenced.confirmed(0).toRecord(topicId, 3))
+    records.add(fenced.confirmed(0).toRecord(topicId, 4))
+    records.add(fenced.confirmed(0).seal().toRecord(topicId, 5))
+    records.add(fenced.confirmed(0).seal().withFinalOffset(42L).toRecord(topicId, 6))
+    MetadataCacheFixtures.updateCache(metadataCache, records)
+    topicId
+  }
+
+  @ParameterizedTest
+  @ValueSource(shorts = Array(1, 9, 13, 14))
+  def testMetadataResponseReportsDrainingPartitionsFromVersion14(version: Short): Unit = {
+    val topicId = addTopicWithEveryDrainStateToMetadataCache()
+    val plaintextListener = ListenerName.forSecurityProtocol(SecurityProtocol.PLAINTEXT)
+    val metadataRequest = new MetadataRequest.Builder(util.List.of(drainingTopic), true).build(version)
+    val request = buildRequest(metadataRequest, plaintextListener)
+
+    kafkaApis = createKafkaApis()
+    kafkaApis.handleTopicMetadataRequest(request)
+
+    val response = verifyNoThrottling[MetadataResponse](request)
+    val topic = response.data.topics.find(drainingTopic)
+    assertEquals(Errors.NONE.code, topic.errorCode)
+    if (version >= 12) assertEquals(topicId, topic.topicId)
+    // Every retained partition stays visible to every version: consumers read draining partitions to their end.
+    val partitions = topic.partitions.asScala.sortBy(_.partitionIndex)
+    assertEquals((0 until 7).toList, partitions.map(_.partitionIndex).toList)
+    partitions.foreach(partition => assertEquals(Errors.NONE.code, partition.errorCode))
+    val expectedDraining = if (version >= 14) List(false, true, true, true, true, true, true) else List.fill(7)(false)
+    assertEquals(expectedDraining, partitions.map(_.isDraining).toList)
+  }
+
+  @Test
+  def testMetadataResponseForAllTopicsReportsDrainingPartitions(): Unit = {
+    addTopicWithEveryDrainStateToMetadataCache()
+    addTopicToMetadataCache("active-topic", numPartitions = 2, topicId = Uuid.randomUuid())
+    val plaintextListener = ListenerName.forSecurityProtocol(SecurityProtocol.PLAINTEXT)
+    val request = buildRequest(MetadataRequest.Builder.allTopics.build(14.toShort), plaintextListener)
+
+    kafkaApis = createKafkaApis()
+    kafkaApis.handleTopicMetadataRequest(request)
+
+    val response = verifyNoThrottling[MetadataResponse](request)
+    val draining = response.data.topics.asScala.flatMap { topic =>
+      topic.partitions.asScala.filter(_.isDraining).map(partition => (topic.name, partition.partitionIndex))
+    }.toSet
+    assertEquals((1 to 6).map(partition => (drainingTopic, partition)).toSet, draining)
+    assertEquals(2, response.data.topics.find("active-topic").partitions.size)
+  }
+
+  @Test
+  def testMetadataResponseStopsReportingReopenedAndRemovedPartitions(): Unit = {
+    val topicId = addTopicWithEveryDrainStateToMetadataCache()
+    MetadataCacheFixtures.updateCache(metadataCache, util.List.of[ApiMessage](
+      // Partition 6 is removed, and the drains of partitions 1 and 5 are cancelled by reopening them.
+      new RemovePartitionRecord().setTopicId(topicId).setPartitionId(6).setFinalOffset(42L),
+      PartitionDrain.cancellation(topicId, 5),
+      PartitionDrain.cancellation(topicId, 1)
+    ))
+    val plaintextListener = ListenerName.forSecurityProtocol(SecurityProtocol.PLAINTEXT)
+    val request = buildRequest(new MetadataRequest.Builder(util.List.of(drainingTopic), false).build(14.toShort),
+      plaintextListener)
+
+    kafkaApis = createKafkaApis()
+    kafkaApis.handleTopicMetadataRequest(request)
+
+    val partitions = verifyNoThrottling[MetadataResponse](request).data.topics.find(drainingTopic)
+      .partitions.asScala.sortBy(_.partitionIndex)
+    assertEquals((0 until 6).toList, partitions.map(_.partitionIndex).toList)
+    assertEquals(List(false, false, true, true, true, false), partitions.map(_.isDraining).toList)
+  }
+
+  private def describeDrainingTopic(version: Short): DescribeTopicPartitionsResponse = {
+    val describeRequest = new DescribeTopicPartitionsRequest.Builder(util.List.of(drainingTopic)).build(version)
+    val request = buildRequest(describeRequest, ListenerName.forSecurityProtocol(SecurityProtocol.PLAINTEXT))
+    kafkaApis = createKafkaApis()
+    kafkaApis.handleDescribeTopicPartitionsRequest(request)
+    verifyNoThrottling[DescribeTopicPartitionsResponse](request)
+  }
+
+  @Test
+  def testDescribeTopicPartitionsReportsTheDrainStateOfEveryStep(): Unit = {
+    val topicId = addTopicWithEveryDrainStateToMetadataCache()
+
+    val topic = describeDrainingTopic(1.toShort).data.topics.find(drainingTopic)
+    assertEquals(Errors.NONE.code, topic.errorCode)
+    assertEquals(topicId, topic.topicId)
+    val partitions = topic.partitions.asScala.sortBy(_.partitionIndex)
+    assertEquals((0 until 7).toList, partitions.map(_.partitionIndex).toList)
+
+    val plannedFenceMs = drainNowMs + drainWriteGraceMs
+    val deadlineMs = plannedFenceMs + drainTimeoutMs
+    // NOT_DRAINING, WRITE_GRACE, WRITES_FENCED, CONFIRMED, WRITES_FENCED (confirmed at an earlier partition
+    // epoch), SEALED, READY_FOR_REMOVAL
+    assertEquals(List[Byte](0, 1, 2, 3, 2, 4, 5), partitions.map(_.drainState).toList)
+    assertEquals(-1L :: List.fill(6)(plannedFenceMs), partitions.map(_.drainWriteFenceMs).toList)
+    assertEquals(-1L :: List.fill(6)(deadlineMs), partitions.map(_.drainDeadlineMs).toList)
+    // The partition that changed its ISR after the confirmation is at a later partition epoch than the others.
+    partitions.foreach { partition =>
+      assertEquals(util.List.of[Integer](0), partition.isrNodes)
+      assertEquals(0, partition.leaderId)
+    }
+  }
+
+  @Test
+  def testDescribeTopicPartitionsV0OmitsTheDrainState(): Unit = {
+    addTopicWithEveryDrainStateToMetadataCache()
+
+    val partitions = describeDrainingTopic(0.toShort).data.topics.find(drainingTopic)
+      .partitions.asScala.sortBy(_.partitionIndex)
+    // Every retained partition is still described, without the fields that version 1 added.
+    assertEquals((0 until 7).toList, partitions.map(_.partitionIndex).toList)
+    partitions.foreach { partition =>
+      assertEquals(0.toByte, partition.drainState)
+      assertEquals(-1L, partition.drainWriteFenceMs)
+      assertEquals(-1L, partition.drainDeadlineMs)
+    }
+  }
+
+  @Test
+  def testDescribeTopicPartitionsReportsLateFenceAndMovedDeadline(): Unit = {
+    val topicId = Uuid.randomUuid()
+    addTopicToMetadataCache(drainingTopic, numPartitions = 2, topicId = topicId)
+    // The controller recorded the fence 5 seconds after the planned time, which moves the deadline as well.
+    val lateFence = PartitionDrain.start(drainNowMs, drainWriteGraceMs, drainTimeoutMs)
+      .fenced(drainNowMs + drainWriteGraceMs + 5000L)
+    MetadataCacheFixtures.updateCache(metadataCache, util.List.of[ApiMessage](lateFence.toRecord(topicId, 1)))
+
+    val partitions = describeDrainingTopic(1.toShort).data.topics.find(drainingTopic)
+      .partitions.asScala.sortBy(_.partitionIndex)
+    assertEquals(2.toByte, partitions(1).drainState)
+    assertEquals(drainNowMs + drainWriteGraceMs + 5000L, partitions(1).drainWriteFenceMs)
+    assertEquals(drainNowMs + drainWriteGraceMs + 5000L + drainTimeoutMs, partitions(1).drainDeadlineMs)
+    assertEquals(0.toByte, partitions.head.drainState)
+  }
+
+  @Test
+  def testDescribeTopicPartitionsReportsSaturatedDrainTimes(): Unit = {
+    val topicId = Uuid.randomUuid()
+    addTopicToMetadataCache(drainingTopic, numPartitions = 2, topicId = topicId)
+    // A grace period of zero fences the writes in the record that starts the drain.
+    val immediateFence = PartitionDrain.start(drainNowMs, 0L, Long.MaxValue)
+    MetadataCacheFixtures.updateCache(metadataCache, util.List.of[ApiMessage](immediateFence.toRecord(topicId, 1)))
+
+    val partition = describeDrainingTopic(1.toShort).data.topics.find(drainingTopic)
+      .partitions.asScala.find(_.partitionIndex == 1).get
+    assertEquals(2.toByte, partition.drainState)
+    assertEquals(drainNowMs, partition.drainWriteFenceMs)
+    assertEquals(Long.MaxValue, partition.drainDeadlineMs)
+  }
+
+  @Test
+  def testDescribeTopicPartitionsStopsReportingReopenedAndRemovedPartitions(): Unit = {
+    val topicId = addTopicWithEveryDrainStateToMetadataCache()
+    MetadataCacheFixtures.updateCache(metadataCache, util.List.of[ApiMessage](
+      new RemovePartitionRecord().setTopicId(topicId).setPartitionId(6).setFinalOffset(42L),
+      PartitionDrain.cancellation(topicId, 5),
+      PartitionDrain.cancellation(topicId, 2)
+    ))
+
+    val partitions = describeDrainingTopic(1.toShort).data.topics.find(drainingTopic)
+      .partitions.asScala.sortBy(_.partitionIndex)
+    assertEquals((0 until 6).toList, partitions.map(_.partitionIndex).toList)
+    assertEquals(List[Byte](0, 1, 0, 3, 2, 0), partitions.map(_.drainState).toList)
+    assertEquals(-1L, partitions(2).drainWriteFenceMs)
+    assertEquals(-1L, partitions(2).drainDeadlineMs)
+    assertEquals(-1L, partitions(5).drainWriteFenceMs)
+    assertEquals(-1L, partitions(5).drainDeadlineMs)
   }
 
   @Test
@@ -4382,6 +4675,818 @@ class KafkaApisTest extends Logging {
     val response = verifyNoThrottling[OffsetDeleteResponse](request)
 
     assertEquals(Errors.GROUP_ID_NOT_FOUND, Errors.forCode(response.data.errorCode))
+  }
+
+  // ---------------------------------------------------------------------------------------------------------
+  // Offset requests that name partitions which were removed from their topic
+  // ---------------------------------------------------------------------------------------------------------
+
+  /**
+   * Registers two topics whose partition count was decreased, and returns their IDs.
+   *
+   * foo was created with six partitions and decreased to three, and its count was then increased to four:
+   * 0, 1 and 2 are active, 3 was removed at offset 30 and created again, 4 and 5 are removed with the final
+   * offsets 40 and 50, and 6 and above were never allocated.
+   *
+   * bar was created with three partitions and decreased to two, and is being decreased to one: 0 is active,
+   * 1 is draining, 2 is removed with the final offset 7, and 3 and above were never allocated.
+   */
+  private def addShrunkTopicsToMetadataCache(): (Uuid, Uuid) = {
+    val fooId = Uuid.randomUuid()
+    val barId = Uuid.randomUuid()
+    addTopicToMetadataCache("foo", numPartitions = 6, topicId = fooId)
+    addTopicToMetadataCache("bar", numPartitions = 3, topicId = barId)
+
+    def readyForRemoval(finalOffset: Long): PartitionDrain = PartitionDrain.start(0L, 0L, 0L).seal().withFinalOffset(finalOffset)
+    MetadataCacheFixtures.updateCache(metadataCache, util.List.of[ApiMessage](
+      new FeatureLevelRecord().setName(MetadataVersion.FEATURE_NAME)
+        .setFeatureLevel(MetadataVersion.IBP_4_5_IV2.featureLevel()),
+      readyForRemoval(50L).toRecord(fooId, 5),
+      readyForRemoval(40L).toRecord(fooId, 4),
+      readyForRemoval(30L).toRecord(fooId, 3),
+      readyForRemoval(7L).toRecord(barId, 2)))
+    // The controller removes the partitions from the highest ID down.
+    MetadataCacheFixtures.updateCache(metadataCache, util.List.of[ApiMessage](
+      new RemovePartitionRecord().setTopicId(fooId).setPartitionId(5).setFinalOffset(50L),
+      new RemovePartitionRecord().setTopicId(fooId).setPartitionId(4).setFinalOffset(40L),
+      new RemovePartitionRecord().setTopicId(fooId).setPartitionId(3).setFinalOffset(30L),
+      new RemovePartitionRecord().setTopicId(barId).setPartitionId(2).setFinalOffset(7L)))
+    // ID 3 of foo is created again, continuing after the removed data, and partition 1 of bar starts to drain.
+    MetadataCacheFixtures.updateCache(metadataCache, util.List.of[ApiMessage](
+      new PartitionRecord().setTopicId(fooId).setPartitionId(3).setLeader(0).setLeaderEpoch(2)
+        .setReplicas(util.List.of[Integer](0)).setIsr(util.List.of[Integer](0))
+        .setStartLeaderEpoch(2).setStartOffset(30L),
+      PartitionDrain.start(0L, 0L, 3600000L).toRecord(barId, 1)))
+    (fooId, barId)
+  }
+
+  /**
+   * An authorizer that denies every operation on the topic "bar" and allows everything else.
+   */
+  private def authorizerDenyingBar(): Authorizer = {
+    val authorizer: Authorizer = mock(classOf[Authorizer])
+    when(authorizer.authorize(any[RequestContext], any[util.List[Action]])).thenAnswer { invocation =>
+      val results = new util.ArrayList[AuthorizationResult]()
+      invocation.getArgument(1, classOf[util.List[Action]]).forEach { action =>
+        val pattern = action.resourcePattern
+        results.add(if (pattern.resourceType == ResourceType.TOPIC && pattern.name == "bar") AuthorizationResult.DENIED
+        else AuthorizationResult.ALLOWED)
+      }
+      results
+    }
+    authorizer
+  }
+
+  @Test
+  def testMetadataCacheTellsRemovedPartitionsFromNeverAllocatedOnes(): Unit = {
+    // The premise of the tests below: only an ID that the topic had, and that has not been created again, is
+    // listed as removed.
+    addShrunkTopicsToMetadataCache()
+
+    (0 to 3).foreach { partition =>
+      assertTrue(metadataCache.getLeaderAndIsr("foo", partition).isPresent, s"foo-$partition")
+      assertFalse(metadataCache.isPartitionRemoved("foo", partition), s"foo-$partition")
+    }
+    Seq(4, 5).foreach { partition =>
+      assertFalse(metadataCache.getLeaderAndIsr("foo", partition).isPresent, s"foo-$partition")
+      assertTrue(metadataCache.isPartitionRemoved("foo", partition), s"foo-$partition")
+    }
+    Seq(6, 7, 100, -1).foreach { partition =>
+      assertFalse(metadataCache.getLeaderAndIsr("foo", partition).isPresent, s"foo-$partition")
+      assertFalse(metadataCache.isPartitionRemoved("foo", partition), s"foo-$partition")
+    }
+    assertTrue(metadataCache.getLeaderAndIsr("bar", 1).isPresent, "A draining partition exists")
+    assertFalse(metadataCache.isPartitionRemoved("bar", 1))
+    assertTrue(metadataCache.isPartitionRemoved("bar", 2))
+    assertFalse(metadataCache.isPartitionRemoved("bar", 3))
+    assertFalse(metadataCache.isPartitionRemoved("zar", 0), "An unknown topic lists nothing as removed")
+  }
+
+  // ---- OffsetCommit ----
+
+  private def offsetCommitPartition(
+    version: Short,
+    partition: Int,
+    offset: Long,
+    leaderEpoch: Int = -1,
+    metadata: String = ""
+  ): OffsetCommitRequestData.OffsetCommitRequestPartition = {
+    new OffsetCommitRequestData.OffsetCommitRequestPartition()
+      .setPartitionIndex(partition)
+      .setCommittedOffset(offset)
+      // The leader epoch is part of the request from version 6.
+      .setCommittedLeaderEpoch(if (version >= 6) leaderEpoch else -1)
+      .setCommittedMetadata(metadata)
+  }
+
+  private def offsetCommitTopic(
+    name: String,
+    topicId: Uuid,
+    partitions: OffsetCommitRequestData.OffsetCommitRequestPartition*
+  ): OffsetCommitRequestData.OffsetCommitRequestTopic =
+    new OffsetCommitRequestData.OffsetCommitRequestTopic().setTopicId(topicId).setName(name).setPartitions(partitions.asJava)
+
+  private def offsetCommitData(topics: OffsetCommitRequestData.OffsetCommitRequestTopic*): OffsetCommitRequestData =
+    new OffsetCommitRequestData().setGroupId("group").setMemberId("member").setGenerationIdOrMemberEpoch(7)
+      .setTopics(topics.asJava)
+
+  /**
+   * A topic of an OffsetCommit response as the given version carries it: with its ID from version 10, with its
+   * name before.
+   */
+  private def offsetCommitResponseTopic(
+    version: Short,
+    name: String,
+    topicId: Uuid,
+    partitions: (Int, Errors)*
+  ): OffsetCommitResponseData.OffsetCommitResponseTopic = {
+    new OffsetCommitResponseData.OffsetCommitResponseTopic()
+      .setTopicId(if (version >= 10) topicId else Uuid.ZERO_UUID)
+      .setName(if (version < 10) name else "")
+      .setPartitions(partitions.map { case (partition, error) =>
+        new OffsetCommitResponseData.OffsetCommitResponsePartition().setPartitionIndex(partition).setErrorCode(error.code)
+      }.asJava)
+  }
+
+  private def offsetCommitResponseData(topics: OffsetCommitResponseData.OffsetCommitResponseTopic*): OffsetCommitResponseData =
+    new OffsetCommitResponseData().setTopics(topics.asJava)
+
+  /**
+   * Handles an OffsetCommit request with a group coordinator that answers with `coordinatorResponse`. Returns the
+   * requests that the coordinator received and the response that the client receives.
+   */
+  private def handleOffsetCommit(
+    version: Short,
+    requestData: OffsetCommitRequestData,
+    coordinatorResponse: OffsetCommitResponseData,
+    authorizer: Option[Authorizer] = None
+  ): (util.List[OffsetCommitRequestData], OffsetCommitResponseData) = {
+    val request = buildRequest(OffsetCommitRequest.Builder.forTopicIdsOrNames(requestData).build(version))
+    val coordinatorRequests: ArgumentCaptor[OffsetCommitRequestData] = ArgumentCaptor.forClass(classOf[OffsetCommitRequestData])
+    when(groupCoordinator.commitOffsets(ArgumentMatchers.eq(request.context), coordinatorRequests.capture(), any()))
+      .thenReturn(CompletableFuture.completedFuture(coordinatorResponse))
+    kafkaApis = createKafkaApis(authorizer = authorizer)
+    kafkaApis.handle(request, RequestLocal.noCaching)
+    (coordinatorRequests.getAllValues, verifyNoThrottling[OffsetCommitResponse](request).data)
+  }
+
+  @ParameterizedTest
+  @ApiKeyVersionsSource(apiKey = ApiKeys.OFFSET_COMMIT)
+  def testOffsetCommitForActiveAndDrainingPartitionsIsPassedToCoordinator(version: Short): Unit = {
+    val (fooId, barId) = addShrunkTopicsToMetadataCache()
+    def topics = List(
+      offsetCommitTopic("foo", fooId, offsetCommitPartition(version, 0, 10L, 1, "active"), offsetCommitPartition(version, 2, 12L)),
+      // A draining partition is retained and read until it is removed.
+      offsetCommitTopic("bar", barId, offsetCommitPartition(version, 1, 5L, 1, "draining")))
+    val coordinatorResponse = offsetCommitResponseData(
+      offsetCommitResponseTopic(version, "foo", fooId, 0 -> Errors.NONE, 2 -> Errors.NONE),
+      offsetCommitResponseTopic(version, "bar", barId, 1 -> Errors.NONE))
+
+    val (coordinatorRequests, response) = handleOffsetCommit(version, offsetCommitData(topics: _*), coordinatorResponse)
+
+    assertEquals(util.List.of(offsetCommitData(topics: _*)), coordinatorRequests)
+    assertEquals(coordinatorResponse, response)
+  }
+
+  @ParameterizedTest
+  @ApiKeyVersionsSource(apiKey = ApiKeys.OFFSET_COMMIT)
+  def testOffsetCommitForRemovedPartitionsIsPassedToCoordinator(version: Short): Unit = {
+    val (fooId, barId) = addShrunkTopicsToMetadataCache()
+    // A member that gives up a removed partition still commits its position in it: the offset, the leader epoch
+    // and the metadata reach the coordinator unchanged.
+    def topics = List(
+      offsetCommitTopic("foo", fooId,
+        offsetCommitPartition(version, 4, 40L, 3, "read-to-the-end"),
+        offsetCommitPartition(version, 5, 60L, 1, null)),
+      offsetCommitTopic("bar", barId, offsetCommitPartition(version, 2, 3L, 0, "behind")))
+    // The coordinator decides: it rejects the offset above the final offset of foo-5, for example.
+    val coordinatorResponse = offsetCommitResponseData(
+      offsetCommitResponseTopic(version, "foo", fooId, 4 -> Errors.NONE, 5 -> Errors.UNKNOWN_TOPIC_OR_PARTITION),
+      offsetCommitResponseTopic(version, "bar", barId, 2 -> Errors.OFFSET_METADATA_TOO_LARGE))
+
+    val (coordinatorRequests, response) = handleOffsetCommit(version, offsetCommitData(topics: _*), coordinatorResponse)
+
+    assertEquals(util.List.of(offsetCommitData(topics: _*)), coordinatorRequests)
+    val removed = coordinatorRequests.get(0).topics.get(0).partitions.get(0)
+    assertEquals(40L, removed.committedOffset)
+    assertEquals(if (version >= 6) 3 else -1, removed.committedLeaderEpoch)
+    assertEquals("read-to-the-end", removed.committedMetadata)
+    assertNull(coordinatorRequests.get(0).topics.get(0).partitions.get(1).committedMetadata)
+    // The answer of the coordinator for each partition is the answer to the client.
+    assertEquals(coordinatorResponse, response)
+  }
+
+  @ParameterizedTest
+  @ApiKeyVersionsSource(apiKey = ApiKeys.OFFSET_COMMIT)
+  def testOffsetCommitForNeverAllocatedPartitionsIsAnsweredByTheHandler(version: Short): Unit = {
+    val (fooId, barId) = addShrunkTopicsToMetadataCache()
+    // foo never had the IDs 6, 100 and -1, and bar never had the ID 3: they lie beyond every existing and every
+    // removed ID.
+    val requestData = offsetCommitData(
+      offsetCommitTopic("foo", fooId,
+        offsetCommitPartition(version, 6, 1L),
+        offsetCommitPartition(version, 100, 2L),
+        offsetCommitPartition(version, -1, 3L),
+        offsetCommitPartition(version, 0, 10L)),
+      offsetCommitTopic("bar", barId, offsetCommitPartition(version, 3, 4L)))
+    val coordinatorResponse = offsetCommitResponseData(offsetCommitResponseTopic(version, "foo", fooId, 0 -> Errors.NONE))
+
+    val (coordinatorRequests, response) = handleOffsetCommit(version, requestData, coordinatorResponse)
+
+    assertEquals(util.List.of(offsetCommitData(offsetCommitTopic("foo", fooId, offsetCommitPartition(version, 0, 10L)))),
+      coordinatorRequests)
+    assertEquals(offsetCommitResponseData(
+      offsetCommitResponseTopic(version, "foo", fooId,
+        6 -> Errors.UNKNOWN_TOPIC_OR_PARTITION,
+        100 -> Errors.UNKNOWN_TOPIC_OR_PARTITION,
+        -1 -> Errors.UNKNOWN_TOPIC_OR_PARTITION,
+        0 -> Errors.NONE),
+      offsetCommitResponseTopic(version, "bar", barId, 3 -> Errors.UNKNOWN_TOPIC_OR_PARTITION)), response)
+  }
+
+  @ParameterizedTest
+  @ApiKeyVersionsSource(apiKey = ApiKeys.OFFSET_COMMIT)
+  def testOffsetCommitForPartitionCreatedAgainIsPassedOnAsExisting(version: Short): Unit = {
+    val (fooId, _) = addShrunkTopicsToMetadataCache()
+    assertFalse(metadataCache.isPartitionRemoved("foo", 3))
+    def topics = List(offsetCommitTopic("foo", fooId, offsetCommitPartition(version, 3, 35L, 2, "after-the-recreation")))
+    val coordinatorResponse = offsetCommitResponseData(offsetCommitResponseTopic(version, "foo", fooId, 3 -> Errors.NONE))
+
+    val (coordinatorRequests, response) = handleOffsetCommit(version, offsetCommitData(topics: _*), coordinatorResponse)
+
+    assertEquals(util.List.of(offsetCommitData(topics: _*)), coordinatorRequests)
+    assertEquals(coordinatorResponse, response)
+  }
+
+  @ParameterizedTest
+  @ApiKeyVersionsSource(apiKey = ApiKeys.OFFSET_COMMIT)
+  def testOffsetCommitForExistingRemovedAndNeverAllocatedPartitions(version: Short): Unit = {
+    val (fooId, barId) = addShrunkTopicsToMetadataCache()
+    val requestData = offsetCommitData(
+      offsetCommitTopic("foo", fooId,
+        offsetCommitPartition(version, 0, 10L, 1, "existing"),
+        offsetCommitPartition(version, 6, 66L, 1, "never-allocated"),
+        offsetCommitPartition(version, 4, 40L, 3, "removed"),
+        offsetCommitPartition(version, 3, 35L, 2, "created-again")),
+      offsetCommitTopic("bar", barId,
+        offsetCommitPartition(version, 3, 33L),
+        offsetCommitPartition(version, 2, 9L, 0, "removed"),
+        offsetCommitPartition(version, 1, 5L, 1, "draining")))
+    val coordinatorResponse = offsetCommitResponseData(
+      offsetCommitResponseTopic(version, "foo", fooId, 0 -> Errors.NONE, 4 -> Errors.NONE, 3 -> Errors.NONE),
+      offsetCommitResponseTopic(version, "bar", barId, 2 -> Errors.UNKNOWN_TOPIC_OR_PARTITION, 1 -> Errors.NONE))
+
+    val (coordinatorRequests, response) = handleOffsetCommit(version, requestData, coordinatorResponse)
+
+    // The coordinator sees exactly the existing and the removed partitions, in the order of the request.
+    assertEquals(util.List.of(offsetCommitData(
+      offsetCommitTopic("foo", fooId,
+        offsetCommitPartition(version, 0, 10L, 1, "existing"),
+        offsetCommitPartition(version, 4, 40L, 3, "removed"),
+        offsetCommitPartition(version, 3, 35L, 2, "created-again")),
+      offsetCommitTopic("bar", barId,
+        offsetCommitPartition(version, 2, 9L, 0, "removed"),
+        offsetCommitPartition(version, 1, 5L, 1, "draining")))), coordinatorRequests)
+    // Each topic appears once. The partitions that the handler answers come first, then those of the coordinator.
+    assertEquals(offsetCommitResponseData(
+      offsetCommitResponseTopic(version, "foo", fooId,
+        6 -> Errors.UNKNOWN_TOPIC_OR_PARTITION, 0 -> Errors.NONE, 4 -> Errors.NONE, 3 -> Errors.NONE),
+      offsetCommitResponseTopic(version, "bar", barId,
+        3 -> Errors.UNKNOWN_TOPIC_OR_PARTITION, 2 -> Errors.UNKNOWN_TOPIC_OR_PARTITION, 1 -> Errors.NONE)), response)
+  }
+
+  @ParameterizedTest
+  @ApiKeyVersionsSource(apiKey = ApiKeys.OFFSET_COMMIT)
+  def testOffsetCommitForUnknownOrDeletedTopicIsNotPassedToCoordinator(version: Short): Unit = {
+    val (fooId, barId) = addShrunkTopicsToMetadataCache()
+    val zarId = Uuid.randomUuid()
+    // bar is deleted as a whole: what was recorded about its removed partition is gone with it.
+    MetadataCacheFixtures.updateCache(metadataCache, util.List.of[ApiMessage](new RemoveTopicRecord().setTopicId(barId)))
+    val requestData = offsetCommitData(
+      offsetCommitTopic("zar", zarId, offsetCommitPartition(version, 0, 1L), offsetCommitPartition(version, 4, 2L)),
+      offsetCommitTopic("bar", barId, offsetCommitPartition(version, 0, 3L), offsetCommitPartition(version, 2, 4L)),
+      offsetCommitTopic("foo", fooId, offsetCommitPartition(version, 5, 50L)))
+    val coordinatorResponse = offsetCommitResponseData(offsetCommitResponseTopic(version, "foo", fooId, 5 -> Errors.NONE))
+
+    val (coordinatorRequests, response) = handleOffsetCommit(version, requestData, coordinatorResponse)
+
+    assertEquals(util.List.of(offsetCommitData(offsetCommitTopic("foo", fooId, offsetCommitPartition(version, 5, 50L)))),
+      coordinatorRequests)
+    // As before: an unknown topic ID from version 10, an unknown topic name before.
+    val unknownTopic = if (version >= 10) Errors.UNKNOWN_TOPIC_ID else Errors.UNKNOWN_TOPIC_OR_PARTITION
+    assertEquals(offsetCommitResponseData(
+      offsetCommitResponseTopic(version, "zar", zarId, 0 -> unknownTopic, 4 -> unknownTopic),
+      offsetCommitResponseTopic(version, "bar", barId, 0 -> unknownTopic, 2 -> unknownTopic),
+      offsetCommitResponseTopic(version, "foo", fooId, 5 -> Errors.NONE)), response)
+  }
+
+  @ParameterizedTest
+  @ApiKeyVersionsSource(apiKey = ApiKeys.OFFSET_COMMIT)
+  def testOffsetCommitForUnauthorizedTopicIsNotPassedToCoordinator(version: Short): Unit = {
+    val (fooId, barId) = addShrunkTopicsToMetadataCache()
+    // The existing, the removed and the never-allocated partition of the unauthorized topic get the same answer,
+    // which reveals nothing about the topic.
+    val requestData = offsetCommitData(
+      offsetCommitTopic("bar", barId,
+        offsetCommitPartition(version, 1, 5L), offsetCommitPartition(version, 2, 7L), offsetCommitPartition(version, 3, 9L)),
+      offsetCommitTopic("foo", fooId, offsetCommitPartition(version, 4, 40L)))
+    val coordinatorResponse = offsetCommitResponseData(offsetCommitResponseTopic(version, "foo", fooId, 4 -> Errors.NONE))
+
+    val (coordinatorRequests, response) = handleOffsetCommit(version, requestData, coordinatorResponse,
+      authorizer = Some(authorizerDenyingBar()))
+
+    assertEquals(util.List.of(offsetCommitData(offsetCommitTopic("foo", fooId, offsetCommitPartition(version, 4, 40L)))),
+      coordinatorRequests)
+    assertEquals(offsetCommitResponseData(
+      offsetCommitResponseTopic(version, "bar", barId,
+        1 -> Errors.TOPIC_AUTHORIZATION_FAILED, 2 -> Errors.TOPIC_AUTHORIZATION_FAILED, 3 -> Errors.TOPIC_AUTHORIZATION_FAILED),
+      offsetCommitResponseTopic(version, "foo", fooId, 4 -> Errors.NONE)), response)
+  }
+
+  @ParameterizedTest
+  @ApiKeyVersionsSource(apiKey = ApiKeys.OFFSET_COMMIT)
+  def testOffsetCommitForOnlyNeverAllocatedPartitionsDoesNotCallCoordinator(version: Short): Unit = {
+    val (fooId, barId) = addShrunkTopicsToMetadataCache()
+    val requestData = offsetCommitData(
+      offsetCommitTopic("foo", fooId, offsetCommitPartition(version, 6, 1L), offsetCommitPartition(version, 7, 2L)),
+      offsetCommitTopic("bar", barId, offsetCommitPartition(version, 3, 3L)))
+
+    val (coordinatorRequests, response) = handleOffsetCommit(version, requestData, offsetCommitResponseData())
+
+    assertTrue(coordinatorRequests.isEmpty)
+    verify(groupCoordinator, never()).commitOffsets(any(), any(), any())
+    assertEquals(offsetCommitResponseData(
+      offsetCommitResponseTopic(version, "foo", fooId,
+        6 -> Errors.UNKNOWN_TOPIC_OR_PARTITION, 7 -> Errors.UNKNOWN_TOPIC_OR_PARTITION),
+      offsetCommitResponseTopic(version, "bar", barId, 3 -> Errors.UNKNOWN_TOPIC_OR_PARTITION)), response)
+  }
+
+  // ---- TxnOffsetCommit ----
+
+  private def txnOffsetCommitPartition(
+    version: Short,
+    partition: Int,
+    offset: Long,
+    leaderEpoch: Int = -1,
+    metadata: String = ""
+  ): TxnOffsetCommitRequestData.TxnOffsetCommitRequestPartition = {
+    new TxnOffsetCommitRequestData.TxnOffsetCommitRequestPartition()
+      .setPartitionIndex(partition)
+      .setCommittedOffset(offset)
+      // The leader epoch is part of the request from version 2.
+      .setCommittedLeaderEpoch(if (version >= 2) leaderEpoch else -1)
+      .setCommittedMetadata(metadata)
+  }
+
+  private def txnOffsetCommitTopic(
+    name: String,
+    topicId: Uuid,
+    partitions: TxnOffsetCommitRequestData.TxnOffsetCommitRequestPartition*
+  ): TxnOffsetCommitRequestData.TxnOffsetCommitRequestTopic =
+    new TxnOffsetCommitRequestData.TxnOffsetCommitRequestTopic().setTopicId(topicId).setName(name).setPartitions(partitions.asJava)
+
+  private def txnOffsetCommitData(
+    version: Short,
+    topics: TxnOffsetCommitRequestData.TxnOffsetCommitRequestTopic*
+  ): TxnOffsetCommitRequestData = {
+    new TxnOffsetCommitRequestData()
+      .setGroupId("group")
+      .setTransactionalId("transactional-id")
+      .setProducerId(20L)
+      .setProducerEpoch(30.toShort)
+      // The group metadata is part of the request from version 3.
+      .setMemberId(if (version >= 3) "member" else "")
+      .setGenerationIdOrMemberEpoch(if (version >= 3) 10 else -1)
+      .setGroupInstanceId(if (version >= 3) "instance-id" else null)
+      .setTopics(topics.asJava)
+  }
+
+  /**
+   * A topic of a TxnOffsetCommit response as the given version carries it: with its ID from version 6, with its
+   * name before.
+   */
+  private def txnOffsetCommitResponseTopic(
+    version: Short,
+    name: String,
+    topicId: Uuid,
+    partitions: (Int, Errors)*
+  ): TxnOffsetCommitResponseData.TxnOffsetCommitResponseTopic = {
+    new TxnOffsetCommitResponseData.TxnOffsetCommitResponseTopic()
+      .setTopicId(if (version >= 6) topicId else Uuid.ZERO_UUID)
+      .setName(if (version < 6) name else "")
+      .setPartitions(partitions.map { case (partition, error) =>
+        new TxnOffsetCommitResponseData.TxnOffsetCommitResponsePartition().setPartitionIndex(partition).setErrorCode(error.code)
+      }.asJava)
+  }
+
+  private def txnOffsetCommitResponseData(
+    topics: TxnOffsetCommitResponseData.TxnOffsetCommitResponseTopic*
+  ): TxnOffsetCommitResponseData = new TxnOffsetCommitResponseData().setTopics(topics.asJava)
+
+  /**
+   * Handles a TxnOffsetCommit request with a group coordinator that answers with `coordinatorResponse`. Returns
+   * the requests that the coordinator received and the response that the client receives.
+   */
+  private def handleTxnOffsetCommit(
+    version: Short,
+    requestData: TxnOffsetCommitRequestData,
+    coordinatorResponse: TxnOffsetCommitResponseData,
+    authorizer: Option[Authorizer] = None
+  ): (util.List[TxnOffsetCommitRequestData], TxnOffsetCommitResponseData) = {
+    val request = buildRequest(TxnOffsetCommitRequest.Builder.forTopicIdsOrNames(requestData, true).build(version))
+    val coordinatorRequests: ArgumentCaptor[TxnOffsetCommitRequestData] = ArgumentCaptor.forClass(classOf[TxnOffsetCommitRequestData])
+    when(groupCoordinator.commitTransactionalOffsets(ArgumentMatchers.eq(request.context), coordinatorRequests.capture(), any()))
+      .thenReturn(CompletableFuture.completedFuture(coordinatorResponse))
+    kafkaApis = createKafkaApis(authorizer = authorizer)
+    kafkaApis.handle(request, RequestLocal.noCaching)
+    (coordinatorRequests.getAllValues, verifyNoThrottling[TxnOffsetCommitResponse](request).data)
+  }
+
+  @ParameterizedTest
+  @ApiKeyVersionsSource(apiKey = ApiKeys.TXN_OFFSET_COMMIT)
+  def testTxnOffsetCommitForActiveAndDrainingPartitionsIsPassedToCoordinator(version: Short): Unit = {
+    val (fooId, barId) = addShrunkTopicsToMetadataCache()
+    def topics = List(
+      txnOffsetCommitTopic("foo", fooId,
+        txnOffsetCommitPartition(version, 0, 10L, 1, "active"), txnOffsetCommitPartition(version, 2, 12L)),
+      // A draining partition is retained and read until it is removed.
+      txnOffsetCommitTopic("bar", barId, txnOffsetCommitPartition(version, 1, 5L, 1, "draining")))
+    val coordinatorResponse = txnOffsetCommitResponseData(
+      txnOffsetCommitResponseTopic(version, "foo", fooId, 0 -> Errors.NONE, 2 -> Errors.NONE),
+      txnOffsetCommitResponseTopic(version, "bar", barId, 1 -> Errors.NONE))
+
+    val (coordinatorRequests, response) = handleTxnOffsetCommit(version, txnOffsetCommitData(version, topics: _*),
+      coordinatorResponse)
+
+    assertEquals(util.List.of(txnOffsetCommitData(version, topics: _*)), coordinatorRequests)
+    assertEquals(coordinatorResponse, response)
+  }
+
+  @ParameterizedTest
+  @ApiKeyVersionsSource(apiKey = ApiKeys.TXN_OFFSET_COMMIT)
+  def testTxnOffsetCommitForRemovedPartitionsIsPassedToCoordinator(version: Short): Unit = {
+    val (fooId, barId) = addShrunkTopicsToMetadataCache()
+    // A transaction that read a removed partition commits its position in it: the offset, the leader epoch and
+    // the metadata reach the coordinator unchanged.
+    def topics = List(
+      txnOffsetCommitTopic("foo", fooId,
+        txnOffsetCommitPartition(version, 4, 40L, 3, "read-to-the-end"),
+        txnOffsetCommitPartition(version, 5, 60L, 1, null)),
+      txnOffsetCommitTopic("bar", barId, txnOffsetCommitPartition(version, 2, 3L, 0, "behind")))
+    // The coordinator decides: it rejects the offset above the final offset of foo-5, for example.
+    val coordinatorResponse = txnOffsetCommitResponseData(
+      txnOffsetCommitResponseTopic(version, "foo", fooId, 4 -> Errors.NONE, 5 -> Errors.UNKNOWN_TOPIC_OR_PARTITION),
+      txnOffsetCommitResponseTopic(version, "bar", barId, 2 -> Errors.OFFSET_METADATA_TOO_LARGE))
+
+    val (coordinatorRequests, response) = handleTxnOffsetCommit(version, txnOffsetCommitData(version, topics: _*),
+      coordinatorResponse)
+
+    assertEquals(util.List.of(txnOffsetCommitData(version, topics: _*)), coordinatorRequests)
+    val removed = coordinatorRequests.get(0).topics.get(0).partitions.get(0)
+    assertEquals(40L, removed.committedOffset)
+    assertEquals(if (version >= 2) 3 else -1, removed.committedLeaderEpoch)
+    assertEquals("read-to-the-end", removed.committedMetadata)
+    assertNull(coordinatorRequests.get(0).topics.get(0).partitions.get(1).committedMetadata)
+    assertEquals(20L, coordinatorRequests.get(0).producerId)
+    assertEquals(30.toShort, coordinatorRequests.get(0).producerEpoch)
+    assertEquals("transactional-id", coordinatorRequests.get(0).transactionalId)
+    // The answer of the coordinator for each partition is the answer to the client.
+    assertEquals(coordinatorResponse, response)
+  }
+
+  @ParameterizedTest
+  @ApiKeyVersionsSource(apiKey = ApiKeys.TXN_OFFSET_COMMIT)
+  def testTxnOffsetCommitForNeverAllocatedPartitionsIsAnsweredByTheHandler(version: Short): Unit = {
+    val (fooId, barId) = addShrunkTopicsToMetadataCache()
+    // foo never had the IDs 6, 100 and -1, and bar never had the ID 3: they lie beyond every existing and every
+    // removed ID.
+    val requestData = txnOffsetCommitData(version,
+      txnOffsetCommitTopic("foo", fooId,
+        txnOffsetCommitPartition(version, 6, 1L),
+        txnOffsetCommitPartition(version, 100, 2L),
+        txnOffsetCommitPartition(version, -1, 3L),
+        txnOffsetCommitPartition(version, 0, 10L)),
+      txnOffsetCommitTopic("bar", barId, txnOffsetCommitPartition(version, 3, 4L)))
+    val coordinatorResponse = txnOffsetCommitResponseData(
+      txnOffsetCommitResponseTopic(version, "foo", fooId, 0 -> Errors.NONE))
+
+    val (coordinatorRequests, response) = handleTxnOffsetCommit(version, requestData, coordinatorResponse)
+
+    assertEquals(util.List.of(txnOffsetCommitData(version,
+      txnOffsetCommitTopic("foo", fooId, txnOffsetCommitPartition(version, 0, 10L)))), coordinatorRequests)
+    assertEquals(txnOffsetCommitResponseData(
+      txnOffsetCommitResponseTopic(version, "foo", fooId,
+        6 -> Errors.UNKNOWN_TOPIC_OR_PARTITION,
+        100 -> Errors.UNKNOWN_TOPIC_OR_PARTITION,
+        -1 -> Errors.UNKNOWN_TOPIC_OR_PARTITION,
+        0 -> Errors.NONE),
+      txnOffsetCommitResponseTopic(version, "bar", barId, 3 -> Errors.UNKNOWN_TOPIC_OR_PARTITION)), response)
+  }
+
+  @ParameterizedTest
+  @ApiKeyVersionsSource(apiKey = ApiKeys.TXN_OFFSET_COMMIT)
+  def testTxnOffsetCommitForPartitionCreatedAgainIsPassedOnAsExisting(version: Short): Unit = {
+    val (fooId, _) = addShrunkTopicsToMetadataCache()
+    assertFalse(metadataCache.isPartitionRemoved("foo", 3))
+    def topics = List(txnOffsetCommitTopic("foo", fooId, txnOffsetCommitPartition(version, 3, 35L, 2, "after-the-recreation")))
+    val coordinatorResponse = txnOffsetCommitResponseData(
+      txnOffsetCommitResponseTopic(version, "foo", fooId, 3 -> Errors.NONE))
+
+    val (coordinatorRequests, response) = handleTxnOffsetCommit(version, txnOffsetCommitData(version, topics: _*),
+      coordinatorResponse)
+
+    assertEquals(util.List.of(txnOffsetCommitData(version, topics: _*)), coordinatorRequests)
+    assertEquals(coordinatorResponse, response)
+  }
+
+  @ParameterizedTest
+  @ApiKeyVersionsSource(apiKey = ApiKeys.TXN_OFFSET_COMMIT)
+  def testTxnOffsetCommitForExistingRemovedAndNeverAllocatedPartitions(version: Short): Unit = {
+    val (fooId, barId) = addShrunkTopicsToMetadataCache()
+    val requestData = txnOffsetCommitData(version,
+      txnOffsetCommitTopic("foo", fooId,
+        txnOffsetCommitPartition(version, 0, 10L, 1, "existing"),
+        txnOffsetCommitPartition(version, 6, 66L, 1, "never-allocated"),
+        txnOffsetCommitPartition(version, 4, 40L, 3, "removed"),
+        txnOffsetCommitPartition(version, 3, 35L, 2, "created-again")),
+      txnOffsetCommitTopic("bar", barId,
+        txnOffsetCommitPartition(version, 3, 33L),
+        txnOffsetCommitPartition(version, 2, 9L, 0, "removed"),
+        txnOffsetCommitPartition(version, 1, 5L, 1, "draining")))
+    val coordinatorResponse = txnOffsetCommitResponseData(
+      txnOffsetCommitResponseTopic(version, "foo", fooId, 0 -> Errors.NONE, 4 -> Errors.NONE, 3 -> Errors.NONE),
+      txnOffsetCommitResponseTopic(version, "bar", barId, 2 -> Errors.UNKNOWN_TOPIC_OR_PARTITION, 1 -> Errors.NONE))
+
+    val (coordinatorRequests, response) = handleTxnOffsetCommit(version, requestData, coordinatorResponse)
+
+    // The coordinator sees exactly the existing and the removed partitions, in the order of the request.
+    assertEquals(util.List.of(txnOffsetCommitData(version,
+      txnOffsetCommitTopic("foo", fooId,
+        txnOffsetCommitPartition(version, 0, 10L, 1, "existing"),
+        txnOffsetCommitPartition(version, 4, 40L, 3, "removed"),
+        txnOffsetCommitPartition(version, 3, 35L, 2, "created-again")),
+      txnOffsetCommitTopic("bar", barId,
+        txnOffsetCommitPartition(version, 2, 9L, 0, "removed"),
+        txnOffsetCommitPartition(version, 1, 5L, 1, "draining")))), coordinatorRequests)
+    // Each topic appears once. The partitions that the handler answers come first, then those of the coordinator.
+    assertEquals(txnOffsetCommitResponseData(
+      txnOffsetCommitResponseTopic(version, "foo", fooId,
+        6 -> Errors.UNKNOWN_TOPIC_OR_PARTITION, 0 -> Errors.NONE, 4 -> Errors.NONE, 3 -> Errors.NONE),
+      txnOffsetCommitResponseTopic(version, "bar", barId,
+        3 -> Errors.UNKNOWN_TOPIC_OR_PARTITION, 2 -> Errors.UNKNOWN_TOPIC_OR_PARTITION, 1 -> Errors.NONE)), response)
+  }
+
+  @ParameterizedTest
+  @ApiKeyVersionsSource(apiKey = ApiKeys.TXN_OFFSET_COMMIT)
+  def testTxnOffsetCommitForUnknownOrDeletedTopicIsNotPassedToCoordinator(version: Short): Unit = {
+    val (fooId, barId) = addShrunkTopicsToMetadataCache()
+    val zarId = Uuid.randomUuid()
+    // bar is deleted as a whole: what was recorded about its removed partition is gone with it.
+    MetadataCacheFixtures.updateCache(metadataCache, util.List.of[ApiMessage](new RemoveTopicRecord().setTopicId(barId)))
+    val requestData = txnOffsetCommitData(version,
+      txnOffsetCommitTopic("zar", zarId, txnOffsetCommitPartition(version, 0, 1L), txnOffsetCommitPartition(version, 4, 2L)),
+      txnOffsetCommitTopic("bar", barId, txnOffsetCommitPartition(version, 0, 3L), txnOffsetCommitPartition(version, 2, 4L)),
+      txnOffsetCommitTopic("foo", fooId, txnOffsetCommitPartition(version, 5, 50L)))
+    val coordinatorResponse = txnOffsetCommitResponseData(
+      txnOffsetCommitResponseTopic(version, "foo", fooId, 5 -> Errors.NONE))
+
+    val (coordinatorRequests, response) = handleTxnOffsetCommit(version, requestData, coordinatorResponse)
+
+    assertEquals(util.List.of(txnOffsetCommitData(version,
+      txnOffsetCommitTopic("foo", fooId, txnOffsetCommitPartition(version, 5, 50L)))), coordinatorRequests)
+    // As before: an unknown topic ID from version 6, an unknown topic name before.
+    val unknownTopic = if (version >= 6) Errors.UNKNOWN_TOPIC_ID else Errors.UNKNOWN_TOPIC_OR_PARTITION
+    assertEquals(txnOffsetCommitResponseData(
+      txnOffsetCommitResponseTopic(version, "zar", zarId, 0 -> unknownTopic, 4 -> unknownTopic),
+      txnOffsetCommitResponseTopic(version, "bar", barId, 0 -> unknownTopic, 2 -> unknownTopic),
+      txnOffsetCommitResponseTopic(version, "foo", fooId, 5 -> Errors.NONE)), response)
+  }
+
+  @ParameterizedTest
+  @ApiKeyVersionsSource(apiKey = ApiKeys.TXN_OFFSET_COMMIT)
+  def testTxnOffsetCommitForUnauthorizedTopicIsNotPassedToCoordinator(version: Short): Unit = {
+    val (fooId, barId) = addShrunkTopicsToMetadataCache()
+    // The existing, the removed and the never-allocated partition of the unauthorized topic get the same answer,
+    // which reveals nothing about the topic.
+    val requestData = txnOffsetCommitData(version,
+      txnOffsetCommitTopic("bar", barId,
+        txnOffsetCommitPartition(version, 1, 5L), txnOffsetCommitPartition(version, 2, 7L),
+        txnOffsetCommitPartition(version, 3, 9L)),
+      txnOffsetCommitTopic("foo", fooId, txnOffsetCommitPartition(version, 4, 40L)))
+    val coordinatorResponse = txnOffsetCommitResponseData(
+      txnOffsetCommitResponseTopic(version, "foo", fooId, 4 -> Errors.NONE))
+
+    val (coordinatorRequests, response) = handleTxnOffsetCommit(version, requestData, coordinatorResponse,
+      authorizer = Some(authorizerDenyingBar()))
+
+    assertEquals(util.List.of(txnOffsetCommitData(version,
+      txnOffsetCommitTopic("foo", fooId, txnOffsetCommitPartition(version, 4, 40L)))), coordinatorRequests)
+    assertEquals(txnOffsetCommitResponseData(
+      txnOffsetCommitResponseTopic(version, "bar", barId,
+        1 -> Errors.TOPIC_AUTHORIZATION_FAILED, 2 -> Errors.TOPIC_AUTHORIZATION_FAILED, 3 -> Errors.TOPIC_AUTHORIZATION_FAILED),
+      txnOffsetCommitResponseTopic(version, "foo", fooId, 4 -> Errors.NONE)), response)
+  }
+
+  @ParameterizedTest
+  @ApiKeyVersionsSource(apiKey = ApiKeys.TXN_OFFSET_COMMIT)
+  def testTxnOffsetCommitForOnlyNeverAllocatedPartitionsDoesNotCallCoordinator(version: Short): Unit = {
+    val (fooId, barId) = addShrunkTopicsToMetadataCache()
+    val requestData = txnOffsetCommitData(version,
+      txnOffsetCommitTopic("foo", fooId, txnOffsetCommitPartition(version, 6, 1L), txnOffsetCommitPartition(version, 7, 2L)),
+      txnOffsetCommitTopic("bar", barId, txnOffsetCommitPartition(version, 3, 3L)))
+
+    val (coordinatorRequests, response) = handleTxnOffsetCommit(version, requestData, txnOffsetCommitResponseData())
+
+    assertTrue(coordinatorRequests.isEmpty)
+    verify(groupCoordinator, never()).commitTransactionalOffsets(any(), any(), any())
+    assertEquals(txnOffsetCommitResponseData(
+      txnOffsetCommitResponseTopic(version, "foo", fooId,
+        6 -> Errors.UNKNOWN_TOPIC_OR_PARTITION, 7 -> Errors.UNKNOWN_TOPIC_OR_PARTITION),
+      txnOffsetCommitResponseTopic(version, "bar", barId, 3 -> Errors.UNKNOWN_TOPIC_OR_PARTITION)), response)
+  }
+
+  // ---- OffsetDelete ----
+
+  private def offsetDeleteTopic(name: String, partitions: Int*): OffsetDeleteRequestTopic =
+    new OffsetDeleteRequestTopic().setName(name)
+      .setPartitions(partitions.map(partition => new OffsetDeleteRequestPartition().setPartitionIndex(partition)).asJava)
+
+  private def offsetDeleteData(topics: OffsetDeleteRequestTopic*): OffsetDeleteRequestData =
+    new OffsetDeleteRequestData().setGroupId("group").setTopics(new OffsetDeleteRequestTopicCollection(topics.asJava.iterator))
+
+  private def offsetDeleteResponseTopic(name: String, partitions: (Int, Errors)*): OffsetDeleteResponseTopic = {
+    new OffsetDeleteResponseTopic().setName(name)
+      .setPartitions(new OffsetDeleteResponsePartitionCollection(partitions.map { case (partition, error) =>
+        new OffsetDeleteResponsePartition().setPartitionIndex(partition).setErrorCode(error.code)
+      }.asJava.iterator))
+  }
+
+  private def offsetDeleteResponseData(topics: OffsetDeleteResponseTopic*): OffsetDeleteResponseData =
+    new OffsetDeleteResponseData().setTopics(new OffsetDeleteResponseTopicCollection(topics.asJava.iterator))
+
+  /**
+   * Handles an OffsetDelete request with a group coordinator that answers with `coordinatorResponse`. Returns the
+   * requests that the coordinator received and the response that the client receives.
+   */
+  private def handleOffsetDelete(
+    version: Short,
+    requestData: OffsetDeleteRequestData,
+    coordinatorResponse: OffsetDeleteResponseData,
+    authorizer: Option[Authorizer] = None
+  ): (util.List[OffsetDeleteRequestData], OffsetDeleteResponseData) = {
+    val request = buildRequest(new OffsetDeleteRequest.Builder(requestData).build(version))
+    val coordinatorRequests: ArgumentCaptor[OffsetDeleteRequestData] = ArgumentCaptor.forClass(classOf[OffsetDeleteRequestData])
+    when(groupCoordinator.deleteOffsets(ArgumentMatchers.eq(request.context), coordinatorRequests.capture(), any()))
+      .thenReturn(CompletableFuture.completedFuture(coordinatorResponse))
+    kafkaApis = createKafkaApis(authorizer = authorizer)
+    kafkaApis.handle(request, RequestLocal.noCaching)
+    (coordinatorRequests.getAllValues, verifyNoThrottling[OffsetDeleteResponse](request).data)
+  }
+
+  @ParameterizedTest
+  @ApiKeyVersionsSource(apiKey = ApiKeys.OFFSET_DELETE)
+  def testOffsetDeleteForActiveAndDrainingPartitionsIsPassedToCoordinator(version: Short): Unit = {
+    addShrunkTopicsToMetadataCache()
+    // A draining partition is retained until it is removed.
+    def topics = List(offsetDeleteTopic("foo", 0, 2), offsetDeleteTopic("bar", 1))
+    def coordinatorResponse = offsetDeleteResponseData(
+      offsetDeleteResponseTopic("foo", 0 -> Errors.NONE, 2 -> Errors.NONE),
+      offsetDeleteResponseTopic("bar", 1 -> Errors.NONE))
+
+    val (coordinatorRequests, response) = handleOffsetDelete(version, offsetDeleteData(topics: _*), coordinatorResponse)
+
+    assertEquals(util.List.of(offsetDeleteData(topics: _*)), coordinatorRequests)
+    assertEquals(coordinatorResponse, response)
+  }
+
+  @ParameterizedTest
+  @ApiKeyVersionsSource(apiKey = ApiKeys.OFFSET_DELETE)
+  def testOffsetDeleteForRemovedPartitionsIsPassedToCoordinator(version: Short): Unit = {
+    addShrunkTopicsToMetadataCache()
+    // The offsets that a group keeps for a removed partition can be deleted like any others.
+    def topics = List(offsetDeleteTopic("foo", 4, 5), offsetDeleteTopic("bar", 2))
+    // The coordinator decides, for example that the group is still subscribed to bar.
+    def coordinatorResponse = offsetDeleteResponseData(
+      offsetDeleteResponseTopic("foo", 4 -> Errors.NONE, 5 -> Errors.NONE),
+      offsetDeleteResponseTopic("bar", 2 -> Errors.GROUP_SUBSCRIBED_TO_TOPIC))
+
+    val (coordinatorRequests, response) = handleOffsetDelete(version, offsetDeleteData(topics: _*), coordinatorResponse)
+
+    assertEquals(util.List.of(offsetDeleteData(topics: _*)), coordinatorRequests)
+    assertEquals("group", coordinatorRequests.get(0).groupId)
+    // The answer of the coordinator for each partition is the answer to the client.
+    assertEquals(coordinatorResponse, response)
+  }
+
+  @ParameterizedTest
+  @ApiKeyVersionsSource(apiKey = ApiKeys.OFFSET_DELETE)
+  def testOffsetDeleteForNeverAllocatedPartitionsIsAnsweredByTheHandler(version: Short): Unit = {
+    addShrunkTopicsToMetadataCache()
+    // foo never had the IDs 6, 100 and -1, and bar never had the ID 3: they lie beyond every existing and every
+    // removed ID.
+    val requestData = offsetDeleteData(offsetDeleteTopic("foo", 6, 100, -1, 0), offsetDeleteTopic("bar", 3))
+
+    val (coordinatorRequests, response) = handleOffsetDelete(version, requestData,
+      offsetDeleteResponseData(offsetDeleteResponseTopic("foo", 0 -> Errors.NONE)))
+
+    assertEquals(util.List.of(offsetDeleteData(offsetDeleteTopic("foo", 0))), coordinatorRequests)
+    assertEquals(offsetDeleteResponseData(
+      offsetDeleteResponseTopic("foo",
+        6 -> Errors.UNKNOWN_TOPIC_OR_PARTITION,
+        100 -> Errors.UNKNOWN_TOPIC_OR_PARTITION,
+        -1 -> Errors.UNKNOWN_TOPIC_OR_PARTITION,
+        0 -> Errors.NONE),
+      offsetDeleteResponseTopic("bar", 3 -> Errors.UNKNOWN_TOPIC_OR_PARTITION)), response)
+  }
+
+  @ParameterizedTest
+  @ApiKeyVersionsSource(apiKey = ApiKeys.OFFSET_DELETE)
+  def testOffsetDeleteForPartitionCreatedAgainIsPassedOnAsExisting(version: Short): Unit = {
+    addShrunkTopicsToMetadataCache()
+    assertFalse(metadataCache.isPartitionRemoved("foo", 3))
+    def coordinatorResponse = offsetDeleteResponseData(offsetDeleteResponseTopic("foo", 3 -> Errors.NONE))
+
+    val (coordinatorRequests, response) = handleOffsetDelete(version, offsetDeleteData(offsetDeleteTopic("foo", 3)),
+      coordinatorResponse)
+
+    assertEquals(util.List.of(offsetDeleteData(offsetDeleteTopic("foo", 3))), coordinatorRequests)
+    assertEquals(coordinatorResponse, response)
+  }
+
+  @ParameterizedTest
+  @ApiKeyVersionsSource(apiKey = ApiKeys.OFFSET_DELETE)
+  def testOffsetDeleteForExistingRemovedAndNeverAllocatedPartitions(version: Short): Unit = {
+    addShrunkTopicsToMetadataCache()
+    // foo: 0 exists, 6 was never allocated, 4 is removed, 3 was created again.
+    // bar: 3 was never allocated, 2 is removed, 1 is draining.
+    val requestData = offsetDeleteData(offsetDeleteTopic("foo", 0, 6, 4, 3), offsetDeleteTopic("bar", 3, 2, 1))
+
+    val (coordinatorRequests, response) = handleOffsetDelete(version, requestData, offsetDeleteResponseData(
+      offsetDeleteResponseTopic("foo", 0 -> Errors.NONE, 4 -> Errors.NONE, 3 -> Errors.NONE),
+      offsetDeleteResponseTopic("bar", 2 -> Errors.GROUP_SUBSCRIBED_TO_TOPIC, 1 -> Errors.NONE)))
+
+    // The coordinator sees exactly the existing and the removed partitions, in the order of the request.
+    assertEquals(util.List.of(offsetDeleteData(offsetDeleteTopic("foo", 0, 4, 3), offsetDeleteTopic("bar", 2, 1))),
+      coordinatorRequests)
+    // Each topic appears once. The partitions that the handler answers come first, then those of the coordinator.
+    assertEquals(offsetDeleteResponseData(
+      offsetDeleteResponseTopic("foo",
+        6 -> Errors.UNKNOWN_TOPIC_OR_PARTITION, 0 -> Errors.NONE, 4 -> Errors.NONE, 3 -> Errors.NONE),
+      offsetDeleteResponseTopic("bar",
+        3 -> Errors.UNKNOWN_TOPIC_OR_PARTITION, 2 -> Errors.GROUP_SUBSCRIBED_TO_TOPIC, 1 -> Errors.NONE)), response)
+  }
+
+  @ParameterizedTest
+  @ApiKeyVersionsSource(apiKey = ApiKeys.OFFSET_DELETE)
+  def testOffsetDeleteForUnknownOrDeletedTopicIsNotPassedToCoordinator(version: Short): Unit = {
+    val (_, barId) = addShrunkTopicsToMetadataCache()
+    // bar is deleted as a whole: what was recorded about its removed partition is gone with it.
+    MetadataCacheFixtures.updateCache(metadataCache, util.List.of[ApiMessage](new RemoveTopicRecord().setTopicId(barId)))
+    val requestData = offsetDeleteData(offsetDeleteTopic("zar", 0, 4), offsetDeleteTopic("bar", 0, 2), offsetDeleteTopic("foo", 5))
+
+    val (coordinatorRequests, response) = handleOffsetDelete(version, requestData,
+      offsetDeleteResponseData(offsetDeleteResponseTopic("foo", 5 -> Errors.NONE)))
+
+    assertEquals(util.List.of(offsetDeleteData(offsetDeleteTopic("foo", 5))), coordinatorRequests)
+    assertEquals(offsetDeleteResponseData(
+      offsetDeleteResponseTopic("zar", 0 -> Errors.UNKNOWN_TOPIC_OR_PARTITION, 4 -> Errors.UNKNOWN_TOPIC_OR_PARTITION),
+      offsetDeleteResponseTopic("bar", 0 -> Errors.UNKNOWN_TOPIC_OR_PARTITION, 2 -> Errors.UNKNOWN_TOPIC_OR_PARTITION),
+      offsetDeleteResponseTopic("foo", 5 -> Errors.NONE)), response)
+  }
+
+  @ParameterizedTest
+  @ApiKeyVersionsSource(apiKey = ApiKeys.OFFSET_DELETE)
+  def testOffsetDeleteForUnauthorizedTopicIsNotPassedToCoordinator(version: Short): Unit = {
+    addShrunkTopicsToMetadataCache()
+    // The existing, the removed and the never-allocated partition of the unauthorized topic get the same answer,
+    // which reveals nothing about the topic.
+    val requestData = offsetDeleteData(offsetDeleteTopic("bar", 1, 2, 3), offsetDeleteTopic("foo", 4))
+
+    val (coordinatorRequests, response) = handleOffsetDelete(version, requestData,
+      offsetDeleteResponseData(offsetDeleteResponseTopic("foo", 4 -> Errors.NONE)),
+      authorizer = Some(authorizerDenyingBar()))
+
+    assertEquals(util.List.of(offsetDeleteData(offsetDeleteTopic("foo", 4))), coordinatorRequests)
+    assertEquals(offsetDeleteResponseData(
+      offsetDeleteResponseTopic("bar",
+        1 -> Errors.TOPIC_AUTHORIZATION_FAILED, 2 -> Errors.TOPIC_AUTHORIZATION_FAILED, 3 -> Errors.TOPIC_AUTHORIZATION_FAILED),
+      offsetDeleteResponseTopic("foo", 4 -> Errors.NONE)), response)
+  }
+
+  @ParameterizedTest
+  @ApiKeyVersionsSource(apiKey = ApiKeys.OFFSET_DELETE)
+  def testOffsetDeleteForOnlyNeverAllocatedPartitionsPassesNoPartitionToCoordinator(version: Short): Unit = {
+    addShrunkTopicsToMetadataCache()
+    val requestData = offsetDeleteData(offsetDeleteTopic("foo", 6, 7), offsetDeleteTopic("bar", 3))
+
+    val (coordinatorRequests, response) = handleOffsetDelete(version, requestData, offsetDeleteResponseData())
+
+    // Unlike the two commit handlers, this handler calls the group coordinator even if no partition is left
+    // after the validation, as it did before: the coordinator still answers for the group.
+    assertEquals(util.List.of(offsetDeleteData()), coordinatorRequests)
+    assertEquals(offsetDeleteResponseData(
+      offsetDeleteResponseTopic("foo", 6 -> Errors.UNKNOWN_TOPIC_OR_PARTITION, 7 -> Errors.UNKNOWN_TOPIC_OR_PARTITION),
+      offsetDeleteResponseTopic("bar", 3 -> Errors.UNKNOWN_TOPIC_OR_PARTITION)), response)
   }
 
   private def testListOffsetFailedGetLeaderReplica(error: Errors): Unit = {

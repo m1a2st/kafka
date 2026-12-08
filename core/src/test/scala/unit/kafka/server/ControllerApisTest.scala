@@ -434,11 +434,60 @@ class ControllerApisTest {
 
   @Test
   def testUnauthorizedHandleConfirmPartitionDrain(): Unit = {
-    assertThrows(classOf[ClusterAuthorizationException], () => {
+    val exception = assertThrows(classOf[ClusterAuthorizationException], () => {
       controllerApis = createControllerApis(Some(createDenyAllAuthorizer()), new MockController.Builder().build())
       controllerApis.handleConfirmPartitionDrain(buildRequest(new ConfirmPartitionDrainRequest.Builder(
         new ConfirmPartitionDrainRequestData()).build(0)))
     })
+    assertTrue(exception.getMessage.contains("needs CLUSTER_ACTION permission"), exception.getMessage)
+  }
+
+  @Test
+  def testUnauthorizedConfirmPartitionDrainDoesNotReachTheController(): Unit = {
+    val controller = mock(classOf[Controller])
+    controllerApis = createControllerApis(Some(createDenyAllAuthorizer()), controller)
+    val requestData = new ConfirmPartitionDrainRequestData().setBrokerId(3).setBrokerEpoch(77L)
+    requestData.topics().add(new ConfirmPartitionDrainRequestData.TopicData().setTopicId(Uuid.randomUuid()).setPartitions(
+      util.List.of(new ConfirmPartitionDrainRequestData.PartitionData().setPartitionIndex(4))))
+    val request = buildRequest(new ConfirmPartitionDrainRequest.Builder(requestData).build(0))
+
+    // Through handle(), the authorization failure becomes the top level error of the response.
+    controllerApis.handle(request, RequestLocal.noCaching)
+
+    val capturedResponse: ArgumentCaptor[AbstractResponse] = ArgumentCaptor.forClass(classOf[AbstractResponse])
+    verify(requestChannel).sendResponse(ArgumentMatchers.eq(request), capturedResponse.capture())
+    val response = capturedResponse.getValue.asInstanceOf[ConfirmPartitionDrainResponse]
+    assertEquals(Errors.CLUSTER_AUTHORIZATION_FAILED.code(), response.data.errorCode())
+    assertTrue(response.data.topics().isEmpty)
+    verify(controller, never()).confirmPartitionDrain(any(), any())
+  }
+
+  @Test
+  def testConfirmPartitionDrainIsAuthorizedByClusterAction(): Unit = {
+    val authorizer = mock(classOf[Authorizer])
+    val clusterAction = new Action(AclOperation.CLUSTER_ACTION,
+      new ResourcePattern(ResourceType.CLUSTER, Resource.CLUSTER_NAME, PatternType.LITERAL), 1, true, true)
+    // Only CLUSTER_ACTION on the cluster is allowed: any other check, such as one on a topic, is denied.
+    when(authorizer.authorize(any[RequestContext], any[util.List[Action]])).thenAnswer { invocation =>
+      val actions = invocation.getArgument[util.List[Action]](1).asScala
+      new util.ArrayList[AuthorizationResult](actions.map { action =>
+        if (action == clusterAction) AuthorizationResult.ALLOWED else AuthorizationResult.DENIED
+      }.asJava)
+    }
+    val controller = mock(classOf[Controller])
+    when(controller.confirmPartitionDrain(any(), any()))
+      .thenReturn(CompletableFuture.completedFuture(new ConfirmPartitionDrainResponseData()))
+    controllerApis = createControllerApis(Some(Plugin.wrapInstance(authorizer, null, "authorizer.class.name")), controller)
+
+    val requestData = new ConfirmPartitionDrainRequestData().setBrokerId(3).setBrokerEpoch(77L)
+    requestData.topics().add(new ConfirmPartitionDrainRequestData.TopicData().setTopicId(Uuid.randomUuid()).setPartitions(
+      util.List.of(new ConfirmPartitionDrainRequestData.PartitionData().setPartitionIndex(4))))
+    val response = handleRequest[ConfirmPartitionDrainResponse](
+      new ConfirmPartitionDrainRequest.Builder(requestData).build(0), controllerApis)
+
+    assertEquals(Errors.NONE.code(), response.data.errorCode())
+    verify(controller).confirmPartitionDrain(any(), ArgumentMatchers.eq(requestData))
+    verify(authorizer).authorize(any[RequestContext], ArgumentMatchers.eq(singletonList(clusterAction)))
   }
 
   @Test
@@ -471,6 +520,73 @@ class ControllerApisTest {
   }
 
   @Test
+  def testConfirmPartitionDrainPassesConfirmationsAndFinalOffsetsToTheController(): Unit = {
+    val fencedTopicId = Uuid.randomUuid()
+    val sealedTopicId = Uuid.randomUuid()
+    val requestData = new ConfirmPartitionDrainRequestData().setBrokerId(3).setBrokerEpoch(77L)
+    // A confirmation that a fenced partition is safe to remove carries no log end offset.
+    requestData.topics().add(new ConfirmPartitionDrainRequestData.TopicData().setTopicId(fencedTopicId).setPartitions(
+      util.List.of(new ConfirmPartitionDrainRequestData.PartitionData().setPartitionIndex(2).setLeaderEpoch(1)
+        .setPartitionEpoch(3).setMetadataOffset(500L))))
+    // The leader of a sealed partition reports where its log ends, which may be offset 0.
+    requestData.topics().add(new ConfirmPartitionDrainRequestData.TopicData().setTopicId(sealedTopicId).setPartitions(
+      util.List.of(
+        new ConfirmPartitionDrainRequestData.PartitionData().setPartitionIndex(7).setLeaderEpoch(5)
+          .setPartitionEpoch(9).setMetadataOffset(1000L).setLogEndOffset(123456789012L),
+        new ConfirmPartitionDrainRequestData.PartitionData().setPartitionIndex(8).setLeaderEpoch(6)
+          .setPartitionEpoch(10).setMetadataOffset(1001L).setLogEndOffset(0L))))
+
+    val reply = new ConfirmPartitionDrainResponseData()
+    reply.topics().add(new ConfirmPartitionDrainResponseData.TopicData().setTopicId(fencedTopicId).setPartitions(
+      util.List.of(new ConfirmPartitionDrainResponseData.PartitionData().setPartitionIndex(2))))
+    reply.topics().add(new ConfirmPartitionDrainResponseData.TopicData().setTopicId(sealedTopicId).setPartitions(
+      util.List.of(
+        new ConfirmPartitionDrainResponseData.PartitionData().setPartitionIndex(7),
+        new ConfirmPartitionDrainResponseData.PartitionData().setPartitionIndex(8)
+          .setErrorCode(Errors.INVALID_REQUEST.code()))))
+    val controller = mock(classOf[Controller])
+    val contextCaptor: ArgumentCaptor[ControllerRequestContext] = ArgumentCaptor.forClass(classOf[ControllerRequestContext])
+    val requestCaptor: ArgumentCaptor[ConfirmPartitionDrainRequestData] =
+      ArgumentCaptor.forClass(classOf[ConfirmPartitionDrainRequestData])
+    when(controller.confirmPartitionDrain(contextCaptor.capture(), requestCaptor.capture()))
+      .thenReturn(CompletableFuture.completedFuture(reply))
+    controllerApis = createControllerApis(None, controller)
+
+    val response = handleRequest[ConfirmPartitionDrainResponse](
+      new ConfirmPartitionDrainRequest.Builder(requestData).build(0), controllerApis)
+
+    val received = requestCaptor.getValue
+    assertEquals(requestData, received)
+    assertEquals(3, received.brokerId())
+    assertEquals(77L, received.brokerEpoch())
+    assertEquals(-1L, received.topics().get(0).partitions().get(0).logEndOffset())
+    assertEquals(123456789012L, received.topics().get(1).partitions().get(0).logEndOffset())
+    assertEquals(0L, received.topics().get(1).partitions().get(1).logEndOffset())
+    assertEquals(KafkaPrincipal.ANONYMOUS, contextCaptor.getValue.principal())
+    assertEquals(ApiKeys.CONFIRM_PARTITION_DRAIN.id, contextCaptor.getValue.requestHeader().requestApiKey())
+
+    assertEquals(Errors.NONE.code(), response.data.errorCode())
+    assertEquals(0, response.throttleTimeMs())
+    assertEquals(reply.topics(), response.data.topics())
+    assertEquals(util.Map.of[Errors, Integer](Errors.NONE, 3, Errors.INVALID_REQUEST, 1), response.errorCounts())
+  }
+
+  @Test
+  def testEmptyConfirmPartitionDrainIsPassedToTheController(): Unit = {
+    val requestData = new ConfirmPartitionDrainRequestData().setBrokerId(3).setBrokerEpoch(77L)
+    val controller = mock(classOf[Controller])
+    when(controller.confirmPartitionDrain(any(), ArgumentMatchers.eq(requestData)))
+      .thenReturn(CompletableFuture.completedFuture(new ConfirmPartitionDrainResponseData()))
+    controllerApis = createControllerApis(None, controller)
+
+    val response = handleRequest[ConfirmPartitionDrainResponse](
+      new ConfirmPartitionDrainRequest.Builder(requestData).build(0), controllerApis)
+
+    assertEquals(Errors.NONE.code(), response.data.errorCode())
+    assertTrue(response.data.topics().isEmpty)
+  }
+
+  @Test
   def testConfirmPartitionDrainFailureIsReportedForTheWholeRequest(): Unit = {
     val controller = mock(classOf[Controller])
     val failure = new CompletableFuture[ConfirmPartitionDrainResponseData]()
@@ -489,6 +605,20 @@ class ControllerApisTest {
     val response = capturedResponse.getValue.asInstanceOf[ConfirmPartitionDrainResponse]
     assertEquals(Errors.STALE_BROKER_EPOCH.code(), response.data.errorCode())
     assertTrue(response.data.topics().isEmpty)
+  }
+
+  @Test
+  def testConfirmPartitionDrainNotControllerIsReportedForTheWholeRequest(): Unit = {
+    val controller = mock(classOf[Controller])
+    when(controller.confirmPartitionDrain(any(), any())).thenReturn(
+      CompletableFuture.failedFuture[ConfirmPartitionDrainResponseData](new NotControllerException("Controller has moved")))
+    controllerApis = createControllerApis(None, controller)
+
+    val response = handleRequest[ConfirmPartitionDrainResponse](
+      new ConfirmPartitionDrainRequest.Builder(new ConfirmPartitionDrainRequestData().setBrokerId(3)).build(0),
+      controllerApis)
+
+    assertEquals(Errors.NOT_CONTROLLER.code(), response.data.errorCode())
   }
 
   @Test
@@ -1229,11 +1359,11 @@ class ControllerApisTest {
   }
 
   @Test
-  def testReviewDeletePartitionsEnforcesExhaustedRealMutationQuota(): Unit = {
+  def testDeletePartitionsEnforcesExhaustedMutationQuota(): Unit = {
     val quotaMetrics = new org.apache.kafka.common.metrics.Metrics(time)
     val actualQuotaManager = new ControllerMutationQuotaManager(
       new org.apache.kafka.server.config.ClientQuotaManagerConfig(10, 1),
-      quotaMetrics, time, "deletion-review-", Optional.empty())
+      quotaMetrics, time, "delete-partitions-", Optional.empty())
     try {
       actualQuotaManager.updateQuota(
         Optional.of(new ClientQuotaManager.UserEntity(KafkaPrincipal.ANONYMOUS.getName)),
@@ -1519,8 +1649,60 @@ class ControllerApisTest {
     assertTrue(exception.getMessage.contains("needs ALTER permission"))
   }
 
-  @Test
-  def testDeletePartitionsRequest(): Unit = {
+  private def deletePartitionsTopic(name: String, count: Int, allowCompacted: Boolean = false): DeletePartitionsTopic =
+    new DeletePartitionsTopic().setName(name).setCount(count).setAllowCompacted(allowCompacted)
+
+  private def deletePartitionsRequest(validateOnly: Boolean, topics: DeletePartitionsTopic*): DeletePartitionsRequest = {
+    val data = new DeletePartitionsRequestData().setTimeoutMs(30000).setValidateOnly(validateOnly)
+    topics.foreach(topic => data.topics().add(topic))
+    new DeletePartitionsRequest.Builder(data).build(0.toShort)
+  }
+
+  private def deletePartitionsErrors(results: util.List[DeletePartitionsTopicResult]): Map[String, Errors] =
+    results.asScala.map(result => result.name -> Errors.forCode(result.errorCode)).toMap
+
+  /**
+   * A controller that accepts every topic it is given.
+   */
+  private def controllerAcceptingDeletePartitions(): Controller = {
+    val controller = mock(classOf[Controller])
+    when(controller.deletePartitions(any(), any(), anyBoolean())).thenAnswer { invocation =>
+      val results = new util.ArrayList[DeletePartitionsTopicResult]()
+      invocation.getArgument[util.List[DeletePartitionsTopic]](1).forEach { topic =>
+        results.add(new DeletePartitionsTopicResult().setName(topic.name))
+      }
+      CompletableFuture.completedFuture[util.List[DeletePartitionsTopicResult]](results)
+    }
+    controller
+  }
+
+  /**
+   * An authorizer that allows exactly the given operations on the given topics. Every action that it is asked
+   * about is added to `requested`.
+   */
+  private def topicAuthorizer(
+    allowed: Set[(AclOperation, String)],
+    requested: util.List[Action] = new util.ArrayList[Action]()
+  ): Plugin[Authorizer] = {
+    val authorizer = mock(classOf[Authorizer])
+    when(authorizer.authorize(any[RequestContext], any[util.List[Action]])).thenAnswer { invocation =>
+      val actions = invocation.getArgument[util.List[Action]](1)
+      requested.addAll(actions)
+      new util.ArrayList[AuthorizationResult](actions.asScala.map { action =>
+        val pattern = action.resourcePattern
+        if (pattern.resourceType == ResourceType.TOPIC && pattern.patternType == PatternType.LITERAL &&
+            allowed.contains((action.operation, pattern.name)))
+          AuthorizationResult.ALLOWED
+        else
+          AuthorizationResult.DENIED
+      }.asJava)
+    }
+    Plugin.wrapInstance(authorizer, null, "authorizer.class.name")
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = Array(true, false))
+  def testDeletePartitionsRequest(validateOnly: Boolean): Unit = {
     val controller = mock(classOf[Controller])
     controllerApis = createControllerApis(None, controller)
     val request = new DeletePartitionsRequestData()
@@ -1528,14 +1710,15 @@ class ControllerApisTest {
     request.topics().add(new DeletePartitionsTopic().setName("bar").setCount(3))
     request.topics().add(new DeletePartitionsTopic().setName("bar").setCount(3))
     request.topics().add(new DeletePartitionsTopic().setName("baz").setCount(1))
-    request.setValidateOnly(false)
+    request.setValidateOnly(validateOnly)
 
+    // Check if the controller is called correctly with the 'validateOnly' field set appropriately.
     when(controller.deletePartitions(
       any(),
       ArgumentMatchers.eq(
         Collections.singletonList(
           new DeletePartitionsTopic().setName("foo").setCount(2))),
-      ArgumentMatchers.eq(false))).thenReturn(CompletableFuture
+      ArgumentMatchers.eq(validateOnly))).thenReturn(CompletableFuture
       .completedFuture(Collections.singletonList(
         new DeletePartitionsTopicResult().setName("foo").
           setErrorCode(NONE.code()).
@@ -1553,6 +1736,429 @@ class ControllerApisTest {
         setErrorMessage(null)),
       controllerApis.deletePartitions(ANONYMOUS_CONTEXT, request,
         _ => util.Set.of("foo", "bar")).get().asScala.toSet)
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = Array(true, false))
+  def testDeletePartitionsAuthorizedByTopicDelete(validateOnly: Boolean): Unit = {
+    val controller = controllerAcceptingDeletePartitions()
+    val requested = new util.ArrayList[Action]()
+    controllerApis = createControllerApis(
+      Some(topicAuthorizer(Set((AclOperation.DELETE, "foo")), requested)), controller)
+
+    val response = handleRequest[DeletePartitionsResponse](deletePartitionsRequest(validateOnly,
+      deletePartitionsTopic("foo", 2), deletePartitionsTopic("bar", 3)), controllerApis)
+
+    assertEquals(Map("foo" -> NONE, "bar" -> TOPIC_AUTHORIZATION_FAILED), deletePartitionsErrors(response.data.results))
+    // Deleting partitions deletes data: DELETE is the only operation that is checked, for both topics.
+    assertEquals(Set(AclOperation.DELETE), requested.asScala.map(_.operation).toSet)
+    assertEquals(Set(ResourceType.TOPIC), requested.asScala.map(_.resourcePattern.resourceType).toSet)
+    assertEquals(Set("foo", "bar"), requested.asScala.map(_.resourcePattern.name).toSet)
+    verify(controller).deletePartitions(any(),
+      ArgumentMatchers.eq(singletonList(deletePartitionsTopic("foo", 2))), ArgumentMatchers.eq(validateOnly))
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = Array(true, false))
+  def testDeletePartitionsNotAuthorizedByAnyOtherTopicOperation(validateOnly: Boolean): Unit = {
+    val controller = controllerAcceptingDeletePartitions()
+    // The principal may do everything with the topic except delete it: ALTER, which is what adding partitions
+    // needs, is neither required nor sufficient.
+    val everythingButDelete: Set[(AclOperation, String)] =
+      AclOperation.values.filter(_ != AclOperation.DELETE).map(operation => (operation, "foo")).toSet
+    assertTrue(everythingButDelete.contains((AclOperation.ALTER, "foo")))
+    controllerApis = createControllerApis(Some(topicAuthorizer(everythingButDelete)), controller)
+
+    val response = handleRequest[DeletePartitionsResponse](deletePartitionsRequest(validateOnly,
+      deletePartitionsTopic("foo", 2)), controllerApis)
+
+    assertEquals(Map("foo" -> TOPIC_AUTHORIZATION_FAILED), deletePartitionsErrors(response.data.results))
+    assertNull(response.data.results.get(0).errorMessage)
+    verify(controller, never()).deletePartitions(any(), any(), anyBoolean())
+  }
+
+  @Test
+  def testCreatePartitionsNotAuthorizedByTopicDelete(): Unit = {
+    // A principal that may start a drain cannot reopen it: reopening goes through CreatePartitions, which
+    // needs ALTER as before.
+    val controller = mock(classOf[Controller])
+    when(controller.createPartitions(any(), any(), anyBoolean())).thenReturn(
+      CompletableFuture.completedFuture[util.List[CreatePartitionsTopicResult]](util.List.of()))
+    val requested = new util.ArrayList[Action]()
+    controllerApis = createControllerApis(
+      Some(topicAuthorizer(Set((AclOperation.DELETE, "foo")), requested)), controller)
+    val requestData = new CreatePartitionsRequestData()
+    requestData.topics().add(new CreatePartitionsTopic().setName("foo").setAssignments(null).setCount(5))
+
+    val response = handleRequest[CreatePartitionsResponse](
+      new CreatePartitionsRequest.Builder(requestData).build(), controllerApis)
+
+    assertEquals(List(TOPIC_AUTHORIZATION_FAILED),
+      response.data.results.asScala.map(result => Errors.forCode(result.errorCode)).toList)
+    assertEquals(Set(AclOperation.ALTER), requested.asScala.map(_.operation).toSet)
+    // The topic is not among those that the controller is asked to change.
+    verify(controller).createPartitions(any(), ArgumentMatchers.eq(util.List.of[CreatePartitionsTopic]()), anyBoolean())
+  }
+
+  @Test
+  def testDeleteAndAlterPermissionsAuthorizeDeletingAndReopening(): Unit = {
+    val controller = controllerAcceptingDeletePartitions()
+    when(controller.createPartitions(any(), any(), anyBoolean())).thenReturn(CompletableFuture.completedFuture(
+      singletonList(new CreatePartitionsTopicResult().setName("foo"))))
+    controllerApis = createControllerApis(
+      Some(topicAuthorizer(Set((AclOperation.DELETE, "foo"), (AclOperation.ALTER, "foo")))), controller)
+
+    val deleteResponse = handleRequest[DeletePartitionsResponse](deletePartitionsRequest(validateOnly = false,
+      deletePartitionsTopic("foo", 2)), controllerApis)
+    assertEquals(Map("foo" -> NONE), deletePartitionsErrors(deleteResponse.data.results))
+
+    val createData = new CreatePartitionsRequestData()
+    createData.topics().add(new CreatePartitionsTopic().setName("foo").setAssignments(null).setCount(5))
+    val createResponse = handleRequest[CreatePartitionsResponse](
+      new CreatePartitionsRequest.Builder(createData).build(), controllerApis)
+    assertEquals(List(NONE), createResponse.data.results.asScala.map(result => Errors.forCode(result.errorCode)).toList)
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = Array(true, false))
+  def testDeletePartitionsMixedAuthorizedUnauthorizedAndDuplicateTopics(validateOnly: Boolean): Unit = {
+    val controller = controllerAcceptingDeletePartitions()
+    // The principal may delete "foo", "dup" and "qux", but "dup" is named twice.
+    controllerApis = createControllerApis(Some(topicAuthorizer(Set(
+      (AclOperation.DELETE, "foo"), (AclOperation.DELETE, "dup"), (AclOperation.DELETE, "qux")))), controller)
+
+    val response = handleRequest[DeletePartitionsResponse](deletePartitionsRequest(validateOnly,
+      deletePartitionsTopic("foo", 2),
+      deletePartitionsTopic("dup", 3),
+      deletePartitionsTopic("bar", 1),
+      deletePartitionsTopic("dup", 4),
+      deletePartitionsTopic("qux", 7, allowCompacted = true)), controllerApis)
+
+    assertEquals(4, response.data.results.size, "A topic that is named twice is answered once")
+    assertEquals(Map(
+      "foo" -> NONE,
+      "dup" -> INVALID_REQUEST,
+      "bar" -> TOPIC_AUTHORIZATION_FAILED,
+      "qux" -> NONE), deletePartitionsErrors(response.data.results))
+    assertEquals("Duplicate topic name.", response.data.results.asScala.find(_.name == "dup").get.errorMessage)
+
+    val topics: ArgumentCaptor[util.List[DeletePartitionsTopic]] = ArgumentCaptor.forClass(classOf[util.List[DeletePartitionsTopic]])
+    verify(controller).deletePartitions(any(), topics.capture(), ArgumentMatchers.eq(validateOnly))
+    assertEquals(Set(deletePartitionsTopic("foo", 2), deletePartitionsTopic("qux", 7, allowCompacted = true)),
+      topics.getValue.asScala.toSet)
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = Array(true, false))
+  def testDeletePartitionsDuplicateOfUnauthorizedTopicIsReportedAsDuplicate(validateOnly: Boolean): Unit = {
+    val controller = controllerAcceptingDeletePartitions()
+    val requested = new util.ArrayList[Action]()
+    controllerApis = createControllerApis(Some(topicAuthorizer(Set.empty, requested)), controller)
+
+    val response = handleRequest[DeletePartitionsResponse](deletePartitionsRequest(validateOnly,
+      deletePartitionsTopic("secret", 2), deletePartitionsTopic("secret", 2)), controllerApis)
+
+    // The duplicate is rejected before authorization, which the topic is then not submitted to.
+    assertEquals(Map("secret" -> INVALID_REQUEST), deletePartitionsErrors(response.data.results))
+    assertFalse(requested.asScala.exists(_.resourcePattern.name == "secret"))
+    verify(controller, never()).deletePartitions(any(), any(), anyBoolean())
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = Array(true, false))
+  def testDeletePartitionsDisabledByDeleteTopicEnable(validateOnly: Boolean): Unit = {
+    val controller = controllerAcceptingDeletePartitions()
+    val props = new Properties()
+    props.put(ServerConfigs.DELETE_TOPIC_ENABLE_CONFIG, "false")
+    controllerApis = createControllerApis(None, controller, props)
+
+    val response = handleRequest[DeletePartitionsResponse](deletePartitionsRequest(validateOnly,
+      deletePartitionsTopic("foo", 2), deletePartitionsTopic("bar", 1, allowCompacted = true)), controllerApis)
+
+    assertEquals(Map("foo" -> TOPIC_DELETION_DISABLED, "bar" -> TOPIC_DELETION_DISABLED),
+      deletePartitionsErrors(response.data.results))
+    response.data.results.forEach(result => assertEquals(TOPIC_DELETION_DISABLED.message, result.errorMessage))
+    assertEquals(0, response.throttleTimeMs)
+    // No drain is recorded and nothing is validated: the controller is not asked at all.
+    verify(controller, never()).deletePartitions(any(), any(), anyBoolean())
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = Array(true, false))
+  def testDeletePartitionsDisabledStillReportsUnauthorizedAndDuplicateTopics(validateOnly: Boolean): Unit = {
+    val controller = controllerAcceptingDeletePartitions()
+    val props = new Properties()
+    props.put(ServerConfigs.DELETE_TOPIC_ENABLE_CONFIG, "false")
+    controllerApis = createControllerApis(
+      Some(topicAuthorizer(Set((AclOperation.DELETE, "foo"), (AclOperation.DELETE, "dup")))), controller, props)
+
+    val response = handleRequest[DeletePartitionsResponse](deletePartitionsRequest(validateOnly,
+      deletePartitionsTopic("foo", 2),
+      deletePartitionsTopic("bar", 2),
+      deletePartitionsTopic("dup", 2),
+      deletePartitionsTopic("dup", 2)), controllerApis)
+
+    // The switch is evaluated after authorization, so that it reveals nothing about a topic that the principal
+    // may not delete.
+    assertEquals(Map(
+      "foo" -> TOPIC_DELETION_DISABLED,
+      "bar" -> TOPIC_AUTHORIZATION_FAILED,
+      "dup" -> INVALID_REQUEST), deletePartitionsErrors(response.data.results))
+    verify(controller, never()).deletePartitions(any(), any(), anyBoolean())
+  }
+
+  @Test
+  def testDeletePartitionsEnabledByDefaultAndWhenDeleteTopicEnableIsTrue(): Unit = {
+    Seq(new Properties(), {
+      val props = new Properties()
+      props.put(ServerConfigs.DELETE_TOPIC_ENABLE_CONFIG, "true")
+      props
+    }).foreach { props =>
+      val controller = controllerAcceptingDeletePartitions()
+      controllerApis = createControllerApis(None, controller, props)
+
+      val results = controllerApis.deletePartitions(ANONYMOUS_CONTEXT,
+        deletePartitionsRequest(validateOnly = false, deletePartitionsTopic("foo", 2)).data,
+        _ => util.Set.of("foo")).get()
+
+      assertEquals(Map("foo" -> NONE), deletePartitionsErrors(results))
+      verify(controller).deletePartitions(any(), any(), ArgumentMatchers.eq(false))
+      controllerApis.close()
+    }
+  }
+
+  @Test
+  def testCreatePartitionsUnaffectedByDeleteTopicEnable(): Unit = {
+    // Reopening a draining partition goes through CreatePartitions, which the switch does not cover.
+    val controller = mock(classOf[Controller])
+    when(controller.createPartitions(any(), any(), anyBoolean())).thenReturn(CompletableFuture.completedFuture(
+      singletonList(new CreatePartitionsTopicResult().setName("foo"))))
+    val props = new Properties()
+    props.put(ServerConfigs.DELETE_TOPIC_ENABLE_CONFIG, "false")
+    controllerApis = createControllerApis(None, controller, props)
+    val request = new CreatePartitionsRequestData()
+    request.topics().add(new CreatePartitionsTopic().setName("foo").setAssignments(util.List.of()).setCount(5))
+
+    val results = controllerApis.createPartitions(ANONYMOUS_CONTEXT, request, _ => util.Set.of("foo")).get()
+
+    assertEquals(List(NONE), results.asScala.map(result => Errors.forCode(result.errorCode)).toList)
+    verify(controller).createPartitions(any(),
+      ArgumentMatchers.eq(singletonList(new CreatePartitionsTopic().setName("foo").setAssignments(util.List.of()).setCount(5))),
+      ArgumentMatchers.eq(false))
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = Array(true, false))
+  def testDeletePartitionsPassesCountAllowCompactedAndValidateOnlyToController(validateOnly: Boolean): Unit = {
+    val controller = controllerAcceptingDeletePartitions()
+    controllerApis = createControllerApis(None, controller)
+    val request = buildRequest(deletePartitionsRequest(validateOnly,
+      deletePartitionsTopic("compacted", 1, allowCompacted = true),
+      deletePartitionsTopic("plain", 12),
+      // The controller validates the count: it is not checked here.
+      deletePartitionsTopic("zero", 0),
+      deletePartitionsTopic("negative", -3, allowCompacted = true)))
+    val expectedDeadlineNs = time.nanoseconds() + TimeUnit.MILLISECONDS.toNanos(30000)
+
+    controllerApis.handle(request, RequestLocal.noCaching)
+
+    val context: ArgumentCaptor[ControllerRequestContext] = ArgumentCaptor.forClass(classOf[ControllerRequestContext])
+    val topics: ArgumentCaptor[util.List[DeletePartitionsTopic]] = ArgumentCaptor.forClass(classOf[util.List[DeletePartitionsTopic]])
+    verify(controller).deletePartitions(context.capture(), topics.capture(), ArgumentMatchers.eq(validateOnly))
+    assertEquals(Map(
+      "compacted" -> (1, true),
+      "plain" -> (12, false),
+      "zero" -> (0, false),
+      "negative" -> (-3, true)),
+      topics.getValue.asScala.map(topic => topic.name -> (topic.count, topic.allowCompacted)).toMap)
+    assertEquals(4, topics.getValue.size)
+    assertEquals(KafkaPrincipal.ANONYMOUS, context.getValue.principal)
+    assertEquals(ApiKeys.DELETE_PARTITIONS.id, context.getValue.requestHeader.requestApiKey)
+    // The timeout of the request bounds the wait for the controller to accept the drain.
+    assertEquals(util.OptionalLong.of(expectedDeadlineNs), context.getValue.deadlineNs)
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = Array(true, false))
+  def testDeletePartitionsReturnsControllerErrors(validateOnly: Boolean): Unit = {
+    val controllerResults = Seq(
+      new DeletePartitionsTopicResult().setName("accepted"),
+      new DeletePartitionsTopicResult().setName("too-many").setErrorCode(INVALID_PARTITIONS.code)
+        .setErrorMessage("The topic too-many currently has 3 partition(s); 5 would not be a decrease."),
+      new DeletePartitionsTopicResult().setName("missing").setErrorCode(UNKNOWN_TOPIC_OR_PARTITION.code)
+        .setErrorMessage("This server does not host this topic-partition."),
+      new DeletePartitionsTopicResult().setName("__consumer_offsets").setErrorCode(INVALID_TOPIC_EXCEPTION.code)
+        .setErrorMessage("Partitions of the internal topic __consumer_offsets cannot be deleted."),
+      new DeletePartitionsTopicResult().setName("compacted").setErrorCode(INVALID_REQUEST.code)
+        .setErrorMessage("The topic compacted is compacted."),
+      new DeletePartitionsTopicResult().setName("old-metadata").setErrorCode(UNSUPPORTED_VERSION.code)
+        .setErrorMessage("The metadata version does not support partition deletion."),
+      new DeletePartitionsTopicResult().setName("throttled").setErrorCode(THROTTLING_QUOTA_EXCEEDED.code)
+        .setErrorMessage(THROTTLING_QUOTA_EXCEEDED.message),
+      new DeletePartitionsTopicResult().setName("timed-out").setErrorCode(REQUEST_TIMED_OUT.code)
+        .setErrorMessage(REQUEST_TIMED_OUT.message))
+    val controller = mock(classOf[Controller])
+    when(controller.deletePartitions(any(), any(), ArgumentMatchers.eq(validateOnly)))
+      .thenReturn(CompletableFuture.completedFuture[util.List[DeletePartitionsTopicResult]](controllerResults.asJava))
+    controllerApis = createControllerApis(None, controller)
+
+    val response = handleRequest[DeletePartitionsResponse](deletePartitionsRequest(validateOnly,
+      controllerResults.map(result => deletePartitionsTopic(result.name, 1)): _*), controllerApis)
+
+    // Errors and messages of the controller reach the client unchanged.
+    assertEquals(controllerResults.toSet, response.data.results.asScala.toSet)
+    assertEquals(controllerResults.size, response.data.results.size)
+    assertEquals(0, response.throttleTimeMs)
+  }
+
+  @Test
+  def testDeletePartitionsCombinesLocalAndControllerErrors(): Unit = {
+    val controller = mock(classOf[Controller])
+    when(controller.deletePartitions(any(), any(), anyBoolean())).thenReturn(CompletableFuture.completedFuture(
+      singletonList(new DeletePartitionsTopicResult().setName("foo").setErrorCode(INVALID_PARTITIONS.code)
+        .setErrorMessage("invalid count"))))
+    controllerApis = createControllerApis(None, controller)
+
+    val results = controllerApis.deletePartitions(ANONYMOUS_CONTEXT,
+      deletePartitionsRequest(validateOnly = false,
+        deletePartitionsTopic("foo", 9), deletePartitionsTopic("bar", 1)).data,
+      _ => util.Set.of("foo")).get()
+
+    assertEquals(Map("foo" -> INVALID_PARTITIONS, "bar" -> TOPIC_AUTHORIZATION_FAILED), deletePartitionsErrors(results))
+    assertEquals("invalid count", results.asScala.find(_.name == "foo").get.errorMessage)
+  }
+
+  @Test
+  def testDeletePartitionsControllerFailureIsReportedForEveryTopic(): Unit = {
+    val controller = mock(classOf[Controller])
+    when(controller.deletePartitions(any(), any(), anyBoolean())).thenReturn(
+      CompletableFuture.failedFuture[util.List[DeletePartitionsTopicResult]](new NotControllerException("Controller has moved")))
+    controllerApis = createControllerApis(None, controller)
+
+    val response = handleRequest[DeletePartitionsResponse](deletePartitionsRequest(validateOnly = false,
+      deletePartitionsTopic("foo", 2), deletePartitionsTopic("bar", 3)), controllerApis)
+
+    assertEquals(Map("foo" -> NOT_CONTROLLER, "bar" -> NOT_CONTROLLER), deletePartitionsErrors(response.data.results))
+  }
+
+  @Test
+  def testDeletePartitionsOnInactiveControllerReturnsNotController(): Unit = {
+    val controller = new MockController.Builder()
+      .newInitialTopic("foo", Uuid.fromString("vZKYST0pSA2HO5x_6hoO2Q"), 3)
+      .build()
+    controller.setActive(false)
+    controllerApis = createControllerApis(None, controller)
+
+    val response = handleRequest[DeletePartitionsResponse](deletePartitionsRequest(validateOnly = false,
+      deletePartitionsTopic("foo", 2)), controllerApis)
+
+    assertEquals(Map("foo" -> NOT_CONTROLLER), deletePartitionsErrors(response.data.results))
+  }
+
+  @Test
+  def testDeletePartitionsWithoutEligibleTopicsDoesNotCallController(): Unit = {
+    val controller = mock(classOf[Controller])
+    controllerApis = createControllerApis(None, controller)
+
+    // No topic at all.
+    assertTrue(controllerApis.deletePartitions(ANONYMOUS_CONTEXT,
+      deletePartitionsRequest(validateOnly = false).data, _ => util.Set.of[String]()).get().isEmpty)
+
+    // Only unauthorized topics.
+    assertEquals(Map("foo" -> TOPIC_AUTHORIZATION_FAILED, "bar" -> TOPIC_AUTHORIZATION_FAILED),
+      deletePartitionsErrors(controllerApis.deletePartitions(ANONYMOUS_CONTEXT,
+        deletePartitionsRequest(validateOnly = false,
+          deletePartitionsTopic("foo", 1), deletePartitionsTopic("bar", 1)).data,
+        _ => util.Set.of[String]()).get()))
+
+    // Only duplicates.
+    assertEquals(Map("foo" -> INVALID_REQUEST),
+      deletePartitionsErrors(controllerApis.deletePartitions(ANONYMOUS_CONTEXT,
+        deletePartitionsRequest(validateOnly = false,
+          deletePartitionsTopic("foo", 1), deletePartitionsTopic("foo", 2), deletePartitionsTopic("foo", 3)).data,
+        _ => util.Set.of("foo")).get()))
+
+    verify(controller, never()).deletePartitions(any(), any(), anyBoolean())
+  }
+
+  @Test
+  def testDeletePartitionsAuthorizesOnlyTopicsThatAreNotDuplicates(): Unit = {
+    val controller = controllerAcceptingDeletePartitions()
+    controllerApis = createControllerApis(None, controller)
+    val submitted = new util.ArrayList[String]()
+
+    controllerApis.deletePartitions(ANONYMOUS_CONTEXT,
+      deletePartitionsRequest(validateOnly = false,
+        deletePartitionsTopic("foo", 1), deletePartitionsTopic("dup", 2), deletePartitionsTopic("dup", 2)).data,
+      topics => {
+        submitted.addAll(topics)
+        new util.HashSet[String](topics)
+      }).get()
+
+    assertEquals(util.List.of("foo"), submitted)
+  }
+
+  @ParameterizedTest(name = "testDeletePartitionsMutationQuota with throttle: {0}")
+  @ValueSource(booleans = Array(true, false))
+  def testDeletePartitionsMutationQuota(throttle: Boolean): Unit = {
+    // The controller charges the quota with the number of partitions that the request adds to the drain.
+    val controller = mock(classOf[Controller])
+    when(controller.deletePartitions(any(), any(), anyBoolean())).thenAnswer { invocation =>
+      val context = invocation.getArgument[ControllerRequestContext](0)
+      val result = new DeletePartitionsTopicResult().setName("foo")
+      try {
+        context.applyPartitionChangeQuota(3)
+      } catch {
+        case e: ThrottlingQuotaExceededException =>
+          result.setErrorCode(THROTTLING_QUOTA_EXCEEDED.code).setErrorMessage(e.getMessage)
+      }
+      CompletableFuture.completedFuture(singletonList(result))
+    }
+    controllerApis = createControllerApis(None, controller, new Properties(), throttle)
+
+    val response = handleRequest[DeletePartitionsResponse](deletePartitionsRequest(validateOnly = false,
+      deletePartitionsTopic("foo", 2)), controllerApis)
+
+    if (throttle) {
+      assertEquals(Set(new DeletePartitionsTopicResult().setName("foo").
+        setErrorCode(THROTTLING_QUOTA_EXCEEDED.code()).
+        setErrorMessage(MockControllerMutationQuota.errorMessage)), response.data.results().asScala.toSet)
+      assertEquals(MockControllerMutationQuota.throttleTimeMs, response.throttleTimeMs())
+    } else {
+      assertEquals(Set(new DeletePartitionsTopicResult().setName("foo").setErrorCode(NONE.code())),
+        response.data.results().asScala.toSet)
+      assertEquals(0, response.throttleTimeMs())
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = Array(true, false))
+  def testDeletePartitionsUsesStrictMutationQuotaFromVersionZero(validateOnly: Boolean): Unit = {
+    val controller = controllerAcceptingDeletePartitions()
+    controllerApis = createControllerApis(None, controller)
+
+    handleRequest[DeletePartitionsResponse](deletePartitionsRequest(validateOnly,
+      deletePartitionsTopic("foo", 2)), controllerApis)
+
+    // Strict enforcement starts at the first version of the API, for validation requests as well.
+    verify(neverThrottlingClientControllerQuotaManager).newQuotaFor(
+      any(classOf[Session]), any(classOf[RequestHeader]), ArgumentMatchers.eq(0.toShort))
+  }
+
+  @Test
+  def testDeletePartitionsUnauthorizedTopicsAreNotChargedToTheMutationQuota(): Unit = {
+    val controller = mock(classOf[Controller])
+    val quota = MockControllerMutationQuota(Integer.MAX_VALUE)
+    when(neverThrottlingClientControllerQuotaManager.newQuotaFor(
+      any(classOf[Session]), any(classOf[RequestHeader]), any(classOf[Short]))).thenReturn(quota)
+    controllerApis = createControllerApis(Some(createDenyAllAuthorizer()), controller)
+
+    val response = handleRequest[DeletePartitionsResponse](deletePartitionsRequest(validateOnly = false,
+      deletePartitionsTopic("foo", 2)), controllerApis)
+
+    assertEquals(Map("foo" -> TOPIC_AUTHORIZATION_FAILED), deletePartitionsErrors(response.data.results))
+    assertEquals(0.0, quota.permitsRecorded)
+    assertEquals(0, response.throttleTimeMs)
   }
 
   @AfterEach

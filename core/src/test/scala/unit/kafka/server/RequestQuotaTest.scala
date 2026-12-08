@@ -231,6 +231,31 @@ class RequestQuotaTest extends BaseRequestTest {
     waitAndCheckResults()
   }
 
+  @Test
+  def testPartitionDeletionApiClassification(): Unit = {
+    // DeletePartitions is a client request like CreatePartitions: brokers accept it, forward it to the
+    // controller and throttle it with the request quota. The tests above therefore cover it.
+    assertTrue(ApiKeys.brokerApis.contains(ApiKeys.DELETE_PARTITIONS))
+    assertTrue(clientActions.contains(ApiKeys.DELETE_PARTITIONS))
+    assertFalse(clusterActions.contains(ApiKeys.DELETE_PARTITIONS))
+    assertFalse(clusterActionsWithThrottleForBroker.contains(ApiKeys.DELETE_PARTITIONS))
+    assertTrue(ApiKeys.DELETE_PARTITIONS.forwardable)
+    assertEquals(clientActions.contains(ApiKeys.CREATE_PARTITIONS), clientActions.contains(ApiKeys.DELETE_PARTITIONS))
+    val deletePartitions = requestBuilder(ApiKeys.DELETE_PARTITIONS).build().asInstanceOf[DeletePartitionsRequest]
+    assertEquals(ApiKeys.DELETE_PARTITIONS, deletePartitions.apiKey)
+    assertFalse(deletePartitions.data.validateOnly)
+    assertEquals(1, deletePartitions.data.topics.size)
+
+    // ConfirmPartitionDrain is sent by brokers to the controller only. No broker listener serves it, so that it
+    // belongs to none of the sets of requests that this test sends to a broker.
+    assertFalse(ApiKeys.CONFIRM_PARTITION_DRAIN.forwardable)
+    assertFalse(ApiKeys.brokerApis.contains(ApiKeys.CONFIRM_PARTITION_DRAIN))
+    assertTrue(ApiKeys.controllerApis.contains(ApiKeys.CONFIRM_PARTITION_DRAIN))
+    assertFalse(clientActions.contains(ApiKeys.CONFIRM_PARTITION_DRAIN))
+    assertFalse(clusterActions.contains(ApiKeys.CONFIRM_PARTITION_DRAIN))
+    assertThrows(classOf[IllegalArgumentException], () => requestBuilder(ApiKeys.CONFIRM_PARTITION_DRAIN))
+  }
+
   private def clientActions: Set[ApiKeys] = {
     ApiKeys.brokerApis.asScala.toSet -- clusterActions -- RequestQuotaTest.SaslActions -- RequestQuotaTest.Envelope
   }

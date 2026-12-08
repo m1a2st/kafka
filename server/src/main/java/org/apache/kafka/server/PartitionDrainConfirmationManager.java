@@ -46,16 +46,23 @@ import java.util.function.Supplier;
 import static org.apache.kafka.common.requests.ConfirmPartitionDrainRequest.MAX_PARTITIONS_PER_REQUEST;
 
 /**
- * Tells the controller when draining partitions led by this broker become safe to remove.
+ * Tells the controller when draining partitions led by this broker are safe to remove and, once they are sealed,
+ * at which offset they ended.
  * <p>
- * The manager keeps no record of what it has confirmed. At a fixed interval it asks for the draining
- * partitions whose confirmation is missing from the metadata that this broker has applied, and confirms the
- * ones that are currently safe. A confirmation is therefore repeated until the controller's record of it
- * reaches this broker, and it is sent again after a leader or partition epoch change makes the old one void.
+ * The manager keeps no record of what it has sent. At a fixed interval it asks for the draining partitions
+ * for which the metadata that this broker has applied is missing a confirmation or a final offset, and reports
+ * the ones that can be reported now. A request is therefore repeated until the controller's record of it reaches
+ * this broker, and a confirmation is sent again after a leader or partition epoch change makes the old one void.
  * <p>
  * This runs on its own thread and channel so that evaluating partitions can never delay broker heartbeats.
  */
 public final class PartitionDrainConfirmationManager implements AutoCloseable {
+    /**
+     * The interval at which the draining partitions that this broker leads are evaluated. It is fixed: it is
+     * short enough that a partition stays sealed for a few seconds only, and it is not a configuration.
+     */
+    public static final long EVALUATION_INTERVAL_MS = 2000L;
+
     private static final String MAYBE_CONFIRM_EVENT = "maybeConfirmPartitionDrains";
 
     private final Logger log;
@@ -156,7 +163,7 @@ public final class PartitionDrainConfirmationManager implements AutoCloseable {
             if (!status.ready()) {
                 blockers.put(partition, status.blockedReason());
                 if (!status.blockedReason().equals(loggedBlockers.get(partition))) {
-                    log.info("Draining partition {} is not yet safe to remove: {}.", partition, status.blockedReason());
+                    log.info("Nothing to report yet for draining partition {}: {}.", partition, status.blockedReason());
                 }
             } else if (numPartitions < MAX_PARTITIONS_PER_REQUEST) {
                 topics.computeIfAbsent(status.topicId(),
@@ -165,7 +172,8 @@ public final class PartitionDrainConfirmationManager implements AutoCloseable {
                         setPartitionIndex(status.partitionId()).
                         setLeaderEpoch(status.leaderEpoch()).
                         setPartitionEpoch(status.partitionEpoch()).
-                        setMetadataOffset(status.metadataOffset()));
+                        setMetadataOffset(status.metadataOffset()).
+                        setLogEndOffset(status.logEndOffset()));
                 numPartitions++;
             }
         }
@@ -178,7 +186,7 @@ public final class PartitionDrainConfirmationManager implements AutoCloseable {
             setBrokerId(brokerId).
             setBrokerEpoch(brokerEpochSupplier.get());
         request.topics().addAll(topics.values());
-        log.debug("Confirming that {} draining partition(s) are safe to remove.", numPartitions);
+        log.debug("Sending the confirmations and final offsets of {} draining partition(s).", numPartitions);
         inflight = true;
         channelManager.sendRequest(new ConfirmPartitionDrainRequest.Builder(request), new CompletionHandler());
     }

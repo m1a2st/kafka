@@ -32,6 +32,17 @@ public class LogAppendInfo {
             RecordBatch.NO_TIMESTAMP, RecordBatch.NO_TIMESTAMP, -1L,
             RecordValidationStats.EMPTY, CompressionType.NONE, -1, -1L);
 
+    /**
+     * The result of an append that is acknowledged without writing anything. It describes no messages: its empty
+     * offset range lies at {@code offset}, so a caller that waits for the appended records to be replicated waits
+     * until the high watermark has reached {@code offset}.
+     */
+    public static LogAppendInfo nothingAppended(long offset, long logStartOffset) {
+        return new LogAppendInfo(offset, offset - 1, Optional.empty(),
+            RecordBatch.NO_TIMESTAMP, RecordBatch.NO_TIMESTAMP, logStartOffset,
+            RecordValidationStats.EMPTY, CompressionType.NONE, 0, offset - 1);
+    }
+
     private long firstOffset;
     private long lastOffset;
     private long maxTimestamp;

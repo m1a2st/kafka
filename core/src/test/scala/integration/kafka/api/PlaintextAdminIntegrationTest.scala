@@ -46,13 +46,13 @@ import org.apache.kafka.common.requests.DeleteRecordsRequest
 import org.apache.kafka.common.resource.{PatternType, ResourcePattern, ResourceType}
 import org.apache.kafka.common.serialization.{ByteArrayDeserializer, ByteArraySerializer}
 import org.apache.kafka.common.utils.Utils
-import org.apache.kafka.common.{ConsumerGroupState, ElectionType, GroupState, GroupType, IsolationLevel, TopicPartition, TopicPartitionReplica}
+import org.apache.kafka.common.{ConsumerGroupState, ElectionType, GroupState, GroupType, IsolationLevel, PartitionDrainState, TopicPartition, TopicPartitionInfo, TopicPartitionReplica}
 import org.apache.kafka.controller.ControllerRequestContextUtil.ANONYMOUS_CONTEXT
 import org.apache.kafka.coordinator.group.{GroupConfig, GroupCoordinatorConfig}
 import org.apache.kafka.network.SocketServerConfigs
 import org.apache.kafka.security.authorizer.AclEntry
 import org.apache.kafka.server.common.{EligibleLeaderReplicasVersion, MetadataVersion}
-import org.apache.kafka.server.config.{QuotaConfig, ServerConfigs, ServerLogConfigs}
+import org.apache.kafka.server.config.{QuotaConfig, ReplicationConfigs, ServerConfigs, ServerLogConfigs}
 import org.apache.kafka.server.logger.LoggingController
 import org.apache.kafka.storage.internals.log.{CleanerConfig, LogConfig, LogFileUtils}
 import org.apache.kafka.test.TestUtils.{DEFAULT_MAX_WAIT_MS, assertFutureThrows}
@@ -90,6 +90,15 @@ class PlaintextAdminIntegrationTest extends BaseAdminIntegrationTest {
     Configurator.reconfigure()
     brokerLoggerConfigResource = new ConfigResource(
       ConfigResource.Type.BROKER_LOGGER, brokers.head.config.brokerId.toString)
+  }
+
+  override def modifyConfigs(configs: Seq[Properties]): Unit = {
+    super.modifyConfigs(configs)
+    if (testInfo.getTestMethod.toString.contains("testDeletePartitions")) {
+      // The controller fences, seals and removes draining partitions on a periodic check. The partition deletion
+      // tests do not wait for its default interval of 30 seconds.
+      configs.foreach(_.setProperty(ReplicationConfigs.PARTITION_DRAIN_CHECK_INTERVAL_MS_CONFIG, "500"))
+    }
   }
 
   @Test
@@ -4347,54 +4356,193 @@ class PlaintextAdminIntegrationTest extends BaseAdminIntegrationTest {
   // DeletePartitions integration tests
   // =====================================================================
 
+  /**
+   * Topic configuration with which a deleted partition has no write grace period: the controller fences its
+   * writes in the record that starts the drain.
+   */
+  private def noWriteGraceConfig: util.Map[String, String] =
+    util.Map.of(TopicConfig.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG, "0")
+
+  /**
+   * Topic configuration with which a deleted partition is removed as soon as its leader has confirmed that it
+   * is safe to remove and has reported its final offset.
+   */
+  private def removeImmediatelyConfig: util.Map[String, String] = util.Map.of(
+    TopicConfig.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG, "0",
+    TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_CONFIG, "0")
+
+  private def decreasePartitionsTo(topicName: String, count: Int): DeletePartitionsResult =
+    client.deletePartitions(util.Map.of(topicName, PartitionsToDelete.decreaseTo(count)))
+
+  private def describePartitions(topicName: String): Seq[TopicPartitionInfo] =
+    client.describeTopics(util.Set.of(topicName)).allTopicNames().get().get(topicName).partitions().asScala
+
+  /**
+   * Waits until every broker reports each partition of the topic in one of the drain states expected for it.
+   */
+  private def waitForDrainStates(topicName: String, expected: Seq[Set[PartitionDrainState]]): Seq[TopicPartitionInfo] = {
+    var partitions: Seq[TopicPartitionInfo] = Seq.empty
+    TestUtils.waitUntilTrue(() => {
+      ensureConsistentKRaftMetadata()
+      partitions = describePartitions(topicName)
+      partitions.size == expected.size &&
+        partitions.zip(expected).forall { case (partition, states) => states.contains(partition.drainState) }
+    }, s"Expected the drain states $expected, but the partitions are ${partitions.map(_.drainState)}", waitTimeMs = 60000)
+    partitions
+  }
+
+  private val notDraining: Set[PartitionDrainState] = Set(PartitionDrainState.NOT_DRAINING)
+  // The leader confirms a fenced partition on its own, so both steps are valid for a partition that is fenced.
+  private val writesFenced: Set[PartitionDrainState] = Set(PartitionDrainState.WRITES_FENCED, PartitionDrainState.CONFIRMED)
+
+  private def assertProduceRejected(producer: KafkaProducer[Array[Byte], Array[Byte]], topicName: String, partition: Int): Unit = {
+    val e = assertThrows(classOf[ExecutionException], () =>
+      producer.send(new ProducerRecord[Array[Byte], Array[Byte]](topicName, partition,
+        "key".getBytes, "value".getBytes)).get())
+    assertTrue(e.getCause.isInstanceOf[NotLeaderOrFollowerException] ||
+      e.getCause.isInstanceOf[org.apache.kafka.common.errors.TimeoutException],
+      s"Expected NotLeaderOrFollowerException or TimeoutException but got ${e.getCause.getClass}")
+  }
+
+  /**
+   * A producer that gives up quickly: a send to a partition whose writes are fenced fails after one retry, and a
+   * send to a partition that the producer no longer routes to fails after a short wait for metadata.
+   */
+  private def createShortTimeoutProducer(): KafkaProducer[Array[Byte], Array[Byte]] = {
+    val props = new Properties()
+    props.put(ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG, "5000")
+    props.put(ProducerConfig.REQUEST_TIMEOUT_MS_CONFIG, "2000")
+    props.put(ProducerConfig.MAX_BLOCK_MS_CONFIG, "3000")
+    props.put(ProducerConfig.RETRIES_CONFIG, "1")
+    createProducer(configOverrides = props)
+  }
+
+  @Test
+  def testDeletePartitionsWriteGracePeriodAcceptsProduce(): Unit = {
+    client = createAdminClient
+
+    // The topic uses the default write grace period of ten minutes.
+    val topicName = "delete-partitions-write-grace-test"
+    createTopic(topicName, numPartitions = 4, replicationFactor = 1)
+
+    // The producer learns of all four partitions before the drain starts.
+    val producer = createProducer()
+    for (partition <- 0 until 4) {
+      producer.send(new ProducerRecord[Array[Byte], Array[Byte]](topicName, partition,
+        "key".getBytes, "value".getBytes)).get()
+    }
+
+    val beforeDeleteMs = System.currentTimeMillis()
+    decreasePartitionsTo(topicName, 2).all().get()
+
+    // Partitions 2 and 3 are reported as draining, and their writes are not fenced yet.
+    val writeGrace: Set[PartitionDrainState] = Set(PartitionDrainState.WRITE_GRACE)
+    val partitions = waitForDrainStates(topicName, Seq(notDraining, notDraining, writeGrace, writeGrace))
+    assertEquals(Seq(false, false, true, true), partitions.map(_.isDraining))
+    partitions.take(2).foreach { partition =>
+      assertFalse(partition.drainWriteFenceMs.isPresent)
+      assertFalse(partition.drainDeadlineMs.isPresent)
+    }
+    partitions.drop(2).foreach { partition =>
+      val writeFenceMs = partition.drainWriteFenceMs.getAsLong
+      assertTrue(writeFenceMs >= beforeDeleteMs + TopicConfig.PARTITION_DRAIN_WRITE_GRACE_MS_DEFAULT,
+        s"The writes of partition ${partition.partition} are fenced at $writeFenceMs, before the grace period ends")
+      // The drain interval follows the write grace period.
+      assertEquals(writeFenceMs + TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_DEFAULT, partition.drainDeadlineMs.getAsLong)
+    }
+
+    // A producer that has not refreshed its metadata yet keeps writing to the draining partitions, and the
+    // brokers accept its records during the grace period.
+    for (partition <- 0 until 4) {
+      val metadata = producer.send(new ProducerRecord[Array[Byte], Array[Byte]](topicName, partition,
+        "key".getBytes, "value".getBytes)).get()
+      assertEquals(1L, metadata.offset)
+    }
+  }
+
+  @Test
+  def testDeletePartitionsWritesFencedWhenWriteGracePeriodEnds(): Unit = {
+    client = createAdminClient
+
+    val topicName = "delete-partitions-grace-then-fence-test"
+    createTopic(topicName, numPartitions = 2, replicationFactor = 1,
+      topicConfig = util.Map.of(TopicConfig.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG, "8000"))
+    val tp1 = new TopicPartition(topicName, 1)
+    // The producer learns of both partitions before the drain starts.
+    val producer = createShortTimeoutProducer()
+    producer.send(new ProducerRecord[Array[Byte], Array[Byte]](topicName, 1, "key".getBytes, "value".getBytes)).get()
+
+    decreasePartitionsTo(topicName, 1).all().get()
+    val writeGrace: Set[PartitionDrainState] = Set(PartitionDrainState.WRITE_GRACE)
+    val inGracePeriod = waitForDrainStates(topicName, Seq(notDraining, writeGrace))(1)
+    val plannedWriteFenceMs = inGracePeriod.drainWriteFenceMs.getAsLong
+    assertEquals(plannedWriteFenceMs + TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_DEFAULT, inGracePeriod.drainDeadlineMs.getAsLong)
+    val metadata = producer.send(new ProducerRecord[Array[Byte], Array[Byte]](topicName, 1,
+      "key".getBytes, "value".getBytes)).get()
+    assertEquals(1L, metadata.offset, "Writes are accepted during the write grace period")
+
+    // The controller ends the grace period on its periodic check: it records the fence, and the leader confirms.
+    val fenced = waitForDrainStates(topicName, Seq(notDraining, writesFenced))(1)
+    val writeFenceMs = fenced.drainWriteFenceMs.getAsLong
+    assertTrue(writeFenceMs >= plannedWriteFenceMs,
+      s"The writes were fenced at $writeFenceMs, before the planned time $plannedWriteFenceMs")
+    assertTrue(writeFenceMs - plannedWriteFenceMs < 10000,
+      s"The fence was recorded ${writeFenceMs - plannedWriteFenceMs} ms after it became due, with a check interval of 500 ms")
+    // The drain interval follows the fence: a fence that is recorded late moves the deadline by the same delay.
+    assertEquals(writeFenceMs + TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_DEFAULT, fenced.drainDeadlineMs.getAsLong)
+
+    // The producer has not refreshed its metadata, and the broker now rejects its record.
+    assertProduceRejected(producer, topicName, 1)
+    brokers.foreach { broker =>
+      broker.logManager.getLog(tp1).ifPresent(log => assertEquals(2L, log.logEndOffset))
+    }
+  }
+
   @Test
   def testDeletePartitionsProducerRejected(): Unit = {
     client = createAdminClient
 
     val topicName = "delete-partitions-producer-test"
-    createTopic(topicName, numPartitions = 4, replicationFactor = 1)
+    createTopic(topicName, numPartitions = 4, replicationFactor = 1, topicConfig = noWriteGraceConfig)
 
     // Verify topic starts with 4 partitions
     val metadata = getTopicMetadata(client, topicName)
     assertEquals(4, metadata.partitions.size)
 
-    // Delete partitions to reduce from 4 to 2 (partitions 2,3 become draining)
-    val result = client.deletePartitions(util.Map.of(topicName, Integer.valueOf(2)),
-      new DeletePartitionsOptions())
-    result.all().get()
-
-    val props = new Properties()
-    props.put(ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG, "5000")
-    props.put(ProducerConfig.REQUEST_TIMEOUT_MS_CONFIG, "2000")
-    props.put(ProducerConfig.RETRIES_CONFIG, "1")
-    val producer = createProducer(configOverrides = props)
-    try {
-      // Produce to partition 0 should still work (not draining)
-      producer.send(new ProducerRecord[Array[Byte], Array[Byte]](topicName, 0,
+    // This producer learns of all four partitions before the drain starts.
+    val staleProducer = createShortTimeoutProducer()
+    for (partition <- 0 until 4) {
+      staleProducer.send(new ProducerRecord[Array[Byte], Array[Byte]](topicName, partition,
         "key".getBytes, "value".getBytes)).get()
-
-      // Produce to partition 1 should still work (not draining)
-      producer.send(new ProducerRecord[Array[Byte], Array[Byte]](topicName, 1,
-        "key".getBytes, "value".getBytes)).get()
-
-      // Produce to partition 2 should fail (draining)
-      val e2 = assertThrows(classOf[ExecutionException], () =>
-        producer.send(new ProducerRecord[Array[Byte], Array[Byte]](topicName, 2,
-          "key".getBytes, "value".getBytes)).get())
-      assertTrue(e2.getCause.isInstanceOf[NotLeaderOrFollowerException] ||
-        e2.getCause.isInstanceOf[org.apache.kafka.common.errors.TimeoutException],
-        s"Expected NotLeaderOrFollowerException or TimeoutException but got ${e2.getCause.getClass}")
-
-      // Produce to partition 3 should fail (draining)
-      val e3 = assertThrows(classOf[ExecutionException], () =>
-        producer.send(new ProducerRecord[Array[Byte], Array[Byte]](topicName, 3,
-          "key".getBytes, "value".getBytes)).get())
-      assertTrue(e3.getCause.isInstanceOf[NotLeaderOrFollowerException] ||
-        e3.getCause.isInstanceOf[org.apache.kafka.common.errors.TimeoutException],
-        s"Expected NotLeaderOrFollowerException or TimeoutException but got ${e3.getCause.getClass}")
-    } finally {
-      producer.close()
     }
+
+    // Delete partitions to reduce from 4 to 2 (the writes of partitions 2,3 are fenced at once)
+    decreasePartitionsTo(topicName, 2).all().get()
+    waitForDrainStates(topicName, Seq(notDraining, notDraining, writesFenced, writesFenced))
+
+    // The producer still sends to partition 2, and the broker rejects the record. The error makes the producer
+    // refresh its metadata, after which it no longer routes to the draining partitions.
+    assertProduceRejected(staleProducer, topicName, 2)
+    assertProduceRejected(staleProducer, topicName, 3)
+    brokers.foreach { broker =>
+      Seq(2, 3).foreach { partition =>
+        broker.logManager.getLog(new TopicPartition(topicName, partition)).ifPresent(log =>
+          assertEquals(1L, log.logEndOffset, s"Nothing may be appended to the fenced partition $partition"))
+      }
+    }
+
+    val producer = createShortTimeoutProducer()
+    // Produce to partition 0 should still work (not draining)
+    producer.send(new ProducerRecord[Array[Byte], Array[Byte]](topicName, 0,
+      "key".getBytes, "value".getBytes)).get()
+
+    // Produce to partition 1 should still work (not draining)
+    producer.send(new ProducerRecord[Array[Byte], Array[Byte]](topicName, 1,
+      "key".getBytes, "value".getBytes)).get()
+
+    // A producer that starts after the drain does not route to partitions 2 and 3 at all
+    assertProduceRejected(producer, topicName, 2)
+    assertProduceRejected(producer, topicName, 3)
   }
 
   @ParameterizedTest(name = TestInfoUtils.TestWithParameterizedGroupProtocolNames)
@@ -4403,7 +4551,7 @@ class PlaintextAdminIntegrationTest extends BaseAdminIntegrationTest {
     client = createAdminClient
 
     val topicName = "delete-partitions-consumer-fetch-test"
-    createTopic(topicName, numPartitions = 4, replicationFactor = 1)
+    createTopic(topicName, numPartitions = 4, replicationFactor = 1, topicConfig = noWriteGraceConfig)
 
     // Produce some records to all partitions before draining
     val producer = createProducer()
@@ -4417,9 +4565,8 @@ class PlaintextAdminIntegrationTest extends BaseAdminIntegrationTest {
     }
 
     // Delete partitions to reduce from 4 to 2 (partitions 2,3 become draining)
-    val deleteResult = client.deletePartitions(util.Map.of(topicName, Integer.valueOf(2)),
-      new DeletePartitionsOptions())
-    deleteResult.all().get()
+    decreasePartitionsTo(topicName, 2).all().get()
+    waitForDrainStates(topicName, Seq(notDraining, notDraining, writesFenced, writesFenced))
 
     // Consumer should still be able to fetch from draining partitions
     val tp2 = new TopicPartition(topicName, 2)
@@ -4457,7 +4604,7 @@ class PlaintextAdminIntegrationTest extends BaseAdminIntegrationTest {
     client = createAdminClient
 
     val topicName = "delete-partitions-txn-test"
-    createTopic(topicName, numPartitions = 4, replicationFactor = 1)
+    createTopic(topicName, numPartitions = 4, replicationFactor = 1, topicConfig = noWriteGraceConfig)
 
     // Start a transaction and write to partition 2
     val txnProducer = TestUtils.createTransactionalProducer("delete-partitions-txn-id", brokers,
@@ -4468,13 +4615,14 @@ class PlaintextAdminIntegrationTest extends BaseAdminIntegrationTest {
       txnProducer.send(new ProducerRecord[Array[Byte], Array[Byte]](topicName, 2,
         "txn-key".getBytes, "txn-value".getBytes)).get()
 
-      // Now delete partitions to reduce from 4 to 2 (partition 2 becomes draining)
-      val deleteResult = client.deletePartitions(util.Map.of(topicName, Integer.valueOf(2)),
-        new DeletePartitionsOptions())
-      deleteResult.all().get()
+      // Now delete partitions to reduce from 4 to 2 (the writes of partition 2 are fenced). The open transaction
+      // keeps the leader from confirming that the partition is safe to remove.
+      decreasePartitionsTo(topicName, 2).all().get()
+      waitForDrainStates(topicName, Seq(notDraining, notDraining,
+        Set(PartitionDrainState.WRITES_FENCED), writesFenced))
 
       // Abort the transaction — the abort marker (COORDINATOR origin) should be
-      // allowed to write to the draining partition
+      // allowed to write to the fenced partition
       txnProducer.abortTransaction()
 
       // Verify the abort completed by consuming with READ_COMMITTED —
@@ -4496,6 +4644,10 @@ class PlaintextAdminIntegrationTest extends BaseAdminIntegrationTest {
       } finally {
         consumer.close()
       }
+
+      // With the transaction completed and its marker replicated, the leader confirms the partition.
+      waitForDrainStates(topicName, Seq(notDraining, notDraining,
+        Set(PartitionDrainState.CONFIRMED), Set(PartitionDrainState.CONFIRMED)))
     } finally {
       txnProducer.close()
     }
@@ -4506,27 +4658,21 @@ class PlaintextAdminIntegrationTest extends BaseAdminIntegrationTest {
     client = createAdminClient
 
     val topicName = "delete-partitions-txn-reject-test"
-    createTopic(topicName, numPartitions = 4, replicationFactor = 1)
+    createTopic(topicName, numPartitions = 4, replicationFactor = 1, topicConfig = noWriteGraceConfig)
 
-    // Delete partitions first (partition 2,3 become draining)
-    val deleteResult = client.deletePartitions(util.Map.of(topicName, Integer.valueOf(2)),
-      new DeletePartitionsOptions())
-    deleteResult.all().get()
+    // Delete partitions first (the writes of partitions 2,3 are fenced)
+    decreasePartitionsTo(topicName, 2).all().get()
+    waitForDrainStates(topicName, Seq(notDraining, notDraining, writesFenced, writesFenced))
 
     // Now try to start a new transaction targeting a draining partition
     val txnProducer = TestUtils.createTransactionalProducer("delete-partitions-txn-reject-id", brokers,
-      deliveryTimeoutMs = 5000, requestTimeoutMs = 2000)
+      maxBlockMs = 5000, deliveryTimeoutMs = 5000, requestTimeoutMs = 2000)
     try {
       txnProducer.initTransactions()
       txnProducer.beginTransaction()
 
       // New data write to draining partition should fail
-      val e = assertThrows(classOf[ExecutionException], () =>
-        txnProducer.send(new ProducerRecord[Array[Byte], Array[Byte]](topicName, 2,
-          "txn-key".getBytes, "txn-value".getBytes)).get())
-      assertTrue(e.getCause.isInstanceOf[NotLeaderOrFollowerException] ||
-        e.getCause.isInstanceOf[org.apache.kafka.common.errors.TimeoutException],
-        s"Expected NotLeaderOrFollowerException or TimeoutException but got ${e.getCause.getClass}")
+      assertProduceRejected(txnProducer, topicName, 2)
 
       txnProducer.abortTransaction()
     } finally {
@@ -4539,22 +4685,35 @@ class PlaintextAdminIntegrationTest extends BaseAdminIntegrationTest {
     client = createAdminClient
 
     val topicName = "delete-partitions-describe-test"
-    createTopic(topicName, numPartitions = 6, replicationFactor = 1)
+    createTopic(topicName, numPartitions = 6, replicationFactor = 1, topicConfig = noWriteGraceConfig)
 
     // Verify initial state
     val beforeDesc = getTopicMetadata(client, topicName)
     assertEquals(6, beforeDesc.partitions.size)
+    beforeDesc.partitions.forEach { partition =>
+      assertFalse(partition.isDraining)
+      assertEquals(PartitionDrainState.NOT_DRAINING, partition.drainState)
+      assertFalse(partition.drainWriteFenceMs.isPresent)
+      assertFalse(partition.drainDeadlineMs.isPresent)
+    }
 
     // Delete partitions to reduce from 6 to 3
-    val deleteResult = client.deletePartitions(util.Map.of(topicName, Integer.valueOf(3)),
-      new DeletePartitionsOptions())
-    deleteResult.all().get()
+    val beforeDeleteMs = System.currentTimeMillis()
+    decreasePartitionsTo(topicName, 3).all().get()
 
-    // describeTopics should still report all 6 partitions (draining ones are visible)
-    // because the admin client uses a sufficiently new API version
-    val afterDesc = getTopicMetadata(client, topicName)
-    assertTrue(afterDesc.partitions.size >= 3,
-      s"Expected at least 3 partitions but got ${afterDesc.partitions.size}")
+    // describeTopics still reports all 6 partitions: the draining ones stay readable until they are removed.
+    // No transaction is open, so each leader confirms its partition.
+    val confirmed: Set[PartitionDrainState] = Set(PartitionDrainState.CONFIRMED)
+    val partitions = waitForDrainStates(topicName,
+      Seq(notDraining, notDraining, notDraining, confirmed, confirmed, confirmed))
+    assertEquals((0 until 6).toList, partitions.map(_.partition).toList)
+    assertEquals(Seq(false, false, false, true, true, true), partitions.map(_.isDraining))
+    partitions.drop(3).foreach { partition =>
+      val writeFenceMs = partition.drainWriteFenceMs.getAsLong
+      assertTrue(writeFenceMs >= beforeDeleteMs && writeFenceMs <= System.currentTimeMillis(),
+        s"Unexpected write fence time $writeFenceMs of partition ${partition.partition}")
+      assertEquals(writeFenceMs + TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_DEFAULT, partition.drainDeadlineMs.getAsLong)
+    }
   }
 
   @Test
@@ -4563,18 +4722,20 @@ class PlaintextAdminIntegrationTest extends BaseAdminIntegrationTest {
 
     val topic1 = "delete-partitions-multi-topic1"
     val topic2 = "delete-partitions-multi-topic2"
-    createTopic(topic1, numPartitions = 6, replicationFactor = 1)
-    createTopic(topic2, numPartitions = 4, replicationFactor = 1)
+    createTopic(topic1, numPartitions = 6, replicationFactor = 1, topicConfig = noWriteGraceConfig)
+    createTopic(topic2, numPartitions = 4, replicationFactor = 1, topicConfig = noWriteGraceConfig)
 
     // Delete partitions from both topics in a single request
-    val deleteResult = client.deletePartitions(
-      util.Map.of(topic1, Integer.valueOf(3), topic2, Integer.valueOf(2)),
-      new DeletePartitionsOptions())
+    val deleteResult = client.deletePartitions(util.Map.of(
+      topic1, PartitionsToDelete.decreaseTo(3),
+      topic2, PartitionsToDelete.decreaseTo(2)))
     deleteResult.all().get()
 
     // Verify each topic's per-topic result resolved successfully
     deleteResult.values().get(topic1).get()
     deleteResult.values().get(topic2).get()
+    waitForDrainStates(topic1, Seq.fill(3)(notDraining) ++ Seq.fill(3)(writesFenced))
+    waitForDrainStates(topic2, Seq.fill(2)(notDraining) ++ Seq.fill(2)(writesFenced))
 
     // Produce to remaining partitions should work
     val producer = createProducer()
@@ -4592,48 +4753,44 @@ class PlaintextAdminIntegrationTest extends BaseAdminIntegrationTest {
     }
 
     // Produce to draining partitions should fail
-    val props = new Properties()
-    props.put(ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG, "5000")
-    props.put(ProducerConfig.REQUEST_TIMEOUT_MS_CONFIG, "2000")
-    props.put(ProducerConfig.RETRIES_CONFIG, "1")
-    val failProducer = createProducer(configOverrides = props)
+    val failProducer = createShortTimeoutProducer()
     try {
       // topic1 partition 5 should be draining
-      val e1 = assertThrows(classOf[ExecutionException], () =>
-        failProducer.send(new ProducerRecord[Array[Byte], Array[Byte]](topic1, 5,
-          "key".getBytes, "value".getBytes)).get())
-      assertTrue(e1.getCause.isInstanceOf[NotLeaderOrFollowerException] ||
-        e1.getCause.isInstanceOf[org.apache.kafka.common.errors.TimeoutException])
-
+      assertProduceRejected(failProducer, topic1, 5)
       // topic2 partition 3 should be draining
-      val e2 = assertThrows(classOf[ExecutionException], () =>
-        failProducer.send(new ProducerRecord[Array[Byte], Array[Byte]](topic2, 3,
-          "key".getBytes, "value".getBytes)).get())
-      assertTrue(e2.getCause.isInstanceOf[NotLeaderOrFollowerException] ||
-        e2.getCause.isInstanceOf[org.apache.kafka.common.errors.TimeoutException])
+      assertProduceRejected(failProducer, topic2, 3)
     } finally {
       failProducer.close()
     }
   }
 
   @Test
-  def testDeletePartitionsAlreadyDraining(): Unit = {
+  def testDeletePartitionsRepeatedAndExtendedRequests(): Unit = {
     client = createAdminClient
 
     val topicName = "delete-partitions-idempotent-test"
     createTopic(topicName, numPartitions = 4, replicationFactor = 1)
 
     // First delete: reduce from 4 to 2
-    val result1 = client.deletePartitions(util.Map.of(topicName, Integer.valueOf(2)),
-      new DeletePartitionsOptions())
-    result1.all().get()
+    decreasePartitionsTo(topicName, 2).all().get()
+    val writeGrace: Set[PartitionDrainState] = Set(PartitionDrainState.WRITE_GRACE)
+    val firstDrain = waitForDrainStates(topicName, Seq(notDraining, notDraining, writeGrace, writeGrace))
 
-    // Second delete with same target count: should fail with PARTITION_OPERATION_IN_PROGRESS
-    // because partitions 2,3 are already draining
-    val result2 = client.deletePartitions(util.Map.of(topicName, Integer.valueOf(2)),
-      new DeletePartitionsOptions())
-    val e = assertThrows(classOf[ExecutionException], () => result2.values().get(topicName).get())
-    assertInstanceOf(classOf[PartitionOperationInProgressException], e.getCause)
+    // A request that is sent again with the target of the drain in progress succeeds and changes nothing.
+    decreasePartitionsTo(topicName, 2).all().get()
+    client.deletePartitions(util.Map.of(topicName, PartitionsToDelete.decreaseTo(2)),
+      new DeletePartitionsOptions().validateOnly(true)).all().get()
+    assertEquals(firstDrain, waitForDrainStates(topicName, Seq(notDraining, notDraining, writeGrace, writeGrace)))
+
+    // A target between the active and the retained count would reopen partition 2, which only CreatePartitions does.
+    val reopening = assertThrows(classOf[ExecutionException], () => decreasePartitionsTo(topicName, 3).all().get())
+    assertInstanceOf(classOf[InvalidPartitionsException], reopening.getCause)
+
+    // A lower target adds partition 1 to the drain. The partitions that are already draining keep their times.
+    decreasePartitionsTo(topicName, 1).all().get()
+    val extendedDrain = waitForDrainStates(topicName, Seq(notDraining, writeGrace, writeGrace, writeGrace))
+    assertEquals(firstDrain.drop(2), extendedDrain.drop(2))
+    assertTrue(extendedDrain(1).drainWriteFenceMs.getAsLong >= firstDrain(2).drainWriteFenceMs.getAsLong)
   }
 
   @Test
@@ -4643,33 +4800,22 @@ class PlaintextAdminIntegrationTest extends BaseAdminIntegrationTest {
     val topicName = "delete-partitions-invalid-topic"
     createTopic(topicName, numPartitions = 4, replicationFactor = 1)
 
-    // Try to "reduce" to a higher count - should fail
-    val result = client.deletePartitions(util.Map.of(topicName, Integer.valueOf(5)),
-      new DeletePartitionsOptions())
-    val e = assertThrows(classOf[ExecutionException], () => result.values().get(topicName).get())
-    assertInstanceOf(classOf[InvalidDeletePartitionCountException], e.getCause)
-  }
+    // A count above or equal to the current one is not a decrease, and a topic keeps at least one partition.
+    Seq(5, 4, 0, -1).foreach { count =>
+      val result = decreasePartitionsTo(topicName, count)
+      val e = assertThrows(classOf[ExecutionException], () => result.values().get(topicName).get())
+      assertInstanceOf(classOf[InvalidPartitionsException], e.getCause, s"count $count")
+    }
 
-  @Test
-  def testDeletePartitionsToZero(): Unit = {
-    client = createAdminClient
-
-    val topicName = "delete-partitions-zero-topic"
-    createTopic(topicName, numPartitions = 4, replicationFactor = 1)
-
-    // Try to reduce to 0 partitions - should fail
-    val result = client.deletePartitions(util.Map.of(topicName, Integer.valueOf(0)),
-      new DeletePartitionsOptions())
-    val e = assertThrows(classOf[ExecutionException], () => result.values().get(topicName).get())
-    assertInstanceOf(classOf[InvalidDeletePartitionCountException], e.getCause)
+    // Nothing was drained.
+    assertEquals(Seq.fill(4)(PartitionDrainState.NOT_DRAINING), describePartitions(topicName).map(_.drainState))
   }
 
   @Test
   def testDeletePartitionsUnknownTopic(): Unit = {
     client = createAdminClient
 
-    val result = client.deletePartitions(util.Map.of("nonexistent-topic", Integer.valueOf(1)),
-      new DeletePartitionsOptions())
+    val result = decreasePartitionsTo("nonexistent-topic", 1)
     val e = assertThrows(classOf[ExecutionException], () => result.values().get("nonexistent-topic").get())
     assertInstanceOf(classOf[UnknownTopicOrPartitionException], e.getCause)
   }
@@ -4678,15 +4824,149 @@ class PlaintextAdminIntegrationTest extends BaseAdminIntegrationTest {
   def testDeletePartitionsInternalTopicRejected(): Unit = {
     client = createAdminClient
 
-    // Attempting to delete partitions from __consumer_offsets should be rejected
-    val result = client.deletePartitions(
-      util.Map.of(Topic.GROUP_METADATA_TOPIC_NAME, Integer.valueOf(25)),
-      new DeletePartitionsOptions())
+    // The partition count of an internal topic determines where existing state is stored.
+    Seq(Topic.GROUP_METADATA_TOPIC_NAME, Topic.TRANSACTION_STATE_TOPIC_NAME, Topic.SHARE_GROUP_STATE_TOPIC_NAME).foreach { internalTopic =>
+      val result = decreasePartitionsTo(internalTopic, 1)
+      val e = assertThrows(classOf[ExecutionException], () => result.values().get(internalTopic).get())
+      assertInstanceOf(classOf[InvalidTopicException], e.getCause, internalTopic)
+    }
+  }
+
+  @Test
+  def testDeletePartitionsValidateOnly(): Unit = {
+    client = createAdminClient
+
+    val topicName = "delete-partitions-validate-only-test"
+    createTopic(topicName, numPartitions = 4, replicationFactor = 1, topicConfig = noWriteGraceConfig)
+    val validateOnly = new DeletePartitionsOptions().validateOnly(true)
+
+    // A valid request is accepted and records no drain.
+    client.deletePartitions(util.Map.of(topicName, PartitionsToDelete.decreaseTo(2)), validateOnly).all().get()
+    ensureConsistentKRaftMetadata()
+    assertEquals(Seq.fill(4)(PartitionDrainState.NOT_DRAINING), describePartitions(topicName).map(_.drainState))
+    val producer = createProducer()
+    producer.send(new ProducerRecord[Array[Byte], Array[Byte]](topicName, 3, "key".getBytes, "value".getBytes)).get()
+
+    // An invalid request fails as it would without the option.
+    val invalid = client.deletePartitions(util.Map.of(topicName, PartitionsToDelete.decreaseTo(4)), validateOnly)
+    val e = assertThrows(classOf[ExecutionException], () => invalid.all().get())
+    assertInstanceOf(classOf[InvalidPartitionsException], e.getCause)
+  }
+
+  @Test
+  def testDeletePartitionsOfCompactedTopicRequiresAllowCompacted(): Unit = {
+    client = createAdminClient
+
+    val topicName = "delete-partitions-compacted-test"
+    createTopic(topicName, numPartitions = 4, replicationFactor = 1,
+      topicConfig = util.Map.of(TopicConfig.CLEANUP_POLICY_CONFIG, TopicConfig.CLEANUP_POLICY_COMPACT))
+
+    // Deleting a partition of a compacted topic removes the latest value of every key stored in it.
+    val rejected = assertThrows(classOf[ExecutionException], () => decreasePartitionsTo(topicName, 2).all().get())
+    assertInstanceOf(classOf[InvalidRequestException], rejected.getCause)
+    assertEquals(Seq.fill(4)(PartitionDrainState.NOT_DRAINING), describePartitions(topicName).map(_.drainState))
+
+    client.deletePartitions(util.Map.of(topicName, PartitionsToDelete.decreaseTo(2).allowCompacted(true))).all().get()
+    val writeGrace: Set[PartitionDrainState] = Set(PartitionDrainState.WRITE_GRACE)
+    waitForDrainStates(topicName, Seq(notDraining, notDraining, writeGrace, writeGrace))
+  }
+
+  @Test
+  def testDeletePartitionsPartialFailure(): Unit = {
+    client = createAdminClient
+
+    val validTopic = "delete-partitions-partial-valid"
+    createTopic(validTopic, numPartitions = 4, replicationFactor = 1)
+
+    // One valid topic, one nonexistent — per-topic results should reflect individual outcomes
+    val result = client.deletePartitions(util.Map.of(
+      validTopic, PartitionsToDelete.decreaseTo(2),
+      "nonexistent-topic", PartitionsToDelete.decreaseTo(1)))
+
+    // Valid topic should succeed
+    result.values().get(validTopic).get()
+
+    // Nonexistent topic should fail
     val e = assertThrows(classOf[ExecutionException], () =>
-      result.values().get(Topic.GROUP_METADATA_TOPIC_NAME).get())
-    assertTrue(e.getCause.isInstanceOf[InvalidTopicException] ||
-      e.getCause.isInstanceOf[org.apache.kafka.common.errors.InvalidRequestException],
-      s"Expected InvalidTopicException or InvalidRequestException but got ${e.getCause.getClass}")
+      result.values().get("nonexistent-topic").get())
+    assertInstanceOf(classOf[UnknownTopicOrPartitionException], e.getCause)
+    assertThrows(classOf[ExecutionException], () => result.all().get())
+  }
+
+  @Test
+  def testDeletePartitionsReopenedByCreatePartitions(): Unit = {
+    client = createAdminClient
+
+    val topicName = "delete-partitions-reopen-test"
+    createTopic(topicName, numPartitions = 4, replicationFactor = 1, topicConfig = noWriteGraceConfig)
+    val producer = createProducer()
+    for (i <- 0 until 2) {
+      producer.send(new ProducerRecord[Array[Byte], Array[Byte]](topicName, 3,
+        s"key-$i".getBytes, s"value-$i".getBytes)).get()
+    }
+
+    decreasePartitionsTo(topicName, 2).all().get()
+    waitForDrainStates(topicName, Seq(notDraining, notDraining, writesFenced, writesFenced))
+
+    // Increasing the count to three reopens partition 2 and leaves partition 3 draining.
+    client.createPartitions(util.Map.of(topicName, NewPartitions.increaseTo(3))).all().get()
+    waitForDrainStates(topicName, Seq(notDraining, notDraining, notDraining, writesFenced))
+
+    // Increasing it to four reopens partition 3 as well, with its log.
+    client.createPartitions(util.Map.of(topicName, NewPartitions.increaseTo(4))).all().get()
+    val reopened = waitForDrainStates(topicName, Seq.fill(4)(notDraining))
+    reopened.foreach { partition =>
+      assertFalse(partition.isDraining)
+      assertFalse(partition.drainDeadlineMs.isPresent)
+    }
+    val metadata = producer.send(new ProducerRecord[Array[Byte], Array[Byte]](topicName, 3,
+      "key-2".getBytes, "value-2".getBytes)).get()
+    assertEquals(2L, metadata.offset, "The reopened partition continues its log")
+  }
+
+  @Test
+  def testDeletePartitionsRemovesPartitionsAndCreatePartitionsCreatesThemAgain(): Unit = {
+    client = createAdminClient
+
+    val topicName = "delete-partitions-lifecycle-test"
+    createTopic(topicName, numPartitions = 4, replicationFactor = 3, topicConfig = removeImmediatelyConfig)
+    val tp1 = new TopicPartition(topicName, 1)
+    val tp2 = new TopicPartition(topicName, 2)
+    val tp3 = new TopicPartition(topicName, 3)
+    val producer = createProducer()
+    for (i <- 0 until 5) {
+      producer.send(new ProducerRecord[Array[Byte], Array[Byte]](topicName, 3,
+        s"key-$i".getBytes, s"value-$i".getBytes)).get()
+    }
+    producer.send(new ProducerRecord[Array[Byte], Array[Byte]](topicName, 1, "key".getBytes, "value".getBytes)).get()
+
+    decreasePartitionsTo(topicName, 2).all().get()
+
+    // The leaders confirm, the controller seals, the leaders report their final offsets, and the controller
+    // removes the partitions from the highest ID down.
+    waitForDrainStates(topicName, Seq(notDraining, notDraining))
+    TestUtils.waitUntilTrue(() => brokers.forall { broker =>
+      Seq(tp2, tp3).forall(tp => broker.replicaManager.onlinePartition(tp).isEmpty && broker.logManager.getLog(tp).isEmpty)
+    }, "The replicas of the removed partitions were not deleted")
+    assertTrue(brokers.exists(_.logManager.getLog(tp1).isPresent))
+
+    // Creating the removed IDs again gives empty partitions that continue at the offset where the removed ones ended.
+    client.createPartitions(util.Map.of(topicName, NewPartitions.increaseTo(4))).all().get()
+    waitForDrainStates(topicName, Seq.fill(4)(notDraining))
+    TestUtils.waitUntilTrue(() => {
+      try {
+        val earliest = client.listOffsets(util.Map.of(tp3, OffsetSpec.earliest(), tp2, OffsetSpec.earliest())).all().get()
+        val latest = client.listOffsets(util.Map.of(tp3, OffsetSpec.latest(), tp2, OffsetSpec.latest())).all().get()
+        earliest.get(tp3).offset == 5L && latest.get(tp3).offset == 5L &&
+          earliest.get(tp2).offset == 0L && latest.get(tp2).offset == 0L
+      } catch {
+        case _: ExecutionException => false
+      }
+    }, "The recreated partitions do not start at the final offsets of the removed ones")
+
+    val metadata = producer.send(new ProducerRecord[Array[Byte], Array[Byte]](topicName, 3,
+      "key-5".getBytes, "value-5".getBytes)).get()
+    assertEquals(5L, metadata.offset, "The first new record continues at the final offset of the removed partition")
   }
 
   @ParameterizedTest(name = TestInfoUtils.TestWithParameterizedGroupProtocolNames)
@@ -4695,7 +4975,8 @@ class PlaintextAdminIntegrationTest extends BaseAdminIntegrationTest {
     client = createAdminClient
 
     val topicName = "delete-partitions-offset-cleanup-test"
-    createTopic(topicName, numPartitions = 4, replicationFactor = 1)
+    createTopic(topicName, numPartitions = 4, replicationFactor = 1, topicConfig = removeImmediatelyConfig)
+    val partitions = (0 until 4).map(p => new TopicPartition(topicName, p))
 
     // Produce records to all partitions
     val producer = createProducer()
@@ -4718,7 +4999,7 @@ class PlaintextAdminIntegrationTest extends BaseAdminIntegrationTest {
     consumerConfigs.put(ConsumerConfig.GROUP_PROTOCOL_CONFIG, groupProtocol)
     val consumer = new KafkaConsumer(consumerConfigs, new ByteArrayDeserializer, new ByteArrayDeserializer)
     try {
-      val allPartitions = (0 until 4).map(p => new TopicPartition(topicName, p)).toSet.asJava
+      val allPartitions = partitions.toSet.asJava
       consumer.assign(allPartitions)
       consumer.seekToBeginning(allPartitions)
 
@@ -4729,8 +5010,9 @@ class PlaintextAdminIntegrationTest extends BaseAdminIntegrationTest {
         consumed >= 12
       }, "Consumer should consume all 12 records")
 
-      // Commit offsets for all partitions
+      // The group has read every partition to its end, except partition 3, where it is behind.
       consumer.commitSync()
+      consumer.commitSync(util.Map.of(partitions(3), new OffsetAndMetadata(1L)))
     } finally {
       consumer.close()
     }
@@ -4738,60 +5020,25 @@ class PlaintextAdminIntegrationTest extends BaseAdminIntegrationTest {
     // Verify offsets exist for all partitions
     val offsets = client.listConsumerGroupOffsets(groupId).partitionsToOffsetAndMetadata().get()
     assertEquals(4, offsets.size(), s"Expected offsets for 4 partitions but got ${offsets.size()}")
-    for (partition <- 0 until 4) {
-      val tp = new TopicPartition(topicName, partition)
-      assertTrue(offsets.containsKey(tp), s"Expected offset for $tp")
-    }
+    assertEquals(3L, offsets.get(partitions(2)).offset)
+    assertEquals(1L, offsets.get(partitions(3)).offset)
 
-    // Delete partitions to reduce from 4 to 2
-    val deleteResult = client.deletePartitions(util.Map.of(topicName, Integer.valueOf(2)),
-      new DeletePartitionsOptions())
-    deleteResult.all().get()
+    // Delete partitions to reduce from 4 to 2, and wait until they are removed
+    decreasePartitionsTo(topicName, 2).all().get()
+    waitForDrainStates(topicName, Seq(notDraining, notDraining))
 
-    // After partition deletion completes, offsets for deleted partitions (2,3) should be removed
-    // Note: this cleanup happens when the partition is fully removed (not just draining)
-    // For now, verify the API call succeeded and offsets for remaining partitions still exist
-    val remainingOffsets = client.listConsumerGroupOffsets(groupId).partitionsToOffsetAndMetadata().get()
-    val tp0 = new TopicPartition(topicName, 0)
-    val tp1 = new TopicPartition(topicName, 1)
-    assertTrue(remainingOffsets.containsKey(tp0), "Offset for partition 0 should still exist")
-    assertTrue(remainingOffsets.containsKey(tp1), "Offset for partition 1 should still exist")
-  }
-
-  @Test
-  def testDeletePartitionsSameCountIsNoOp(): Unit = {
-    client = createAdminClient
-
-    val topicName = "delete-partitions-same-count-topic"
-    createTopic(topicName, numPartitions = 4, replicationFactor = 1)
-
-    // Try to "reduce" to the same count (4 -> 4) - should fail because
-    // there are no partitions to delete
-    val result = client.deletePartitions(util.Map.of(topicName, Integer.valueOf(4)),
-      new DeletePartitionsOptions())
-    val e = assertThrows(classOf[ExecutionException], () => result.values().get(topicName).get())
-    assertInstanceOf(classOf[InvalidDeletePartitionCountException], e.getCause)
-  }
-
-  @Test
-  def testDeletePartitionsPartialFailure(): Unit = {
-    client = createAdminClient
-
-    val validTopic = "delete-partitions-partial-valid"
-    createTopic(validTopic, numPartitions = 4, replicationFactor = 1)
-
-    // One valid topic, one nonexistent — per-topic results should reflect individual outcomes
-    val result = client.deletePartitions(
-      util.Map.of(validTopic, Integer.valueOf(2), "nonexistent-topic", Integer.valueOf(1)),
-      new DeletePartitionsOptions())
-
-    // Valid topic should succeed
-    result.values().get(validTopic).get()
-
-    // Nonexistent topic should fail
-    val e = assertThrows(classOf[ExecutionException], () =>
-      result.values().get("nonexistent-topic").get())
-    assertInstanceOf(classOf[UnknownTopicOrPartitionException], e.getCause)
+    // The offset of partition 3 is removed, because it was behind the final offset of the partition. The offset
+    // of partition 2 equals the final offset and is kept: if the ID is created again, the group continues with
+    // its first new record.
+    var remainingOffsets: util.Map[TopicPartition, OffsetAndMetadata] = null
+    TestUtils.waitUntilTrue(() => {
+      remainingOffsets = client.listConsumerGroupOffsets(groupId).partitionsToOffsetAndMetadata().get()
+      !remainingOffsets.containsKey(partitions(3))
+    }, s"The offset of the removed partition 3 was not cleaned up: $remainingOffsets", waitTimeMs = 60000)
+    assertEquals(3L, remainingOffsets.get(partitions(0)).offset, "Offset for partition 0 should still exist")
+    assertEquals(3L, remainingOffsets.get(partitions(1)).offset, "Offset for partition 1 should still exist")
+    assertEquals(3L, remainingOffsets.get(partitions(2)).offset,
+      "The offset that equals the final offset of the removed partition 2 should still exist")
   }
 }
 
