@@ -32,6 +32,7 @@ import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.common.KafkaFuture;
 import org.apache.kafka.common.Node;
+import org.apache.kafka.common.PartitionDrainState;
 import org.apache.kafka.common.TopicPartitionInfo;
 import org.apache.kafka.common.Uuid;
 import org.apache.kafka.common.config.ConfigResource;
@@ -918,7 +919,155 @@ public class InternalTopicManagerTest {
         assertEquals(valid ? Collections.emptySet() : Set.of(topic1), result.misconfigurationsForTopics().keySet());
     }
 
+    private static Stream<Arguments> drainingPartitionCases() {
+        final List<Arguments> cases = new ArrayList<>();
+        for (final String topicType : List.of("unwindowed", "windowed", "versioned", "repartition")) {
+            for (final PartitionDrainState state : PartitionDrainState.values()) {
+                if (state != PartitionDrainState.NOT_DRAINING) {
+                    cases.add(Arguments.of(topicType, state));
+                }
+            }
+        }
+        return cases.stream();
+    }
+
+    @ParameterizedTest
+    @MethodSource("drainingPartitionCases")
+    public void shouldCountDrainingPartitionsWhenMakingTopicsReady(final String topicType, final PartitionDrainState state) {
+        // The topic needs two partitions and has two. One of them is draining: it is still there until it is removed.
+        final InternalTopicConfig topicConfig = setupPartitionCountTestTopic(topicType, drainingTail(2, 1, state));
+
+        assertEquals(Collections.emptySet(), internalTopicManager.makeReady(Map.of(topic1, topicConfig)));
+    }
+
+    @ParameterizedTest
+    @MethodSource("drainingPartitionCases")
+    public void shouldCountDrainingPartitionsDuringValidation(final String topicType, final PartitionDrainState state) {
+        final InternalTopicConfig topicConfig = setupPartitionCountTestTopic(topicType, drainingTail(2, 1, state));
+
+        final ValidationResult result = internalTopicManager.validate(Map.of(topic1, topicConfig));
+
+        assertEquals(Collections.emptySet(), result.missingTopics());
+        assertEquals(Collections.emptyMap(), result.misconfigurationsForTopics());
+    }
+
+    @ParameterizedTest
+    @MethodSource("drainingPartitionCases")
+    public void shouldCountDrainingSurplusPartitionsWhenMakingTopicsReady(final String topicType, final PartitionDrainState state) {
+        // The topic needs two partitions and has three, of which the last one is draining. A changelog may have
+        // surplus partitions; a repartition topic has the wrong count for as long as the partition is there.
+        final InternalTopicConfig topicConfig = setupPartitionCountTestTopic(topicType, drainingTail(3, 2, state));
+
+        if (topicType.equals("repartition")) {
+            final StreamsException exception =
+                assertThrows(StreamsException.class, () -> internalTopicManager.makeReady(Map.of(topic1, topicConfig)));
+            assertTrue(exception.getMessage().contains("expected: 2; actual: 3"), exception.getMessage());
+        } else {
+            assertEquals(Collections.emptySet(), internalTopicManager.makeReady(Map.of(topic1, topicConfig)));
+        }
+    }
+
+    @ParameterizedTest
+    @MethodSource("drainingPartitionCases")
+    public void shouldCountDrainingSurplusPartitionsDuringValidation(final String topicType, final PartitionDrainState state) {
+        final InternalTopicConfig topicConfig = setupPartitionCountTestTopic(topicType, drainingTail(3, 2, state));
+
+        final ValidationResult result = internalTopicManager.validate(Map.of(topic1, topicConfig));
+
+        assertEquals(Collections.emptySet(), result.missingTopics());
+        assertEquals(topicType.equals("repartition") ? Set.of(topic1) : Collections.emptySet(),
+            result.misconfigurationsForTopics().keySet());
+    }
+
+    @ParameterizedTest
+    @MethodSource("topicTypes")
+    public void shouldNameTopicAndPartitionCountsWhenMakingTopicReadyThatLostPartitions(final String topicType) {
+        final InternalTopicConfig topicConfig = setupPartitionCountTestTopic(topicType, 1);
+
+        final StreamsException exception =
+            assertThrows(StreamsException.class, () -> internalTopicManager.makeReady(Map.of(topic1, topicConfig)));
+
+        assertEquals("Existing internal topic " + topic1 + " has invalid partitions: expected: 2; actual: 1. " +
+            "Use 'org.apache.kafka.tools.StreamsResetter' tool to clean up invalid topics before processing.", exception.getMessage());
+        // The missing partition is not created: the topic is left as it is.
+        assertEquals(1, describedPartitionCount(topic1));
+    }
+
+    @ParameterizedTest
+    @MethodSource("topicTypes")
+    public void shouldNameTopicAndPartitionCountsWhenValidatingTopicThatLostPartitions(final String topicType) {
+        final InternalTopicConfig topicConfig = setupPartitionCountTestTopic(topicType, 1);
+
+        final ValidationResult result = internalTopicManager.validate(Map.of(topic1, topicConfig));
+
+        assertEquals(Collections.emptySet(), result.missingTopics());
+        assertEquals(Map.of(topic1, List.of("Internal topic " + topic1 + " requires 2 partitions, " +
+            "but the existing topic on the broker has 1 partitions.")), result.misconfigurationsForTopics());
+    }
+
+    private static Stream<Arguments> topicTypes() {
+        return Stream.of(Arguments.of("unwindowed"), Arguments.of("windowed"), Arguments.of("versioned"), Arguments.of("repartition"));
+    }
+
+    @Test
+    public void shouldMakeChangelogWithSurplusPartitionsReadyTogetherWithMissingAndExactTopics() {
+        // After a source shrank, one rebalance can find a changelog with surplus partitions, a changelog with the
+        // exact count and a changelog that does not exist yet.
+        final InternalTopicConfig surplus = setupUnwindowedUnversionedChangelogTopicConfig(topic1, 2);
+        final InternalTopicConfig exact = setupUnwindowedUnversionedChangelogTopicConfig(topic2, 2);
+        final InternalTopicConfig missing = setupUnwindowedUnversionedChangelogTopicConfig(topic3, 2);
+        mockAdminClient.addTopic(false, topic1, drainingTail(4, 4, PartitionDrainState.NOT_DRAINING), unwindowedUnversionedChangelogConfig());
+        mockAdminClient.addTopic(false, topic2, drainingTail(2, 2, PartitionDrainState.NOT_DRAINING), unwindowedUnversionedChangelogConfig());
+        final Map<String, InternalTopicConfig> topics = new HashMap<>();
+        topics.put(topic1, surplus);
+        topics.put(topic2, exact);
+        topics.put(topic3, missing);
+
+        final Set<String> created = internalTopicManager.makeReady(topics);
+
+        assertEquals(Set.of(topic3), created);
+        assertEquals(4, describedPartitionCount(topic1));
+        assertEquals(2, describedPartitionCount(topic3));
+    }
+
+    @Test
+    public void shouldDescribeDrainingPartitionsOfTopic() {
+        mockAdminClient.addTopic(false, topic1, drainingTail(3, 1, PartitionDrainState.WRITES_FENCED), Collections.emptyMap());
+
+        final Map<String, List<TopicPartitionInfo>> partitions = internalTopicManager.getTopicPartitionInfo(Collections.singleton(topic1));
+
+        assertEquals(3, partitions.get(topic1).size());
+        assertFalse(partitions.get(topic1).get(0).isDraining());
+        assertTrue(partitions.get(topic1).get(1).isDraining());
+        assertTrue(partitions.get(topic1).get(2).isDraining());
+        assertEquals(Map.of(topic1, 3), internalTopicManager.getNumPartitions(Collections.singleton(topic1), new HashSet<>()));
+    }
+
+    private int describedPartitionCount(final String topic) {
+        try {
+            return mockAdminClient.describeTopics(Collections.singleton(topic)).allTopicNames().get().get(topic).partitions().size();
+        } catch (final Exception e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    /**
+     * @param firstDraining the partitions from this ID on are draining in the given state
+     */
+    private List<TopicPartitionInfo> drainingTail(final int partitions, final int firstDraining, final PartitionDrainState state) {
+        return IntStream.range(0, partitions)
+            .mapToObj(partition -> partition < firstDraining ?
+                new TopicPartitionInfo(partition, broker1, singleReplica, Collections.emptyList()) :
+                new TopicPartitionInfo(partition, broker1, singleReplica, Collections.emptyList(), Collections.emptyList(),
+                    Collections.emptyList(), state, 1000L, 2000L))
+            .collect(Collectors.toList());
+    }
+
     private InternalTopicConfig setupPartitionCountTestTopic(final String topicType, final int actualPartitions) {
+        return setupPartitionCountTestTopic(topicType, drainingTail(actualPartitions, actualPartitions, PartitionDrainState.NOT_DRAINING));
+    }
+
+    private InternalTopicConfig setupPartitionCountTestTopic(final String topicType, final List<TopicPartitionInfo> actualPartitions) {
         final InternalTopicConfig topicConfig;
         final Map<String, String> brokerConfig;
         switch (topicType) {
@@ -941,9 +1090,7 @@ public class InternalTopicManagerTest {
             default:
                 throw new IllegalArgumentException("Unknown topic type " + topicType);
         }
-        mockAdminClient.addTopic(false, topic1, IntStream.range(0, actualPartitions)
-            .mapToObj(partition -> new TopicPartitionInfo(partition, broker1, singleReplica, Collections.emptyList()))
-            .collect(Collectors.toList()), brokerConfig);
+        mockAdminClient.addTopic(false, topic1, actualPartitions, brokerConfig);
         return topicConfig;
     }
 

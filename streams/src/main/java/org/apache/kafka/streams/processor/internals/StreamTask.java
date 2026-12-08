@@ -598,6 +598,12 @@ public class StreamTask extends AbstractTask implements ProcessorNodePunctuator,
     public void updateInputPartitions(final Set<TopicPartition> topicPartitions, final Map<String, List<String>> allTopologyNodesToSourceTopics) {
         super.updateInputPartitions(topicPartitions, allTopologyNodesToSourceTopics);
         partitionGroup.updatePartitions(topicPartitions, recordQueueCreator::createQueue);
+        // A task can lose an input partition and keep others, for example when one of its source topics loses the
+        // partition while another keeps it. The consumer no longer has the lost partition, so nothing is committed
+        // for it and its position must not be asked for.
+        consumedOffsets.keySet().retainAll(topicPartitions);
+        committedOffsets.keySet().retainAll(topicPartitions);
+        nextOffsetsAndMetadataToBeConsumed.keySet().retainAll(topicPartitions);
         processorContext.processorMetadata().setNeedsCommit(true);
     }
 

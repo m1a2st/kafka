@@ -289,11 +289,97 @@ public class ClientStateTest {
     }
 
     @Test
-    public void shouldThrowWhenSomeOwnedPartitionsAreNotRecognizedWhenInitializingPrevTasks() {
+    public void shouldIgnoreOwnedPartitionsThatNoTaskReadsWhenInitializingPrevTasks() {
+        // A consumer keeps reporting a partition that was removed from its topic until it is revoked. No task reads
+        // the partition any more, so its previous ownership counts for nothing.
         final Map<TopicPartition, TaskId> taskForPartitionMap = Map.of(TP_0_1, TASK_0_1);
         client.addOwnedPartitions(Set.of(TP_0_0), "c1");
         client.addPreviousTasksAndOffsetSums("c1", Map.of());
-        assertThrows(IllegalStateException.class, () -> client.initializePrevTasks(taskForPartitionMap, false));
+        client.initializePrevTasks(taskForPartitionMap, false);
+        assertTrue(client.prevActiveTasks().isEmpty());
+        assertTrue(client.previousAssignedTasks().isEmpty());
+        assertTrue(client.prevStandbyTasks().isEmpty());
+        assertNull(client.previousOwnerForPartition(TP_0_0));
+    }
+
+    @Test
+    public void shouldKeepRecognizedOwnedPartitionsAndIgnoreTheOthersWhenInitializingPrevTasks() {
+        final Map<TopicPartition, TaskId> taskForPartitionMap = Map.of(TP_0_1, TASK_0_1);
+        client.addOwnedPartitions(Set.of(TP_0_0, TP_0_1), "c1");
+        client.addPreviousTasksAndOffsetSums("c1", Map.of());
+        client.initializePrevTasks(taskForPartitionMap, false);
+        assertEquals(Set.of(TASK_0_1), client.prevActiveTasks());
+        assertEquals("c1", client.previousOwnerForPartition(TP_0_1));
+        assertNull(client.previousOwnerForPartition(TP_0_0));
+    }
+
+    @Test
+    public void shouldInitializeStandbyTasksFromOffsetSumsWhenEveryOwnedPartitionWasRemoved() {
+        // The client was active for a partition that was removed and standby for the tasks that remain. Its only
+        // owned partition is ignored, and its offset sums are still used.
+        final Map<TopicPartition, TaskId> taskForPartitionMap = mkMap(mkEntry(TP_0_0, TASK_0_0), mkEntry(TP_0_1, TASK_0_1));
+        client.addOwnedPartitions(Set.of(TP_0_2), "c1");
+        client.addPreviousTasksAndOffsetSums("c1", mkMap(mkEntry(TASK_0_0, 50L), mkEntry(TASK_0_1, 100L)));
+
+        client.initializePrevTasks(taskForPartitionMap, false);
+
+        assertTrue(client.prevActiveTasks().isEmpty());
+        assertEquals(Set.of(TASK_0_0, TASK_0_1), client.prevStandbyTasks());
+        assertEquals(Set.of(TASK_0_0, TASK_0_1), client.previousAssignedTasks());
+        assertNull(client.previousOwnerForPartition(TP_0_2));
+        assertEquals(Set.of(TASK_0_0, TASK_0_1), client.prevOwnedStatefulTasksByConsumer("c1"));
+        assertTrue(client.prevOwnedActiveTasksByConsumer().isEmpty());
+
+        client.computeTaskLags(PID_1, mkMap(mkEntry(TASK_0_0, 500L), mkEntry(TASK_0_1, 1000L)));
+        assertEquals(450L, client.lagFor(TASK_0_0));
+        assertEquals(900L, client.lagFor(TASK_0_1));
+    }
+
+    @Test
+    public void shouldKeepOwnershipOfConsumerWithRemainingPartitionsWhenAnotherConsumerOwnedOnlyRemovedPartitions() {
+        // Two threads of one instance: the first one owned the partition that was removed, the second one a
+        // partition that remains.
+        final Map<TopicPartition, TaskId> taskForPartitionMap = Map.of(TP_0_1, TASK_0_1);
+        client.addOwnedPartitions(Set.of(TP_0_0), "c1");
+        client.addOwnedPartitions(Set.of(TP_0_1), "c2");
+        client.addPreviousTasksAndOffsetSums("c1", Map.of());
+        client.addPreviousTasksAndOffsetSums("c2", Map.of());
+
+        client.initializePrevTasks(taskForPartitionMap, false);
+
+        assertEquals(Set.of(TASK_0_1), client.prevActiveTasks());
+        assertEquals(Map.of("c2", Set.of(TASK_0_1)), client.prevOwnedActiveTasksByConsumer());
+        assertEquals("c2", client.previousOwnerForPartition(TP_0_1));
+        assertNull(client.previousOwnerForPartition(TP_0_0));
+    }
+
+    @Test
+    public void shouldIgnoreRemovedPartitionOfTaskThatKeepsAnotherPartition() {
+        // The task reads two topics, and only one of them lost the partition of the task.
+        final Map<TopicPartition, TaskId> taskForPartitionMap = Map.of(TP_1_1, TASK_0_1);
+        client.addOwnedPartitions(Set.of(TP_0_1, TP_1_1), "c1");
+        client.addPreviousTasksAndOffsetSums("c1", Map.of());
+
+        client.initializePrevTasks(taskForPartitionMap, false);
+
+        assertEquals(Set.of(TASK_0_1), client.prevActiveTasks());
+        assertEquals(Map.of("c1", Set.of(TASK_0_1)), client.prevOwnedActiveTasksByConsumer());
+        assertEquals("c1", client.previousOwnerForPartition(TP_1_1));
+        assertNull(client.previousOwnerForPartition(TP_0_1));
+    }
+
+    @Test
+    public void shouldIgnoreEveryOwnedPartitionWhenNoTaskIsLeft() {
+        client.addOwnedPartitions(Set.of(TP_0_0, TP_0_1, TP_0_2), "c1");
+        client.addPreviousTasksAndOffsetSums("c1", Map.of());
+
+        client.initializePrevTasks(Map.of(), false);
+
+        assertTrue(client.prevActiveTasks().isEmpty());
+        assertTrue(client.prevOwnedActiveTasksByConsumer().isEmpty());
+        assertNull(client.previousOwnerForPartition(TP_0_0));
+        assertNull(client.previousOwnerForPartition(TP_0_1));
+        assertNull(client.previousOwnerForPartition(TP_0_2));
     }
 
     @Test

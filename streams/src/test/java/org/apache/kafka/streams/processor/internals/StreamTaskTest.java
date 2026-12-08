@@ -3018,6 +3018,243 @@ public class StreamTaskTest {
     }
 
     @Test
+    public void shouldNotCheckPositionOfPartitionThatIsNoLongerAnInput() {
+        when(stateManager.taskId()).thenReturn(taskId);
+        when(stateManager.taskType()).thenReturn(TaskType.ACTIVE);
+        task = createStatelessTask(createConfig(AT_LEAST_ONCE, "-1"));
+        task.initializeIfNeeded();
+        task.completeRestoration(noOpResetter -> { });
+
+        // the task has read both of its input partitions and committed
+        task.addRecords(partition1, singletonList(getConsumerRecordWithOffsetAsTimestamp(partition1, 0)));
+        task.addRecords(partition2, singletonList(getConsumerRecordWithOffsetAsTimestamp(partition2, 0)));
+        assertTrue(task.process(0L));
+        assertTrue(task.process(0L));
+        task.prepareCommit(true);
+        task.postCommit(false);
+        assertFalse(task.commitNeeded());
+
+        // partition2 is removed from its topic while topic1 keeps the partition with this ID: the task stays,
+        // and both the consumer and the task are left with partition1
+        consumer.assign(singletonList(partition1));
+        task.updateInputPartitions(Set.of(partition1), mkMap(
+            mkEntry(source1.name(), singletonList(topic1)),
+            mkEntry(source2.name(), singletonList(topic2)))
+        );
+        task.prepareCommit(true);
+        task.postCommit(false);
+
+        assertEquals(Set.of(partition1), task.inputPartitions());
+        // the next commit check must only look at the partition that the task still reads
+        assertFalse(task.commitNeeded());
+    }
+
+    /**
+     * A stateless task that has read one record from each of its two input partitions and committed.
+     */
+    private void createTaskThatHasReadAndCommittedBothPartitions() {
+        when(stateManager.taskId()).thenReturn(taskId);
+        when(stateManager.taskType()).thenReturn(TaskType.ACTIVE);
+        // idle disabled (-1) so the task processes one partition without waiting for the other
+        task = createStatelessTask(createConfig(AT_LEAST_ONCE, "-1"));
+        task.initializeIfNeeded();
+        task.completeRestoration(noOpResetter -> { });
+
+        task.addRecords(partition1, singletonList(getConsumerRecordWithOffsetAsTimestampWithLeaderEpoch(partition1, 0L, 0)));
+        task.addRecords(partition2, singletonList(getConsumerRecordWithOffsetAsTimestampWithLeaderEpoch(partition2, 0L, 0)));
+        task.updateNextOffsets(partition1, new OffsetAndMetadata(1L, Optional.of(0), ""));
+        task.updateNextOffsets(partition2, new OffsetAndMetadata(1L, Optional.of(0), ""));
+        assertTrue(task.process(0L));
+        assertTrue(task.process(0L));
+        assertEquals(Set.of(partition1, partition2), task.prepareCommit(true).keySet());
+        task.postCommit(false);
+        task.updateCommittedOffsets(partition1, 1L);
+        task.updateCommittedOffsets(partition2, 1L);
+    }
+
+    /**
+     * partition2 is removed from its topic while topic1 keeps the partition with this ID: the task stays, and both
+     * the consumer and the task are left with partition1.
+     */
+    private void loseSecondPartition() {
+        consumer.assign(singletonList(partition1));
+        task.updateInputPartitions(Set.of(partition1), mkMap(
+            mkEntry(source1.name(), singletonList(topic1)),
+            mkEntry(source2.name(), singletonList(topic2)))
+        );
+    }
+
+    @Test
+    public void shouldKeepProcessingAndCommittingRemainingPartitionAfterLosingAnInputPartition() {
+        createTaskThatHasReadAndCommittedBothPartitions();
+
+        loseSecondPartition();
+
+        assertEquals(Set.of(partition1), task.inputPartitions());
+        assertEquals(Set.of(partition1), task.committedOffsets().keySet());
+        assertFalse(task.commitNeeded());
+
+        // the task goes on with the partition that it still has
+        task.addRecords(partition1, singletonList(getConsumerRecordWithOffsetAsTimestampWithLeaderEpoch(partition1, 1L, 0)));
+        task.updateNextOffsets(partition1, new OffsetAndMetadata(2L, Optional.of(0), ""));
+        assertTrue(task.process(0L));
+        assertTrue(task.commitNeeded());
+
+        // and commits for that partition only, although the change of its inputs makes it commit for all of them
+        final Map<TopicPartition, OffsetAndMetadata> committed = task.prepareCommit(true);
+        assertEquals(Set.of(partition1), committed.keySet());
+        assertEquals(2L, committed.get(partition1).offset());
+        task.postCommit(false);
+        assertFalse(task.commitNeeded());
+
+        // a commit without a change of the inputs is for the remaining partition as well
+        task.addRecords(partition1, singletonList(getConsumerRecordWithOffsetAsTimestampWithLeaderEpoch(partition1, 2L, 0)));
+        task.updateNextOffsets(partition1, new OffsetAndMetadata(3L, Optional.of(0), ""));
+        assertTrue(task.process(0L));
+        final Map<TopicPartition, OffsetAndMetadata> committedAgain = task.prepareCommit(true);
+        assertEquals(Set.of(partition1), committedAgain.keySet());
+        assertEquals(3L, committedAgain.get(partition1).offset());
+        task.postCommit(false);
+        assertFalse(task.commitNeeded());
+    }
+
+    @Test
+    public void shouldDropBufferedRecordsOfLostInputPartition() {
+        createTaskThatHasReadAndCommittedBothPartitions();
+        task.addRecords(partition1, singletonList(getConsumerRecordWithOffsetAsTimestampWithLeaderEpoch(partition1, 1L, 0)));
+        task.addRecords(partition2, asList(
+            getConsumerRecordWithOffsetAsTimestampWithLeaderEpoch(partition2, 1L, 0),
+            getConsumerRecordWithOffsetAsTimestampWithLeaderEpoch(partition2, 2L, 0)));
+        assertEquals(3, task.numBuffered());
+
+        loseSecondPartition();
+
+        // what was buffered for the lost partition is gone with it, and the record of the other partition is processed
+        assertEquals(1, task.numBuffered());
+        assertTrue(task.process(0L));
+        assertFalse(task.process(0L));
+        assertEquals(Set.of(partition1), task.prepareCommit(true).keySet());
+        task.postCommit(false);
+    }
+
+    @Test
+    public void shouldNotOfferLostRepartitionPartitionForPurging() {
+        when(stateManager.taskId()).thenReturn(taskId);
+        when(stateManager.taskType()).thenReturn(TaskType.ACTIVE);
+        final TopicPartition repartition = new TopicPartition("repartition", 1);
+        final ProcessorTopology topology = withRepartitionTopics(
+            asList(source1, source2),
+            mkMap(mkEntry(topic1, source1), mkEntry(repartition.topic(), source2)),
+            singleton(repartition.topic())
+        );
+        consumer.assign(asList(partition1, repartition));
+        consumer.updateBeginningOffsets(mkMap(mkEntry(repartition, 0L)));
+        final StreamsConfig config = createConfig();
+        final InternalProcessorContext<?, ?> context = new ProcessorContextImpl(taskId, config, stateManager, streamsMetrics, null);
+        task = new StreamTask(
+            taskId,
+            new HashSet<>(Set.of(partition1, repartition)),
+            topology,
+            consumer,
+            new TopologyConfig(null, config, new Properties()).getTaskConfig(),
+            streamsMetrics,
+            stateDirectory,
+            cache,
+            time,
+            stateManager,
+            recordCollector,
+            context,
+            logContext,
+            false
+        );
+        task.initializeIfNeeded();
+        task.completeRestoration(noOpResetter -> { });
+        task.updateCommittedOffsets(partition1, 5L);
+        task.updateCommittedOffsets(repartition, 10L);
+        assertEquals(Map.of(repartition, 10L), task.purgeableOffsets());
+
+        // the task keeps its repartition partition and loses the other one: nothing changes for purging
+        consumer.assign(singletonList(repartition));
+        task.updateInputPartitions(Set.of(repartition), mkMap(
+            mkEntry(source1.name(), singletonList(topic1)),
+            mkEntry(source2.name(), singletonList(repartition.topic())))
+        );
+        assertEquals(Map.of(repartition, 10L), task.purgeableOffsets());
+        assertEquals(Map.of(repartition, 10L), task.committedOffsets());
+
+        // the task loses its repartition partition: no records are deleted from a partition that it does not read
+        consumer.assign(singletonList(partition1));
+        task.updateInputPartitions(Set.of(partition1), mkMap(
+            mkEntry(source1.name(), singletonList(topic1)),
+            mkEntry(source2.name(), singletonList(repartition.topic())))
+        );
+        assertEquals(Map.of(), task.purgeableOffsets());
+        assertEquals(Map.of(), task.committedOffsets());
+    }
+
+    @Test
+    public void shouldNotCheckPositionAgainstEarlierOffsetOfPartitionThatWasLostAndAddedBack() {
+        createTaskThatHasReadAndCommittedBothPartitions();
+        loseSecondPartition();
+        task.prepareCommit(true);
+        task.postCommit(false);
+
+        // the partition ID is created again and continues at a later offset than the one that the task had consumed
+        consumer.assign(asList(partition1, partition2));
+        consumer.updateBeginningOffsets(mkMap(mkEntry(partition1, 0L), mkEntry(partition2, 5L)));
+        consumer.seek(partition2, 5L);
+        task.updateInputPartitions(Set.of(partition1, partition2), mkMap(
+            mkEntry(source1.name(), singletonList(topic1)),
+            mkEntry(source2.name(), singletonList(topic2)))
+        );
+
+        assertEquals(Set.of(partition1, partition2), task.inputPartitions());
+        // Nothing of the partition has been read since it came back. With the offset that the task had consumed
+        // before, the position of the consumer would look like progress that has to be committed.
+        assertFalse(task.commitNeeded());
+        assertFalse(task.committedOffsets().containsKey(partition2));
+
+        // the task reads the partition from where it now starts
+        task.addRecords(partition2, singletonList(getConsumerRecordWithOffsetAsTimestampWithLeaderEpoch(partition2, 5L, 1)));
+        task.updateNextOffsets(partition2, new OffsetAndMetadata(6L, Optional.of(1), ""));
+        assertTrue(task.process(0L));
+        assertTrue(task.commitNeeded());
+        final Map<TopicPartition, OffsetAndMetadata> committed = task.prepareCommit(true);
+        assertEquals(6L, committed.get(partition2).offset());
+        task.postCommit(false);
+        assertFalse(task.commitNeeded());
+    }
+
+    @Test
+    public void shouldNotCommitEarlierNextOffsetOfPartitionThatWasLostAndAddedBack() {
+        createTaskThatHasReadAndCommittedBothPartitions();
+        loseSecondPartition();
+        task.prepareCommit(true);
+        task.postCommit(false);
+
+        // the partition ID is created again and has not been read yet
+        consumer.assign(asList(partition1, partition2));
+        consumer.updateBeginningOffsets(mkMap(mkEntry(partition1, 0L), mkEntry(partition2, 5L)));
+        consumer.seek(partition2, 5L);
+        task.updateInputPartitions(Set.of(partition1, partition2), mkMap(
+            mkEntry(source1.name(), singletonList(topic1)),
+            mkEntry(source2.name(), singletonList(topic2)))
+        );
+
+        // the task processes a record of the other partition and commits for all of its inputs
+        task.addRecords(partition1, singletonList(getConsumerRecordWithOffsetAsTimestampWithLeaderEpoch(partition1, 1L, 0)));
+        task.updateNextOffsets(partition1, new OffsetAndMetadata(2L, Optional.of(0), ""));
+        assertTrue(task.process(0L));
+        final Map<TopicPartition, OffsetAndMetadata> committed = task.prepareCommit(true);
+
+        assertEquals(2L, committed.get(partition1).offset());
+        // The next offset that the task remembered for the partition before it was lost (1) is below the offset at
+        // which the partition now starts (5) and must not be committed for it.
+        assertFalse(committed.containsKey(partition2) && committed.get(partition2).offset() < 5L,
+            "Committed an offset from before the partition was lost: " + committed.get(partition2));
+    }
+
+    @Test
     public void shouldThrowIfCleanClosingDirtyTask() {
         when(stateManager.taskId()).thenReturn(taskId);
         when(stateManager.taskType()).thenReturn(TaskType.ACTIVE);

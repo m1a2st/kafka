@@ -29,6 +29,7 @@ import java.time.Instant;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -493,14 +494,19 @@ public class ClientState {
         // 1) COOPERATIVE clients on version 2.4-2.5 do not encode active tasks at all and rely on ownedPartitions
         // 2) future client during version probing, when we can't decode the future subscription info's prev tasks
         // 3) stateless tasks are not encoded in the task lags, and must be figured out from the ownedPartitions
-        for (final Map.Entry<TopicPartition, String> partitionEntry : ownedPartitions.entrySet()) {
+        final Iterator<Map.Entry<TopicPartition, String>> ownedPartitionIterator = ownedPartitions.entrySet().iterator();
+        while (ownedPartitionIterator.hasNext()) {
+            final Map.Entry<TopicPartition, String> partitionEntry = ownedPartitionIterator.next();
             final TopicPartition tp = partitionEntry.getKey();
             final TaskId task = taskForPartitionMap.get(tp);
             if (task != null) {
                 addPreviousActiveTask(task);
                 previousActiveTasks.consumerToTaskIds().computeIfAbsent(partitionEntry.getValue(), k -> new HashSet<>()).add(task);
             } else {
-                LOG.error("No task found for topic partition {}", tp);
+                // The consumer still reports a partition that no task reads any more, for example because the
+                // partition was removed from its topic. It is not owned in any sense that matters for the assignment.
+                LOG.warn("No task found for topic partition {}; ignoring its previous ownership", tp);
+                ownedPartitionIterator.remove();
             }
         }
     }
