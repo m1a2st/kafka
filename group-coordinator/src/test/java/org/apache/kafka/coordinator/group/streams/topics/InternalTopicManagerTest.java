@@ -25,6 +25,7 @@ import org.apache.kafka.common.requests.StreamsGroupHeartbeatResponse.Status;
 import org.apache.kafka.common.utils.MockTime;
 import org.apache.kafka.coordinator.common.runtime.KRaftCoordinatorMetadataImage;
 import org.apache.kafka.coordinator.common.runtime.MetadataImageBuilder;
+import org.apache.kafka.coordinator.group.PartitionChanges;
 import org.apache.kafka.coordinator.group.generated.StreamsGroupTopologyValue;
 import org.apache.kafka.coordinator.group.generated.StreamsGroupTopologyValue.Subtopology;
 import org.apache.kafka.coordinator.group.streams.StreamsTopology;
@@ -238,6 +239,36 @@ class InternalTopicManagerTest {
         assertEquals(2, configured.stateChangelogTopics().get(STATE_CHANGELOG_TOPIC_1).numberOfPartitions());
         assertTrue(afterShrink.internalTopicsToBeCreated().isEmpty());
         assertEquals(3, shrunkImage.topics().getTopic(STATE_CHANGELOG_TOPIC_1).partitions().size());
+    }
+
+    @Test
+    void testSourcePartitionCreatedAgainAfterShrinkRestoresItsTask() {
+        final Uuid sourceId = Uuid.randomUuid();
+        final MetadataImage initialImage = new MetadataImageBuilder()
+            .addTopic(sourceId, SOURCE_TOPIC_1, 3)
+            .addTopic(Uuid.randomUuid(), STATE_CHANGELOG_TOPIC_1, 3)
+            .build();
+        final Subtopology subtopology = new Subtopology().setSubtopologyId(SUBTOPOLOGY_1)
+            .setSourceTopics(List.of(SOURCE_TOPIC_1))
+            .setStateChangelogTopics(List.of(new StreamsGroupTopologyValue.TopicInfo().setName(STATE_CHANGELOG_TOPIC_1)));
+        final StreamsTopology topology = new StreamsTopology(1, Map.of(SUBTOPOLOGY_1, subtopology));
+
+        // The source topic shrinks to two partitions and grows to three again. The changelog topic keeps its
+        // three partitions throughout.
+        final MetadataImage shrunkImage = PartitionChanges.on(initialImage).remove(sourceId, 2, 17L).image();
+        final MetadataImage regrownImage = PartitionChanges.on(shrunkImage).recreate(sourceId, 2, 4, 17L).image();
+        final ConfiguredTopology afterShrink = InternalTopicManager.configureTopics(LOG, "test-group", "test-member", 1,
+            topology, new KRaftCoordinatorMetadataImage(shrunkImage), TIME);
+        final ConfiguredTopology afterGrowth = InternalTopicManager.configureTopics(LOG, "test-group", "test-member", 2,
+            topology, new KRaftCoordinatorMetadataImage(regrownImage), TIME);
+
+        assertEquals(2, afterShrink.subtopologies().orElseThrow().get(SUBTOPOLOGY_1).numberOfTasks());
+        assertEquals(Optional.empty(), afterGrowth.topicConfigurationException());
+        assertTrue(afterGrowth.isReady());
+        final ConfiguredSubtopology configured = afterGrowth.subtopologies().orElseThrow().get(SUBTOPOLOGY_1);
+        assertEquals(3, configured.numberOfTasks());
+        assertEquals(3, configured.stateChangelogTopics().get(STATE_CHANGELOG_TOPIC_1).numberOfPartitions());
+        assertTrue(afterGrowth.internalTopicsToBeCreated().isEmpty());
     }
 
     @Test

@@ -20,28 +20,21 @@ import org.apache.kafka.common.Uuid;
 import org.apache.kafka.common.message.OffsetCommitRequestData;
 import org.apache.kafka.common.message.OffsetFetchRequestData;
 import org.apache.kafka.common.message.OffsetFetchResponseData;
-import org.apache.kafka.common.metadata.PartitionDrainingRecord;
-import org.apache.kafka.common.metadata.PartitionRecord;
-import org.apache.kafka.common.metadata.RemovePartitionRecord;
-import org.apache.kafka.common.record.internal.RecordBatch;
 import org.apache.kafka.common.requests.TransactionResult;
 import org.apache.kafka.coordinator.common.runtime.CoordinatorMetadataImage;
 import org.apache.kafka.coordinator.common.runtime.CoordinatorRecord;
 import org.apache.kafka.coordinator.common.runtime.KRaftCoordinatorMetadataImage;
 import org.apache.kafka.coordinator.common.runtime.MetadataImageBuilder;
 import org.apache.kafka.coordinator.group.OffsetMetadataManagerTest.OffsetMetadataManagerTestContext;
-import org.apache.kafka.image.MetadataDelta;
 import org.apache.kafka.image.MetadataImage;
-import org.apache.kafka.image.MetadataProvenance;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.HashSet;
 import java.util.List;
-import java.util.OptionalInt;
-import java.util.OptionalLong;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -50,21 +43,31 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+/**
+ * The cleanup of the offsets of a removed partition together with transactional offset commits, and what
+ * happens to offsets once the partition ID exists again. Partition 2 of the topic was removed at the final
+ * offset 500.
+ */
 class OffsetPartitionDeletionReviewTest {
     private static final String GROUP = "deletion-review-group";
     private static final String TOPIC = "deletion-review-topic";
     private static final Uuid TOPIC_ID = new Uuid(7L, 11L);
+    private static final long FINAL_OFFSET = 500L;
+    private static final int RECREATED_START_LEADER_EPOCH = 5;
 
     @Test
-    void deletingOnePartitionPreservesTheRestOfAnOpenTransaction() {
+    void cleanupOfOnePartitionPreservesTheRestOfAnOpenTransaction() {
         OffsetMetadataManagerTestContext context = new OffsetMetadataManagerTestContext.Builder().build();
         context.commitOffset(GROUP, TOPIC, 2, 20L, 0);
         context.commitOffset(42L, GROUP, TOPIC, 2, 200L, 0, 0L);
         context.commitOffset(42L, GROUP, TOPIC, 0, 100L, 0, 0L);
         context.commitOffset(43L, GROUP, TOPIC, 2, 300L, 0, 0L);
         context.commitOffset(43L, GROUP, "other-topic", 2, 400L, 0, 0L);
+        context.offsetMetadataManager.onMetadataUpdate(removedImage());
 
-        context.offsetMetadataManager.onPartitionsDeleted(TOPIC, Set.of(2)).forEach(context::replay);
+        List<CoordinatorRecord> records = context.offsetMetadataManager.cleanupDeletedPartitions();
+        assertEquals(List.of(tombstone(GROUP)), records);
+        records.forEach(context::replay);
 
         assertFalse(context.hasOffset(GROUP, TOPIC, 2));
         assertNull(context.offsetMetadataManager.pendingTransactionalOffset(42L, GROUP, TOPIC, 2));
@@ -81,7 +84,7 @@ class OffsetPartitionDeletionReviewTest {
 
     @ParameterizedTest
     @EnumSource(TransactionResult.class)
-    void transactionCompletionBeforeTheSweepDoesNotHideDeletedOffsets(TransactionResult result) {
+    void transactionCompletionBeforeCleanupDoesNotHideTheOffsetsOfTheRemovedPartition(TransactionResult result) {
         OffsetMetadataManagerTestContext context = new OffsetMetadataManagerTestContext.Builder().build();
         context.commitOffset(GROUP, TOPIC, 2, 20L, 0);
         context.commitOffset(42L, GROUP, TOPIC, 2, 200L, 0, 0L);
@@ -100,12 +103,12 @@ class OffsetPartitionDeletionReviewTest {
 
     @ParameterizedTest
     @EnumSource(TransactionResult.class)
-    void aDelayedTransactionalAppendIsRemovedBeforeItsMarkerCanResurrectIt(TransactionResult result) {
+    void aTransactionalOffsetReplayedAfterTheRemovalIsCleanedBeforeItsMarker(TransactionResult result) {
         OffsetMetadataManagerTestContext context = new OffsetMetadataManagerTestContext.Builder().build();
         context.offsetMetadataManager.onMetadataUpdate(removedImage());
         assertTrue(context.offsetMetadataManager.cleanupDeletedPartitions().isEmpty());
 
-        // A request already validated on the broker can reach the coordinator after the deletion event.
+        // A position in the removed partition is committed after the cleanup of the removal has run.
         context.commitOffset(42L, GROUP, TOPIC, 2, 200L, 0, 0L);
         context.commitOffset(42L, GROUP, TOPIC, 0, 100L, 0, 0L);
         List<CoordinatorRecord> records = context.offsetMetadataManager.cleanupDeletedPartitions();
@@ -118,20 +121,35 @@ class OffsetPartitionDeletionReviewTest {
     }
 
     @Test
+    void aRegularCommitReplayedAfterTheRemovalIsCleanedByTheNextCleanup() {
+        OffsetMetadataManagerTestContext context = new OffsetMetadataManagerTestContext.Builder().build();
+        context.commitOffset(GROUP, TOPIC, 2, 20L, 0);
+        context.offsetMetadataManager.onMetadataUpdate(removedImage());
+        context.offsetMetadataManager.cleanupDeletedPartitions().forEach(context::replay);
+        assertFalse(context.hasOffset(GROUP, TOPIC, 2));
+
+        // Offsets do not have to wait for the offset retention to be removed.
+        context.commitOffset(GROUP, TOPIC, 2, 30L, 0);
+        context.commitOffset(GROUP, TOPIC, 1, 10L, 0);
+        List<CoordinatorRecord> records = context.offsetMetadataManager.cleanupDeletedPartitions();
+        assertEquals(List.of(tombstone(GROUP)), records);
+        records.forEach(context::replay);
+
+        assertFalse(context.hasOffset(GROUP, TOPIC, 2));
+        assertEquals(10L, context.offsetMetadataManager.offset(GROUP, TOPIC, 1).committedOffset);
+    }
+
+    @Test
     void drainingAndReopeningKeepCommittedAndPendingOffsets() {
         OffsetMetadataManagerTestContext context = new OffsetMetadataManagerTestContext.Builder().build();
         context.commitOffset(GROUP, TOPIC, 2, 20L, 0);
         context.commitOffset(42L, GROUP, TOPIC, 2, 200L, 0, 0L);
-        MetadataImage original = new MetadataImageBuilder().addTopic(TOPIC_ID, TOPIC, 3).build();
-        MetadataDelta draining = new MetadataDelta.Builder().setImage(original).build();
-        draining.replay(new PartitionDrainingRecord().setTopicId(TOPIC_ID).setPartitionId(2).setDeadlineMs(1000L));
-        MetadataImage drainingImage = draining.apply(MetadataProvenance.EMPTY);
+        MetadataImage drainingImage = PartitionChanges.on(original()).drain(TOPIC_ID, 2).image();
         context.offsetMetadataManager.onMetadataUpdate(new KRaftCoordinatorMetadataImage(drainingImage));
 
         assertTrue(context.offsetMetadataManager.cleanupDeletedPartitions().isEmpty());
-        MetadataDelta reopening = new MetadataDelta.Builder().setImage(drainingImage).build();
-        reopening.replay(new PartitionDrainingRecord().setTopicId(TOPIC_ID).setPartitionId(2).setDeadlineMs(-1L));
-        context.offsetMetadataManager.onMetadataUpdate(new KRaftCoordinatorMetadataImage(reopening.apply(MetadataProvenance.EMPTY)));
+        context.offsetMetadataManager.onMetadataUpdate(
+            PartitionChanges.on(drainingImage).reopen(TOPIC_ID, 2).coordinatorImage());
 
         assertTrue(context.offsetMetadataManager.cleanupDeletedPartitions().isEmpty());
         assertEquals(20L, context.offsetMetadataManager.offset(GROUP, TOPIC, 2).committedOffset);
@@ -140,29 +158,7 @@ class OffsetPartitionDeletionReviewTest {
     }
 
     @Test
-    void recoveryCleansCurrentAndLegacyOffsetsWithoutTouchingAnotherTopicIncarnation() {
-        OffsetMetadataManagerTestContext context = new OffsetMetadataManagerTestContext.Builder().build();
-        context.commitOffset(RecordBatch.NO_PRODUCER_ID, "current", TOPIC_ID, TOPIC, 2, 20L, 0, 0L);
-        context.commitOffset("legacy", TOPIC, 2, 20L, 0);
-        context.commitOffset(RecordBatch.NO_PRODUCER_ID, "previous", new Uuid(8L, 12L), TOPIC, 2, 90L, 0, 0L);
-        context.commitOffset(GROUP, TOPIC, 0, 10L, 0);
-        context.commitOffset(GROUP, TOPIC, 9, 90L, 0);
-        context.offsetMetadataManager.onMetadataUpdate(removedImage());
-
-        List<CoordinatorRecord> records = context.offsetMetadataManager.cleanupDeletedPartitions();
-        assertEquals(Set.of(tombstone("current"), tombstone("legacy")), new HashSet<>(records));
-        assertEquals(2, records.size());
-        records.forEach(context::replay);
-
-        assertFalse(context.hasOffset("current", TOPIC, 2));
-        assertFalse(context.hasOffset("legacy", TOPIC, 2));
-        assertEquals(90L, context.offsetMetadataManager.offset("previous", TOPIC, 2).committedOffset);
-        assertTrue(context.hasOffset(GROUP, TOPIC, 0));
-        assertTrue(context.hasOffset(GROUP, TOPIC, 9));
-    }
-
-    @Test
-    void deletingPendingOnlyOffsetsUnblocksGroupDeletion() {
+    void cleaningPendingOnlyOffsetsLeavesTheGroupWithoutOffsets() {
         OffsetMetadataManagerTestContext context = new OffsetMetadataManagerTestContext.Builder().build();
         context.commitOffset(42L, GROUP, TOPIC, 2, 200L, 0, 0L);
         context.commitOffset(43L, GROUP, TOPIC, 2, 300L, 0, 0L);
@@ -207,25 +203,133 @@ class OffsetPartitionDeletionReviewTest {
         assertEquals(100L, context.offsetMetadataManager.offset(GROUP, TOPIC, 0).committedOffset);
     }
 
-    @Test
-    void aDelayedRegularCommitIsReconciledWithoutWaitingForOffsetRetention() {
+    @ParameterizedTest
+    @ValueSource(longs = {0L, 499L, 501L, Long.MAX_VALUE})
+    void pendingOffsetOtherThanTheFinalOffsetIsRemoved(long pendingOffset) {
         OffsetMetadataManagerTestContext context = new OffsetMetadataManagerTestContext.Builder().build();
-        context.commitOffset(GROUP, TOPIC, 2, 20L, 0);
-        context.offsetMetadataManager.onPartitionsDeleted(TOPIC, Set.of(2)).forEach(context::replay);
+        context.commitOffset(42L, GROUP, TOPIC, 2, pendingOffset, 0, 0L);
         context.offsetMetadataManager.onMetadataUpdate(removedImage());
 
-        context.commitOffset(GROUP, TOPIC, 2, 30L, 0);
-        context.commitOffset(GROUP, TOPIC, 1, 10L, 0);
         List<CoordinatorRecord> records = context.offsetMetadataManager.cleanupDeletedPartitions();
         assertEquals(List.of(tombstone(GROUP)), records);
         records.forEach(context::replay);
 
+        assertNull(context.offsetMetadataManager.pendingTransactionalOffset(42L, GROUP, TOPIC, 2));
+        // The transaction cannot bring the offset back.
+        context.replayEndTransactionMarker(42L, TransactionResult.COMMIT);
         assertFalse(context.hasOffset(GROUP, TOPIC, 2));
-        assertEquals(10L, context.offsetMetadataManager.offset(GROUP, TOPIC, 1).committedOffset);
+        assertTrue(context.offsetMetadataManager.cleanupDeletedPartitions().isEmpty());
     }
 
     @Test
-    void offsetsOfARemovedIncarnationAreHiddenAndCleanedAfterTheIdIsRecreated() {
+    void pendingOffsetEqualToTheFinalOffsetIsKeptAndBecomesTheCommittedOffset() {
+        OffsetMetadataManagerTestContext context = new OffsetMetadataManagerTestContext.Builder().build();
+        context.commitOffset(42L, GROUP, TOPIC, 2, FINAL_OFFSET, 0, 0L);
+        context.offsetMetadataManager.onMetadataUpdate(removedImage());
+
+        assertTrue(context.offsetMetadataManager.cleanupDeletedPartitions().isEmpty());
+        assertNotNull(context.offsetMetadataManager.pendingTransactionalOffset(42L, GROUP, TOPIC, 2));
+
+        context.replayEndTransactionMarker(42L, TransactionResult.COMMIT);
+
+        assertEquals(FINAL_OFFSET, context.offsetMetadataManager.offset(GROUP, TOPIC, 2).committedOffset);
+        assertTrue(context.offsetMetadataManager.cleanupDeletedPartitions().isEmpty());
+    }
+
+    @Test
+    void pendingOffsetEqualToTheFinalOffsetIsDiscardedWhenItsTransactionAborts() {
+        OffsetMetadataManagerTestContext context = new OffsetMetadataManagerTestContext.Builder().build();
+        context.commitOffset(42L, GROUP, TOPIC, 2, FINAL_OFFSET, 0, 0L);
+        context.offsetMetadataManager.onMetadataUpdate(removedImage());
+        assertTrue(context.offsetMetadataManager.cleanupDeletedPartitions().isEmpty());
+
+        context.replayEndTransactionMarker(42L, TransactionResult.ABORT);
+
+        assertFalse(context.hasOffset(GROUP, TOPIC, 2));
+        assertTrue(context.groupHasNoOffsets(GROUP));
+        assertTrue(context.offsetMetadataManager.cleanupDeletedPartitions().isEmpty());
+    }
+
+    @Test
+    void pendingOffsetsOfSeveralProducersAndGroups() {
+        OffsetMetadataManagerTestContext context = new OffsetMetadataManagerTestContext.Builder().build();
+        context.commitOffset(42L, "behind", TOPIC, 2, FINAL_OFFSET - 1, 0, 0L);
+        context.commitOffset(42L, "at-the-end", TOPIC, 2, FINAL_OFFSET, 0, 0L);
+        context.commitOffset(43L, "beyond", TOPIC, 2, FINAL_OFFSET + 1, 0, 0L);
+        context.commitOffset(43L, "retained", TOPIC, 1, FINAL_OFFSET - 1, 0, 0L);
+        context.offsetMetadataManager.onMetadataUpdate(removedImage());
+
+        List<CoordinatorRecord> records = context.offsetMetadataManager.cleanupDeletedPartitions();
+        assertEquals(Set.of(tombstone("behind"), tombstone("beyond")), new HashSet<>(records));
+        assertEquals(2, records.size());
+        records.forEach(context::replay);
+        context.replayEndTransactionMarker(42L, TransactionResult.COMMIT);
+        context.replayEndTransactionMarker(43L, TransactionResult.COMMIT);
+
+        assertFalse(context.hasOffset("behind", TOPIC, 2));
+        assertFalse(context.hasOffset("beyond", TOPIC, 2));
+        assertEquals(FINAL_OFFSET, context.offsetMetadataManager.offset("at-the-end", TOPIC, 2).committedOffset);
+        assertEquals(FINAL_OFFSET - 1, context.offsetMetadataManager.offset("retained", TOPIC, 1).committedOffset);
+        assertTrue(context.offsetMetadataManager.cleanupDeletedPartitions().isEmpty());
+    }
+
+    @Test
+    void pendingFinalOffsetSurvivesTheCleanupOfAnEarlierCommittedOffset() {
+        OffsetMetadataManagerTestContext context = new OffsetMetadataManagerTestContext.Builder().build();
+        // The group commits in transactions. Its last transaction, which records that it read the partition to
+        // its end, is still open when the coordinator learns of the removal.
+        context.commitOffset(GROUP, TOPIC, 2, 20L, 0);
+        context.commitOffset(42L, GROUP, TOPIC, 2, FINAL_OFFSET, 0, 0L);
+        context.offsetMetadataManager.onMetadataUpdate(removedImage());
+
+        // A tombstone would remove the pending offset together with the committed one.
+        context.offsetMetadataManager.cleanupDeletedPartitions().forEach(context::replay);
+        context.replayEndTransactionMarker(42L, TransactionResult.COMMIT);
+
+        assertEquals(FINAL_OFFSET, context.offsetMetadataManager.offset(GROUP, TOPIC, 2).committedOffset);
+        assertTrue(context.offsetMetadataManager.cleanupDeletedPartitions().isEmpty());
+    }
+
+    @Test
+    void earlierCommittedOffsetIsCleanedOnceThePendingFinalOffsetIsAborted() {
+        OffsetMetadataManagerTestContext context = new OffsetMetadataManagerTestContext.Builder().build();
+        context.commitOffset(GROUP, TOPIC, 2, 20L, 0);
+        context.commitOffset(42L, GROUP, TOPIC, 2, FINAL_OFFSET, 0, 0L);
+        context.offsetMetadataManager.onMetadataUpdate(removedImage());
+        context.offsetMetadataManager.cleanupDeletedPartitions().forEach(context::replay);
+
+        context.replayEndTransactionMarker(42L, TransactionResult.ABORT);
+
+        List<CoordinatorRecord> records = context.offsetMetadataManager.cleanupDeletedPartitions();
+        assertEquals(List.of(tombstone(GROUP)), records);
+        records.forEach(context::replay);
+        assertFalse(context.hasOffset(GROUP, TOPIC, 2));
+    }
+
+    @ParameterizedTest
+    @EnumSource(TransactionResult.class)
+    void keptCommittedOffsetSurvivesTheCleanupOfAPendingOffset(TransactionResult result) {
+        OffsetMetadataManagerTestContext context = new OffsetMetadataManagerTestContext.Builder().build();
+        context.commitOffset(GROUP, TOPIC, 2, FINAL_OFFSET, 0);
+        context.commitOffset(42L, GROUP, TOPIC, 2, 20L, 0, 0L);
+        context.offsetMetadataManager.onMetadataUpdate(removedImage());
+
+        context.offsetMetadataManager.cleanupDeletedPartitions().forEach(context::replay);
+        context.replayEndTransactionMarker(42L, result);
+        context.offsetMetadataManager.cleanupDeletedPartitions().forEach(context::replay);
+
+        if (result == TransactionResult.ABORT) {
+            // The group had read the partition to its end and the transaction changed nothing.
+            assertEquals(FINAL_OFFSET, context.offsetMetadataManager.offset(GROUP, TOPIC, 2).committedOffset);
+        } else {
+            // The committed transaction moved the group away from the end, to an offset of the removed data.
+            assertFalse(context.hasOffset(GROUP, TOPIC, 2));
+        }
+        assertTrue(context.offsetMetadataManager.cleanupDeletedPartitions().isEmpty());
+    }
+
+    @Test
+    void offsetsOfARecreatedIdAreServedAndNotCleaned() {
         OffsetMetadataManagerTestContext context = new OffsetMetadataManagerTestContext.Builder().build();
         context.commitOffset(GROUP, TOPIC, 2, 20L, 0);
         context.commitOffset(GROUP, TOPIC, 0, 10L, 0);
@@ -233,81 +337,51 @@ class OffsetPartitionDeletionReviewTest {
         // The coordinator never observed partition 2 as absent: it was removed and created again.
         context.offsetMetadataManager.onMetadataUpdate(recreatedImage());
 
-        // Until the tombstone is written, the offset of the old incarnation is not served for the new one.
+        // The offset is below the start of the recreated partition. The consumer that fetches it is told by the
+        // partition leader that it is out of range, as after retention.
         List<OffsetFetchResponseData.OffsetFetchResponseTopics> fetched = context.fetchOffsets(GROUP, List.of(
             new OffsetFetchRequestData.OffsetFetchRequestTopics().setName(TOPIC).setPartitionIndexes(List.of(0, 2))), Long.MAX_VALUE);
         assertEquals(10L, fetched.get(0).partitions().get(0).committedOffset());
-        assertEquals(-1L, fetched.get(0).partitions().get(1).committedOffset());
-        assertEquals(List.of(0), context.fetchAllOffsets(GROUP, Long.MAX_VALUE).get(0).partitions().stream()
-            .map(OffsetFetchResponseData.OffsetFetchResponsePartitions::partitionIndex).toList());
+        assertEquals(20L, fetched.get(0).partitions().get(1).committedOffset());
+        assertEquals(Set.of(0, 2), new HashSet<>(context.fetchAllOffsets(GROUP, Long.MAX_VALUE).get(0).partitions().stream()
+            .map(OffsetFetchResponseData.OffsetFetchResponsePartitions::partitionIndex).toList()));
 
-        List<CoordinatorRecord> records = context.offsetMetadataManager.cleanupDeletedPartitions();
-        assertEquals(Set.of(tombstone(GROUP), tombstone("pending-only")), new HashSet<>(records));
-        records.forEach(context::replay);
-
-        assertFalse(context.hasOffset(GROUP, TOPIC, 2));
-        assertNull(context.offsetMetadataManager.pendingTransactionalOffset(43L, "pending-only", TOPIC, 2));
-        assertEquals(10L, context.offsetMetadataManager.offset(GROUP, TOPIC, 0).committedOffset);
         assertTrue(context.offsetMetadataManager.cleanupDeletedPartitions().isEmpty());
+        assertEquals(20L, context.offsetMetadataManager.offset(GROUP, TOPIC, 2).committedOffset);
+        assertNotNull(context.offsetMetadataManager.pendingTransactionalOffset(43L, "pending-only", TOPIC, 2));
     }
 
     @Test
-    void offsetsCommittedForTheRecreatedIncarnationAreKept() {
+    void commitsForARecreatedIdAreAcceptedAndNotCleaned() {
         OffsetMetadataManagerTestContext context = new OffsetMetadataManagerTestContext.Builder().build();
         context.offsetMetadataManager.onMetadataUpdate(recreatedImage());
 
-        // A commit without a leader epoch is attributed to the incarnation current at commit time.
         context.commitOffset(new OffsetCommitRequestData().setGroupId(GROUP).setTopics(List.of(
             new OffsetCommitRequestData.OffsetCommitRequestTopic().setName(TOPIC).setPartitions(List.of(
-                new OffsetCommitRequestData.OffsetCommitRequestPartition().setPartitionIndex(2).setCommittedOffset(3L),
+                new OffsetCommitRequestData.OffsetCommitRequestPartition().setPartitionIndex(2).setCommittedOffset(FINAL_OFFSET + 3),
                 new OffsetCommitRequestData.OffsetCommitRequestPartition().setPartitionIndex(0).setCommittedOffset(7L))))));
 
-        assertEquals(RECREATED_START_LEADER_EPOCH, context.offsetMetadataManager.offset(GROUP, TOPIC, 2).partitionStartLeaderEpoch);
-        assertEquals(0, context.offsetMetadataManager.offset(GROUP, TOPIC, 0).partitionStartLeaderEpoch);
+        assertEquals(FINAL_OFFSET + 3, context.offsetMetadataManager.offset(GROUP, TOPIC, 2).committedOffset);
+        assertEquals(7L, context.offsetMetadataManager.offset(GROUP, TOPIC, 0).committedOffset);
         assertTrue(context.offsetMetadataManager.cleanupDeletedPartitions().isEmpty());
-        assertEquals(3L, context.fetchOffsets(GROUP, List.of(
+        assertEquals(FINAL_OFFSET + 3, context.fetchOffsets(GROUP, List.of(
             new OffsetFetchRequestData.OffsetFetchRequestTopics().setName(TOPIC).setPartitionIndexes(List.of(2))), Long.MAX_VALUE)
             .get(0).partitions().get(0).committedOffset());
     }
 
-    @Test
-    void anOffsetIsAttributedToARemovedIncarnationOnlyOnPositiveEvidence() {
-        OffsetAndMetadata unstamped = offset(OptionalInt.empty(), OptionalLong.empty(), 0);
-        assertTrue(OffsetMetadataManager.isFromRemovedIncarnation(unstamped, RECREATED_START_LEADER_EPOCH));
-        assertFalse(OffsetMetadataManager.isFromRemovedIncarnation(unstamped, 0),
-            "A partition ID that was never recreated has a single incarnation");
-        assertFalse(OffsetMetadataManager.isFromRemovedIncarnation(
-            offset(OptionalInt.empty(), OptionalLong.empty(), RECREATED_START_LEADER_EPOCH), RECREATED_START_LEADER_EPOCH));
-        assertTrue(OffsetMetadataManager.isFromRemovedIncarnation(
-            offset(OptionalInt.of(RECREATED_START_LEADER_EPOCH - 1), OptionalLong.empty(), 0), RECREATED_START_LEADER_EPOCH));
-        assertFalse(OffsetMetadataManager.isFromRemovedIncarnation(
-            offset(OptionalInt.of(RECREATED_START_LEADER_EPOCH), OptionalLong.empty(), 0), RECREATED_START_LEADER_EPOCH),
-            "A committed leader epoch of the current incarnation identifies the offset even if the image lagged");
-        assertFalse(OffsetMetadataManager.isFromRemovedIncarnation(
-            offset(OptionalInt.empty(), OptionalLong.of(1000L), 0), RECREATED_START_LEADER_EPOCH),
-            "Legacy records with an expiration timestamp cannot store the incarnation and expire on their own");
-    }
-
-    private static OffsetAndMetadata offset(OptionalInt leaderEpoch, OptionalLong expireTimestampMs, int partitionStartLeaderEpoch) {
-        return new OffsetAndMetadata(-1L, 20L, leaderEpoch, "", 0L, expireTimestampMs, Uuid.ZERO_UUID, partitionStartLeaderEpoch);
-    }
-
-    private static final int RECREATED_START_LEADER_EPOCH = 5;
-
-    private static CoordinatorMetadataImage recreatedImage() {
-        MetadataImage original = new MetadataImageBuilder().addTopic(TOPIC_ID, TOPIC, 3).build();
-        MetadataDelta delta = new MetadataDelta.Builder().setImage(original).build();
-        delta.replay(new RemovePartitionRecord().setTopicId(TOPIC_ID).setPartitionId(2));
-        delta.replay(new PartitionRecord().setTopicId(TOPIC_ID).setPartitionId(2).setReplicas(List.of(2, 3))
-            .setLeaderEpoch(RECREATED_START_LEADER_EPOCH).setStartLeaderEpoch(RECREATED_START_LEADER_EPOCH));
-        return new KRaftCoordinatorMetadataImage(delta.apply(MetadataProvenance.EMPTY));
+    private static MetadataImage original() {
+        return new MetadataImageBuilder().addTopic(TOPIC_ID, TOPIC, 3).build();
     }
 
     private static CoordinatorMetadataImage removedImage() {
-        MetadataImage original = new MetadataImageBuilder().addTopic(TOPIC_ID, TOPIC, 3).build();
-        MetadataDelta delta = new MetadataDelta.Builder().setImage(original).build();
-        delta.replay(new RemovePartitionRecord().setTopicId(TOPIC_ID).setPartitionId(2));
-        return new KRaftCoordinatorMetadataImage(delta.apply(MetadataProvenance.EMPTY));
+        return PartitionChanges.on(original()).remove(TOPIC_ID, 2, FINAL_OFFSET).coordinatorImage();
+    }
+
+    private static CoordinatorMetadataImage recreatedImage() {
+        return PartitionChanges.on(original())
+            .remove(TOPIC_ID, 2, FINAL_OFFSET)
+            .recreate(TOPIC_ID, 2, RECREATED_START_LEADER_EPOCH, FINAL_OFFSET)
+            .coordinatorImage();
     }
 
     private static CoordinatorRecord tombstone(String groupId) {

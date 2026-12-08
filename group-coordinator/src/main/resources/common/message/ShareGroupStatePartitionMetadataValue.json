@@ -34,7 +34,9 @@
       { "name": "TopicName", "type": "string", "versions": "0+",
         "about": "The topic name." },
       { "name": "Partitions", "type": "[]int32", "versions": "0+",
-        "about": "The partitions." }
+        "about": "The partitions." },
+      { "name": "PartitionStartLeaderEpochs", "type": "[]int32", "versions": "0+", "taggedVersions": "0+", "tag": 0,
+        "about": "The start leader epoch that each entry of Partitions had when its share-group state was initialized, in the same order. Empty if every start leader epoch is 0." }
     ]},
     { "name": "TopicInfo", "versions": "0+", "fields": [
       { "name": "TopicId", "type": "uuid", "versions": "0+",

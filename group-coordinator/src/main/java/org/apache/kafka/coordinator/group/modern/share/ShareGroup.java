@@ -33,6 +33,7 @@ import org.apache.kafka.timeline.SnapshotRegistry;
 import org.apache.kafka.timeline.TimelineObject;
 
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -102,27 +103,63 @@ public class ShareGroup extends ModernGroup<ShareGroupMember> {
      * Represents the value part for the initializing and initialized topic partitions in
      * ShareGroupStatePartitionMetadataValue
      *
-     * @param name          Topic name
-     * @param partitions    Set of partitions in the topic
-     * @param timestamp     Timestamp at which the record was replayed
+     * @param name              Topic name
+     * @param partitions        Set of partitions in the topic
+     * @param timestamp         Timestamp at which the record was replayed
+     * @param startLeaderEpochs The start leader epoch that each partition had when the initialization of its
+     *                          share-group state was requested. A partition without an entry has the value 0, which
+     *                          is the start leader epoch of a partition whose ID was never removed and created again.
      */
     public record InitMapValue(
         String name,
         Set<Integer> partitions,
-        long timestamp
+        long timestamp,
+        Map<Integer, Integer> startLeaderEpochs
     ) {
         public InitMapValue {
             partitions = Collections.unmodifiableSet(partitions);
+            Map<Integer, Integer> epochs = new HashMap<>();
+            for (Map.Entry<Integer, Integer> entry : startLeaderEpochs.entrySet()) {
+                if (entry.getValue() > 0 && partitions.contains(entry.getKey())) {
+                    epochs.put(entry.getKey(), entry.getValue());
+                }
+            }
+            startLeaderEpochs = Collections.unmodifiableMap(epochs);
+        }
+
+        public InitMapValue(String name, Set<Integer> partitions, long timestamp) {
+            this(name, partitions, timestamp, Map.of());
+        }
+
+        /**
+         * @return The start leader epoch that the partition had when the initialization of its share-group state
+         *         was requested.
+         */
+        public int startLeaderEpoch(int partition) {
+            return startLeaderEpochs.getOrDefault(partition, 0);
         }
 
         /**
          * @param added The partitions to add.
-         * @return A copy of this value with the partitions added.
+         * @return A copy of this value with the partitions added. The added partitions have the start leader epoch 0.
          */
         public InitMapValue withAddedPartitions(Set<Integer> added) {
             Set<Integer> newPartitions = new HashSet<>(partitions);
             newPartitions.addAll(added);
-            return new InitMapValue(name, newPartitions, timestamp);
+            return new InitMapValue(name, newPartitions, timestamp, startLeaderEpochs);
+        }
+
+        /**
+         * @param other The value whose partitions are added.
+         * @return A copy of this value that also holds the partitions of the other value, each with the start leader
+         *         epoch that the other value records for it.
+         */
+        public InitMapValue mergedWith(InitMapValue other) {
+            Set<Integer> newPartitions = new HashSet<>(partitions);
+            newPartitions.addAll(other.partitions);
+            Map<Integer, Integer> newEpochs = new HashMap<>(startLeaderEpochs);
+            other.partitions.forEach(partition -> newEpochs.put(partition, other.startLeaderEpoch(partition)));
+            return new InitMapValue(name, newPartitions, timestamp, newEpochs);
         }
 
         /**
@@ -132,7 +169,7 @@ public class ShareGroup extends ModernGroup<ShareGroupMember> {
         public InitMapValue withRemovedPartitions(Set<Integer> removed) {
             Set<Integer> newPartitions = new HashSet<>(partitions);
             newPartitions.removeAll(removed);
-            return new InitMapValue(name, newPartitions, timestamp);
+            return new InitMapValue(name, newPartitions, timestamp, startLeaderEpochs);
         }
     }
 

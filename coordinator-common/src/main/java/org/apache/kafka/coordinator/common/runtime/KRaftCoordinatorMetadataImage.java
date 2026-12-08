@@ -23,12 +23,14 @@ import org.apache.kafka.image.MetadataImage;
 import org.apache.kafka.image.TopicImage;
 import org.apache.kafka.metadata.BrokerRegistration;
 import org.apache.kafka.metadata.PartitionRegistration;
+import org.apache.kafka.metadata.RemovedPartition;
 
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 
 /**
@@ -150,8 +152,13 @@ public class KRaftCoordinatorMetadataImage implements CoordinatorMetadataImage {
 
         @Override
         public boolean isPartitionDeleted(int partitionId) {
-            return partitionId >= 0 && partitionId < topicImage.partitionIdHighWatermark() &&
-                !topicImage.partitions().containsKey(partitionId);
+            return topicImage.isPartitionRemoved(partitionId);
+        }
+
+        @Override
+        public OptionalLong removedPartitionFinalOffset(int partitionId) {
+            RemovedPartition removed = topicImage.removedPartitions().get(partitionId);
+            return removed == null ? OptionalLong.empty() : OptionalLong.of(removed.finalOffset());
         }
 
         @Override

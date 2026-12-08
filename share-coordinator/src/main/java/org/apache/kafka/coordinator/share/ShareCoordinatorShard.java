@@ -252,12 +252,12 @@ public class ShareCoordinatorShard implements CoordinatorShard<CoordinatorRecord
 
     /**
      * Generate durable tombstones only for allocated IDs positively identified as permanently removed,
-     * and for state of a removed incarnation of an ID that has since been created again.
+     * and for state that was recorded before the removal of an ID that has since been created again.
      */
     public CoordinatorResult<Void, CoordinatorRecord> cleanupDeletedPartitions() {
         List<CoordinatorRecord> records = new ArrayList<>();
         shareStateMap.forEach((key, shareGroupOffset) -> {
-            if (isPartitionDeleted(key) || isFromRemovedIncarnation(key, shareGroupOffset)) {
+            if (isPartitionDeleted(key) || isStateOfRemovedData(key, shareGroupOffset)) {
                 records.add(generateTombstoneRecord(key));
             }
         });
@@ -275,19 +275,20 @@ public class ShareCoordinatorShard implements CoordinatorShard<CoordinatorRecord
     }
 
     /**
-     * Whether the state was recorded for an incarnation of the partition ID that has since been removed.
-     * A recreated partition starts above every leader epoch of the removed incarnations, and state
-     * initialized for it is recorded at that start epoch, so only older state has a lower leader epoch.
+     * Whether the state was recorded before the partition was removed and its ID created again. A partition
+     * that is created again starts above every leader epoch that it had before its removal, and state that
+     * is initialized for it is recorded at that start epoch, so only earlier state has a lower leader epoch.
+     * Such state refers to deleted data: it is neither read nor written, and it is tombstoned.
      */
-    private boolean isFromRemovedIncarnation(SharePartitionKey key, ShareGroupOffset shareGroupOffset) {
+    private boolean isStateOfRemovedData(SharePartitionKey key, ShareGroupOffset shareGroupOffset) {
         int startLeaderEpoch = partitionStartLeaderEpoch(key);
         return startLeaderEpoch > 0 && shareGroupOffset != null && shareGroupOffset.leaderEpoch() < startLeaderEpoch;
     }
 
-    /** Whether state exists for the current incarnation of the share partition. */
+    /** Whether state exists that does not refer to the deleted data of a removed partition. */
     private boolean hasCurrentState(SharePartitionKey key) {
         ShareGroupOffset shareGroupOffset = shareStateMap.get(key);
-        return shareGroupOffset != null && !isFromRemovedIncarnation(key, shareGroupOffset);
+        return shareGroupOffset != null && !isStateOfRemovedData(key, shareGroupOffset);
     }
 
     @Override
@@ -507,7 +508,9 @@ public class ShareCoordinatorShard implements CoordinatorShard<CoordinatorRecord
 
         ReadShareGroupStateSummaryResponseData responseData = null;
 
-        if (!shareStateMap.containsKey(key)) {
+        // State that was recorded before the partition was removed and its ID created again is not read: the
+        // partition is reported like one that has no state yet.
+        if (!shareStateMap.containsKey(key) || isStateOfRemovedData(key, shareStateMap.get(key))) {
             responseData = ReadShareGroupStateSummaryResponse.toResponseData(
                 topicId,
                 partitionId,
@@ -629,7 +632,6 @@ public class ShareCoordinatorShard implements CoordinatorShard<CoordinatorRecord
         SharePartitionKey key = SharePartitionKey.getInstance(groupId, topicId, partitionData.partition());
 
         Integer currentStateEpoch = stateEpochMap.get(key);
-        ShareGroupOffset currentState = shareStateMap.get(key);
 
         InitializeShareGroupStateResponseData responseData = new InitializeShareGroupStateResponseData().setResults(
             List.of(InitializeShareGroupStateResponse.toResponseInitializeStateResult(key.topicId(),
@@ -640,7 +642,9 @@ public class ShareCoordinatorShard implements CoordinatorShard<CoordinatorRecord
 
         // Consumption can advance the offset within an epoch. An offset reset uses a higher
         // state epoch, so initialization retries must preserve all existing state for the same epoch.
-        if (currentStateEpoch != null && currentStateEpoch == partitionData.stateEpoch() && currentState != null) {
+        // State that was recorded before the partition was removed and its ID created again does not count
+        // as existing: it is replaced, also at its own state epoch.
+        if (currentStateEpoch != null && currentStateEpoch == partitionData.stateEpoch() && hasCurrentState(key)) {
             log.debug("Ignoring initialize request {} {} {} because state already exists at the requested epoch.",
                 groupId, topicId, partitionData);
             return new CoordinatorResult<>(List.of(), responseData);
@@ -677,7 +681,7 @@ public class ShareCoordinatorShard implements CoordinatorShard<CoordinatorRecord
         // Idle partitions are snapshotted as well, since their old snapshot
         // offsets hold back the prune floor.
         shareStateMap.forEach((sharePartitionKey, shareGroupOffset) -> {
-            if (isPartitionDeleted(sharePartitionKey) || isFromRemovedIncarnation(sharePartitionKey, shareGroupOffset)) {
+            if (isPartitionDeleted(sharePartitionKey) || isStateOfRemovedData(sharePartitionKey, shareGroupOffset)) {
                 return;
             }
             long timeSinceLastSnapshot = time.milliseconds() - shareGroupOffset.writeTimestamp();
@@ -806,8 +810,8 @@ public class ShareCoordinatorShard implements CoordinatorShard<CoordinatorRecord
         // fresh start.
 
         int snapshotEpoch = shareStateMap.containsKey(key) ? shareStateMap.get(key).snapshotEpoch() + 1 : 0;
-        // Recording the start epoch of the partition incarnation tells this state apart from state
-        // left behind by a removed incarnation of the same partition ID.
+        // Recording the start leader epoch of the partition tells this state apart from state that
+        // was left behind when the partition was removed before its ID was created again.
         return ShareCoordinatorRecordHelpers.newShareSnapshotRecord(
             key.groupId(),
             key.topicId(),

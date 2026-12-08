@@ -3279,7 +3279,7 @@ public class GroupMetadataManager {
             if (subscribedTopicNames.contains(entry.getValue().name())) {
                 // This topic is currently subscribed, so investigate further.
                 // A cleanup write may still be pending when the member next heartbeats.
-                Set<Integer> initializedPartitions = withoutDeletedSharePartitions(entry.getKey(), entry.getValue().partitions());
+                Set<Integer> initializedPartitions = withoutDeletedSharePartitions(entry.getKey(), entry.getValue()).partitions();
                 if (currentAssigned.getOrDefault(entry.getKey(), Set.of()).equals(initializedPartitions)) {
                     // The assigned and initialized partitions match, so assignment does not need to be recomputed.
                     continue;
@@ -3334,7 +3334,7 @@ public class GroupMetadataManager {
                     topicPartitionChangeMap.computeIfAbsent(topicMetadata.id(), k -> {
                         Set<Integer> partitionSet = IntStream.range(0, topicMetadata.partitionCount()).boxed().collect(Collectors.toCollection(HashSet::new));
                         partitionSet.removeAll(alreadyInitializedPartSet);
-                        return new InitMapValue(topicMetadata.name(), partitionSet, curTimestamp);
+                        return new InitMapValue(topicMetadata.name(), partitionSet, curTimestamp, startLeaderEpochs(topicMetadata, partitionSet));
                     });
                 }
             });
@@ -3476,7 +3476,7 @@ public class GroupMetadataManager {
             } else if (initializedValue == null) {
                 finalInitMap.put(topicId, initializingValue);
             } else {
-                finalInitMap.put(topicId, initializingValue.withAddedPartitions(initializedValue.partitions()));
+                finalInitMap.put(topicId, initializingValue.mergedWith(initializedValue));
             }
         }
 
@@ -4783,6 +4783,14 @@ public class GroupMetadataManager {
             groupId,
             ShareGroupStatePartitionMetadataInfo.EMPTY
         );
+        // Only partitions whose initialization state refers to existing data are assignable. The record that drops
+        // the partitions that were removed, or removed and created again, may not have been written yet, so the
+        // assignor is given the partitions that initializedAssignmentPending compares the assignment with.
+        ShareGroupStatePartitionMetadataInfo assignableStatePartitionMetadata = new ShareGroupStatePartitionMetadataInfo(
+            statePartitionMetadata.initializingTopics(),
+            withoutDeletedSharePartitions(statePartitionMetadata.initializedTopics()),
+            statePartitionMetadata.deletingTopics()
+        );
 
         // Capture the current metadata image, since metadata updates may replace it while an
         // offloaded assignor run is in flight.
@@ -4794,7 +4802,7 @@ public class GroupMetadataManager {
             .withSubscriptionType(subscriptionType)
             .withTargetAssignment(updatedMembersAndTargetAssignment.targetAssignment())
             .withMetadataImage(assignmentMetadataImage)
-            .withShareGroupStatePartitionMetadata(statePartitionMetadata)
+            .withShareGroupStatePartitionMetadata(assignableStatePartitionMetadata)
             .build();
         long groupSpecTimeMs = time.milliseconds() - groupSpecStartTimeMs;
 
@@ -6520,12 +6528,21 @@ public class GroupMetadataManager {
             return new CoordinatorResult<>(List.of(), null);
         }
 
-        // The persister completes asynchronously. Metadata may have removed a partition or
-        // replaced its topic while the initialization request was in flight.
+        ShareGroupStatePartitionMetadataInfo currentMap = shareGroupStatePartitionMetadata.get(groupId);
+        Map<Uuid, InitMapValue> initializing = currentMap == null ? Map.of() : currentMap.initializingTopics();
+
+        // The persister completes asynchronously. Metadata may have removed a partition, replaced its topic, or
+        // removed a partition and created its ID again while the initialization request was in flight.
         Map<Uuid, Set<Integer>> validTopicPartitions = new HashMap<>();
         topicPartitionMap.forEach((topicId, partitions) -> metadataImage.topicMetadata(topicId).ifPresent(topic -> {
+            InitMapValue requested = initializing.get(topicId);
             Set<Integer> validPartitions = partitions.stream()
                 .filter(partition -> partition >= 0 && partition < topic.partitionCount())
+                // The state of a partition whose ID was created again is recorded as initialized only for a request
+                // that this coordinator still tracks. Without one, the completed initialization may be that of the
+                // removed data, whose state has been deleted, and the partition is initialized again instead.
+                .filter(partition -> topic.partitionStartLeaderEpoch(partition) == 0 ||
+                    (requested != null && requested.partitions().contains(partition)))
                 .collect(Collectors.toSet());
             if (!validPartitions.isEmpty()) {
                 validTopicPartitions.put(topicId, validPartitions);
@@ -6535,8 +6552,7 @@ public class GroupMetadataManager {
             return new CoordinatorResult<>(List.of(), null);
         }
 
-        ShareGroupStatePartitionMetadataInfo currentMap = shareGroupStatePartitionMetadata.get(groupId);
-        Map<Uuid, InitMapValue> enrichedTopicPartitionMap = attachInitValue(validTopicPartitions);
+        Map<Uuid, InitMapValue> enrichedTopicPartitionMap = attachInitValue(validTopicPartitions, initializing);
         if (currentMap == null) {
             return new CoordinatorResult<>(
                 List.of(newShareGroupStatePartitionMetadataRecord(group.groupId(), Map.of(), enrichedTopicPartitionMap, Map.of())),
@@ -6631,15 +6647,33 @@ public class GroupMetadataManager {
         return Collections.unmodifiableMap(finalMap);
     }
 
-    private Map<Uuid, InitMapValue> attachInitValue(Map<Uuid, Set<Integer>> initMap) {
+    /**
+     * @param initMap      The partitions whose share-group state has been initialized.
+     * @param initializing The initializations that this coordinator requested and still tracks.
+     * @return The partitions with their topic name and with the start leader epoch that each of them had when its
+     *         initialization was requested. If the ID of a partition has been created again since, that epoch is
+     *         below the partition's current one, and the next cleanup initializes the partition again.
+     */
+    private Map<Uuid, InitMapValue> attachInitValue(Map<Uuid, Set<Integer>> initMap, Map<Uuid, InitMapValue> initializing) {
         Map<Uuid, InitMapValue> finalMap = new HashMap<>();
         long timestamp = time.milliseconds();
         for (Map.Entry<Uuid, Set<Integer>> entry : initMap.entrySet()) {
             Uuid topicId = entry.getKey();
             String topicName = metadataImage.topicMetadata(topicId).map(CoordinatorMetadataImage.TopicMetadata::name).orElse("<UNKNOWN>");
-            finalMap.put(topicId, new InitMapValue(topicName, entry.getValue(), timestamp));
+            InitMapValue requested = initializing.get(topicId);
+            Map<Integer, Integer> startLeaderEpochs = new HashMap<>();
+            if (requested != null) {
+                entry.getValue().forEach(partition -> startLeaderEpochs.put(partition, requested.startLeaderEpoch(partition)));
+            }
+            finalMap.put(topicId, new InitMapValue(topicName, entry.getValue(), timestamp, startLeaderEpochs));
         }
         return Collections.unmodifiableMap(finalMap);
+    }
+
+    private static Map<Integer, Integer> startLeaderEpochs(CoordinatorMetadataImage.TopicMetadata topic, Set<Integer> partitions) {
+        Map<Integer, Integer> startLeaderEpochs = new HashMap<>();
+        partitions.forEach(partition -> startLeaderEpochs.put(partition, topic.partitionStartLeaderEpoch(partition)));
+        return startLeaderEpochs;
     }
 
     /**
@@ -7555,13 +7589,13 @@ public class GroupMetadataManager {
                 value.initializingTopics().stream()
                     .map(topicPartitionInfo -> Map.entry(
                         topicPartitionInfo.topicId(),
-                        new InitMapValue(topicPartitionInfo.topicName(), new HashSet<>(topicPartitionInfo.partitions()), timestamp)))
+                        toInitMapValue(topicPartitionInfo, timestamp)))
                     .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue)),
 
                 value.initializedTopics().stream()
                     .map(topicPartitionInfo -> Map.entry(
                         topicPartitionInfo.topicId(),
-                        new InitMapValue(topicPartitionInfo.topicName(), new HashSet<>(topicPartitionInfo.partitions()), timestamp)))
+                        toInitMapValue(topicPartitionInfo, timestamp)))
                     .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue)),
 
                 value.deletingTopics().stream()
@@ -10405,13 +10439,17 @@ public class GroupMetadataManager {
                     }
                 });
 
+                Set<Integer> alteredPartitions = topic.partitions().stream()
+                    .map(AlterShareGroupOffsetsRequestData.AlterShareGroupOffsetsRequestPartition::partitionIndex)
+                    .filter(part -> part < topicMetadata.partitionCount())
+                    .collect(Collectors.toSet());
+                // As for the partitions that a heartbeat starts initializing, the start leader epoch of each
+                // partition is recorded, so that the state is not taken for that of removed data afterwards.
                 initializingTopics.put(topicId, new InitMapValue(
                     topic.topicName(),
-                    topic.partitions().stream()
-                        .map(AlterShareGroupOffsetsRequestData.AlterShareGroupOffsetsRequestPartition::partitionIndex)
-                        .filter(part -> part < topicMetadata.partitionCount())
-                        .collect(Collectors.toSet()),
-                    currentTimeMs
+                    alteredPartitions,
+                    currentTimeMs,
+                    startLeaderEpochs(topicMetadata, alteredPartitions)
                 ));
 
                 alterShareGroupOffsetsResponseTopics.add(
@@ -10507,8 +10545,15 @@ public class GroupMetadataManager {
     }
 
     /**
-     * Reconciles share initialization state with positively identified permanent partition removals.
+     * Reconciles the share initialization state with the partitions that the metadata image positively identifies
+     * as gone: the partitions that were removed from their topic, and the partitions whose ID was removed and
+     * created again since their share-group state was initialized. Both are dropped from the initializing and the
+     * initialized partitions. A partition that exists again is then initialized anew through the regular path.
      * Unknown topics retain the existing whole-topic deletion behavior.
+     * <p>
+     * A recreation is detected by comparing the start leader epoch that was recorded with the initialization and
+     * the partition's current one, so it is detected even if this shard observed neither the removal nor the
+     * recreation.
      *
      * @return Records to persist and replay before changing the initialization state.
      */
@@ -10525,75 +10570,52 @@ public class GroupMetadataManager {
         return records;
     }
 
-    /**
-     * Drops the share initialization state of partition IDs that were removed and created again, so
-     * that the new incarnations are initialized from scratch instead of inheriting the old state.
-     *
-     * @param topicId      The topic ID.
-     * @param partitionIds The recreated partition IDs.
-     * @return Records to persist and replay before changing the initialization state.
-     */
-    public List<CoordinatorRecord> cleanupRecreatedShareGroupPartitions(Uuid topicId, Set<Integer> partitionIds) {
-        List<CoordinatorRecord> records = new ArrayList<>();
-        shareGroupStatePartitionMetadata.forEach((groupId, metadata) -> {
-            Map<Uuid, InitMapValue> initializing = withoutSharePartitions(metadata.initializingTopics(), topicId, partitionIds);
-            Map<Uuid, InitMapValue> initialized = withoutSharePartitions(metadata.initializedTopics(), topicId, partitionIds);
-            if (!initializing.equals(metadata.initializingTopics()) || !initialized.equals(metadata.initializedTopics())) {
-                records.add(newShareGroupStatePartitionMetadataRecord(groupId, initializing, initialized,
-                    attachTopicName(metadata.deletingTopics())));
-            }
-        });
-        return records;
-    }
-
-    private static Map<Uuid, InitMapValue> withoutSharePartitions(
-        Map<Uuid, InitMapValue> topics,
-        Uuid topicId,
-        Set<Integer> partitionIds
-    ) {
-        InitMapValue value = topics.get(topicId);
-        if (value == null || Collections.disjoint(value.partitions(), partitionIds)) {
-            return topics;
-        }
-        Map<Uuid, InitMapValue> retained = new HashMap<>(topics);
-        Set<Integer> partitions = new HashSet<>(value.partitions());
-        partitions.removeAll(partitionIds);
-        if (partitions.isEmpty()) {
-            retained.remove(topicId);
-        } else {
-            retained.put(topicId, new InitMapValue(value.name(), partitions, value.timestamp()));
-        }
-        return retained;
-    }
-
     private Map<Uuid, InitMapValue> withoutDeletedSharePartitions(Map<Uuid, InitMapValue> topics) {
         Map<Uuid, InitMapValue> retained = new HashMap<>();
         topics.forEach((topicId, value) -> {
-            Set<Integer> partitions = withoutDeletedSharePartitions(topicId, value.partitions());
-            if (partitions.size() == value.partitions().size()) {
-                retained.put(topicId, value);
-            } else if (!partitions.isEmpty()) {
-                retained.put(topicId, new InitMapValue(value.name(), partitions, value.timestamp()));
+            InitMapValue remaining = withoutDeletedSharePartitions(topicId, value);
+            if (!remaining.partitions().isEmpty()) {
+                retained.put(topicId, remaining);
             }
         });
         return retained;
     }
 
-    private Set<Integer> withoutDeletedSharePartitions(Uuid topicId, Set<Integer> partitions) {
+    /**
+     * @return The value without the partitions that were removed from the topic and without the partitions whose ID
+     *         was created again after the start leader epoch that the value records for them. The same instance
+     *         is returned if no partition is dropped.
+     */
+    private InitMapValue withoutDeletedSharePartitions(Uuid topicId, InitMapValue value) {
         Optional<CoordinatorMetadataImage.TopicMetadata> topic = metadataImage.topicMetadata(topicId);
         if (topic.isEmpty()) {
-            return partitions;
+            return value;
         }
-        Set<Integer> retained = null;
-        for (int partition : partitions) {
-            if (topic.get().isPartitionDeleted(partition)) {
-                if (retained == null) {
-                    retained = new HashSet<>(partitions);
+        Set<Integer> dropped = null;
+        for (int partition : value.partitions()) {
+            if (topic.get().isPartitionDeleted(partition) ||
+                    topic.get().partitionStartLeaderEpoch(partition) > value.startLeaderEpoch(partition)) {
+                if (dropped == null) {
+                    dropped = new HashSet<>();
                 }
-                retained.remove(partition);
+                dropped.add(partition);
             }
         }
-        return retained == null ? partitions : retained;
+        return dropped == null ? value : value.withRemovedPartitions(dropped);
+    }
+
+    private static InitMapValue toInitMapValue(
+        ShareGroupStatePartitionMetadataValue.TopicPartitionsInfo info,
+        long timestamp
+    ) {
+        Map<Integer, Integer> startLeaderEpochs = new HashMap<>();
+        // The epochs are stored in the order of the partitions. A record without them stands for 0 everywhere.
+        if (info.partitionStartLeaderEpochs().size() == info.partitions().size()) {
+            for (int i = 0; i < info.partitions().size(); i++) {
+                startLeaderEpochs.put(info.partitions().get(i), info.partitionStartLeaderEpochs().get(i));
+            }
+        }
+        return new InitMapValue(info.topicName(), new HashSet<>(info.partitions()), timestamp, startLeaderEpochs);
     }
 
     /**

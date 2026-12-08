@@ -71,12 +71,6 @@ public class OffsetAndMetadata {
      */
     public final Uuid topicId;
 
-    /**
-     * The start leader epoch of the partition incarnation the offset was committed for. It is zero
-     * unless the partition ID was recreated after removal.
-     */
-    public final int partitionStartLeaderEpoch;
-
     public OffsetAndMetadata(
         long committedOffset,
         OptionalInt leaderEpoch,
@@ -105,19 +99,6 @@ public class OffsetAndMetadata {
         OptionalLong expireTimestampMs,
         Uuid topicId
     ) {
-        this(recordOffset, committedOffset, leaderEpoch, metadata, commitTimestampMs, expireTimestampMs, topicId, 0);
-    }
-
-    public OffsetAndMetadata(
-        long recordOffset,
-        long committedOffset,
-        OptionalInt leaderEpoch,
-        String metadata,
-        long commitTimestampMs,
-        OptionalLong expireTimestampMs,
-        Uuid topicId,
-        int partitionStartLeaderEpoch
-    ) {
         this.recordOffset = recordOffset;
         this.committedOffset = committedOffset;
         this.leaderEpoch = Objects.requireNonNull(leaderEpoch);
@@ -125,18 +106,6 @@ public class OffsetAndMetadata {
         this.commitTimestampMs = commitTimestampMs;
         this.expireTimestampMs = Objects.requireNonNull(expireTimestampMs);
         this.topicId = topicId;
-        this.partitionStartLeaderEpoch = partitionStartLeaderEpoch;
-    }
-
-    /**
-     * @return This offset, recorded as committed for the partition incarnation that starts at the given leader epoch.
-     */
-    public OffsetAndMetadata withPartitionStartLeaderEpoch(int partitionStartLeaderEpoch) {
-        if (partitionStartLeaderEpoch == this.partitionStartLeaderEpoch) {
-            return this;
-        }
-        return new OffsetAndMetadata(recordOffset, committedOffset, leaderEpoch, metadata, commitTimestampMs,
-            expireTimestampMs, topicId, partitionStartLeaderEpoch);
     }
 
     @Override
@@ -147,12 +116,10 @@ public class OffsetAndMetadata {
             ", commitTimestampMs=" + commitTimestampMs +
             ", expireTimestampMs=" + expireTimestampMs +
             ", topicId=" + topicId +
-            ", partitionStartLeaderEpoch=" + partitionStartLeaderEpoch +
             ", recordOffset=" + recordOffset +
             ')';
     }
 
-    @SuppressWarnings("NPathComplexity")
     @Override
     public boolean equals(Object o) {
         if (this == o) return true;
@@ -166,7 +133,6 @@ public class OffsetAndMetadata {
         if (!Objects.equals(leaderEpoch, that.leaderEpoch)) return false;
         if (!Objects.equals(metadata, that.metadata)) return false;
         if (!Objects.equals(topicId, that.topicId)) return false;
-        if (partitionStartLeaderEpoch != that.partitionStartLeaderEpoch) return false;
         return Objects.equals(expireTimestampMs, that.expireTimestampMs);
     }
 
@@ -176,7 +142,6 @@ public class OffsetAndMetadata {
         result = 31 * result + (leaderEpoch != null ? leaderEpoch.hashCode() : 0);
         result = 31 * result + (metadata != null ? metadata.hashCode() : 0);
         result = 31 * result + (topicId != null ? topicId.hashCode() : 0);
-        result = 31 * result + partitionStartLeaderEpoch;
         result = 31 * result + (int) (commitTimestampMs ^ (commitTimestampMs >>> 32));
         result = 31 * result + (expireTimestampMs != null ? expireTimestampMs.hashCode() : 0);
         result = 31 * result + (int) (recordOffset ^ (recordOffset >>> 32));
@@ -197,8 +162,7 @@ public class OffsetAndMetadata {
             record.metadata(),
             record.commitTimestamp(),
             ofSentinel(record.expireTimestamp()),
-            record.topicId(),
-            record.partitionStartLeaderEpoch()
+            record.topicId()
         );
     }
 

@@ -17,8 +17,12 @@
 package org.apache.kafka.coordinator.common.runtime;
 
 import org.apache.kafka.common.Uuid;
+import org.apache.kafka.common.metadata.PartitionChangeRecord;
+import org.apache.kafka.common.metadata.PartitionDrainingRecord;
 import org.apache.kafka.common.metadata.PartitionRecord;
 import org.apache.kafka.common.metadata.RemovePartitionRecord;
+import org.apache.kafka.common.metadata.RemoveTopicRecord;
+import org.apache.kafka.common.metadata.TopicRecord;
 import org.apache.kafka.image.MetadataDelta;
 import org.apache.kafka.image.MetadataImage;
 import org.apache.kafka.image.MetadataProvenance;
@@ -26,6 +30,7 @@ import org.apache.kafka.image.MetadataProvenance;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.OptionalLong;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -179,13 +184,97 @@ class KRaftCoordinatorMetadataImageTest {
         Uuid topicId = Uuid.randomUuid();
         MetadataImage image = new MetadataImageBuilder().addTopic(topicId, "foo", 3).build();
         MetadataDelta delta = new MetadataDelta.Builder().setImage(image).build();
-        delta.replay(new RemovePartitionRecord().setTopicId(topicId).setPartitionId(2));
+        delta.replay(new RemovePartitionRecord().setTopicId(topicId).setPartitionId(2).setFinalOffset(40L));
         CoordinatorMetadataImage metadata = new KRaftCoordinatorMetadataImage(delta.apply(MetadataProvenance.EMPTY));
         CoordinatorMetadataImage.TopicMetadata topic = metadata.topicMetadata(topicId).orElseThrow();
         assertTrue(topic.isPartitionDeleted(2));
         assertFalse(topic.isPartitionDeleted(0));
         assertFalse(topic.isPartitionDeleted(3));
         assertFalse(topic.isPartitionDeleted(-1));
+        assertEquals(OptionalLong.of(40L), topic.removedPartitionFinalOffset(2));
+        assertEquals(OptionalLong.empty(), topic.removedPartitionFinalOffset(0));
+        assertEquals(OptionalLong.empty(), topic.removedPartitionFinalOffset(3));
+        assertEquals(OptionalLong.empty(), topic.removedPartitionFinalOffset(-1));
+    }
+
+    @Test
+    public void testEachRemovedPartitionHasItsOwnFinalOffset() {
+        Uuid topicId = Uuid.randomUuid();
+        MetadataImage image = new MetadataImageBuilder().addTopic(topicId, "foo", 5).build();
+        MetadataDelta delta = new MetadataDelta.Builder().setImage(image).build();
+        // Removal proceeds from the highest ID down.
+        delta.replay(new RemovePartitionRecord().setTopicId(topicId).setPartitionId(4).setFinalOffset(Long.MAX_VALUE));
+        delta.replay(new RemovePartitionRecord().setTopicId(topicId).setPartitionId(3).setFinalOffset(0L));
+        delta.replay(new RemovePartitionRecord().setTopicId(topicId).setPartitionId(2).setFinalOffset(17L));
+        CoordinatorMetadataImage.TopicMetadata topic = new KRaftCoordinatorMetadataImage(delta.apply(MetadataProvenance.EMPTY))
+            .topicMetadata("foo").orElseThrow();
+
+        assertEquals(2, topic.partitionCount());
+        assertEquals(OptionalLong.of(Long.MAX_VALUE), topic.removedPartitionFinalOffset(4));
+        // A partition that never held a record ends at offset 0, which is not the same as not being removed.
+        assertEquals(OptionalLong.of(0L), topic.removedPartitionFinalOffset(3));
+        assertEquals(OptionalLong.of(17L), topic.removedPartitionFinalOffset(2));
+        assertEquals(OptionalLong.empty(), topic.removedPartitionFinalOffset(1));
+        assertEquals(OptionalLong.empty(), topic.removedPartitionFinalOffset(5));
+        for (int partitionId = 2; partitionId <= 4; partitionId++) {
+            assertTrue(topic.isPartitionDeleted(partitionId));
+            // A removed partition has no registration and therefore no start leader epoch of its own.
+            assertEquals(0, topic.partitionStartLeaderEpoch(partitionId));
+        }
+    }
+
+    @Test
+    public void testRemovedPartitionsOfSeveralTopicsAreSeparate() {
+        Uuid fooId = Uuid.randomUuid();
+        Uuid barId = Uuid.randomUuid();
+        MetadataImage image = new MetadataImageBuilder().addTopic(fooId, "foo", 3).addTopic(barId, "bar", 3).build();
+        MetadataDelta delta = new MetadataDelta.Builder().setImage(image).build();
+        delta.replay(new RemovePartitionRecord().setTopicId(fooId).setPartitionId(2).setFinalOffset(40L));
+        CoordinatorMetadataImage metadata = new KRaftCoordinatorMetadataImage(delta.apply(MetadataProvenance.EMPTY));
+
+        assertTrue(metadata.topicMetadata(fooId).orElseThrow().isPartitionDeleted(2));
+        assertFalse(metadata.topicMetadata(barId).orElseThrow().isPartitionDeleted(2));
+        assertEquals(OptionalLong.empty(), metadata.topicMetadata(barId).orElseThrow().removedPartitionFinalOffset(2));
+        assertEquals(2, metadata.topicMetadata(fooId).orElseThrow().partitionCount());
+        assertEquals(3, metadata.topicMetadata(barId).orElseThrow().partitionCount());
+    }
+
+    @Test
+    public void testLookupByNameAndByIdDescribeTheSameRemovedPartitions() {
+        Uuid topicId = Uuid.randomUuid();
+        MetadataImage image = new MetadataImageBuilder().addTopic(topicId, "foo", 3).build();
+        MetadataDelta delta = new MetadataDelta.Builder().setImage(image).build();
+        delta.replay(new RemovePartitionRecord().setTopicId(topicId).setPartitionId(2).setFinalOffset(40L));
+        CoordinatorMetadataImage metadata = new KRaftCoordinatorMetadataImage(delta.apply(MetadataProvenance.EMPTY));
+
+        for (CoordinatorMetadataImage.TopicMetadata topic : List.of(
+                metadata.topicMetadata(topicId).orElseThrow(), metadata.topicMetadata("foo").orElseThrow())) {
+            assertTrue(topic.isPartitionDeleted(2));
+            assertEquals(OptionalLong.of(40L), topic.removedPartitionFinalOffset(2));
+            assertEquals(2, topic.partitionCount());
+        }
+    }
+
+    @Test
+    public void testRemovedPartitionsOfATopicRecord() {
+        // A topic is described from scratch, as when a snapshot is loaded: its record lists the removed IDs.
+        Uuid topicId = Uuid.randomUuid();
+        MetadataDelta delta = new MetadataDelta.Builder().setImage(MetadataImage.EMPTY).build();
+        delta.replay(new TopicRecord().setTopicId(topicId).setName("foo").setRemovedPartitions(List.of(
+            new TopicRecord.RemovedPartition().setPartitionId(2).setFinalOffset(40L).setFinalLeaderEpoch(3),
+            new TopicRecord.RemovedPartition().setPartitionId(3).setFinalOffset(7L).setFinalLeaderEpoch(1))));
+        delta.replay(new PartitionRecord().setTopicId(topicId).setPartitionId(0).setReplicas(List.of(0, 1)));
+        delta.replay(new PartitionRecord().setTopicId(topicId).setPartitionId(1).setReplicas(List.of(1, 2)));
+        CoordinatorMetadataImage.TopicMetadata topic = new KRaftCoordinatorMetadataImage(delta.apply(MetadataProvenance.EMPTY))
+            .topicMetadata(topicId).orElseThrow();
+
+        assertEquals(2, topic.partitionCount());
+        assertEquals(OptionalLong.of(40L), topic.removedPartitionFinalOffset(2));
+        assertEquals(OptionalLong.of(7L), topic.removedPartitionFinalOffset(3));
+        assertTrue(topic.isPartitionDeleted(2));
+        assertTrue(topic.isPartitionDeleted(3));
+        assertFalse(topic.isPartitionDeleted(1));
+        assertFalse(topic.isPartitionDeleted(4));
     }
 
     @Test
@@ -193,15 +282,142 @@ class KRaftCoordinatorMetadataImageTest {
         Uuid topicId = Uuid.randomUuid();
         MetadataImage image = new MetadataImageBuilder().addTopic(topicId, "foo", 3).build();
         MetadataDelta delta = new MetadataDelta.Builder().setImage(image).build();
-        delta.replay(new RemovePartitionRecord().setTopicId(topicId).setPartitionId(2));
+        delta.replay(new RemovePartitionRecord().setTopicId(topicId).setPartitionId(2).setFinalOffset(40L));
         delta.replay(new PartitionRecord().setTopicId(topicId).setPartitionId(2).setReplicas(List.of(2, 3))
-            .setLeaderEpoch(5).setStartLeaderEpoch(5));
+            .setLeaderEpoch(5).setStartLeaderEpoch(5).setStartOffset(40L));
         CoordinatorMetadataImage metadata = new KRaftCoordinatorMetadataImage(delta.apply(MetadataProvenance.EMPTY));
         CoordinatorMetadataImage.TopicMetadata topic = metadata.topicMetadata(topicId).orElseThrow();
         assertFalse(topic.isPartitionDeleted(2));
+        // The ID exists again, so it is no longer listed as removed.
+        assertEquals(OptionalLong.empty(), topic.removedPartitionFinalOffset(2));
+        assertEquals(3, topic.partitionCount());
         assertEquals(5, topic.partitionStartLeaderEpoch(2));
         assertEquals(0, topic.partitionStartLeaderEpoch(0));
         assertEquals(0, topic.partitionStartLeaderEpoch(9));
+        assertEquals(0, topic.partitionStartLeaderEpoch(-1));
+    }
+
+    @Test
+    public void testStartLeaderEpochDoesNotFollowLaterLeaderEpochs() {
+        Uuid topicId = Uuid.randomUuid();
+        MetadataImage image = new MetadataImageBuilder().addTopic(topicId, "foo", 3).build();
+        MetadataDelta delta = new MetadataDelta.Builder().setImage(image).build();
+        delta.replay(new RemovePartitionRecord().setTopicId(topicId).setPartitionId(2).setFinalOffset(40L));
+        delta.replay(new PartitionRecord().setTopicId(topicId).setPartitionId(2).setReplicas(List.of(2, 3)).setIsr(List.of(2, 3))
+            .setLeader(2).setLeaderEpoch(5).setStartLeaderEpoch(5).setStartOffset(40L));
+        // The leader changes twice.
+        delta.replay(new PartitionChangeRecord().setTopicId(topicId).setPartitionId(2).setLeader(3));
+        delta.replay(new PartitionChangeRecord().setTopicId(topicId).setPartitionId(2).setLeader(2));
+        MetadataImage recreated = delta.apply(MetadataProvenance.EMPTY);
+        assertEquals(7, recreated.topics().getTopic(topicId).partitions().get(2).leaderEpoch);
+
+        assertEquals(5, new KRaftCoordinatorMetadataImage(recreated).topicMetadata(topicId).orElseThrow().partitionStartLeaderEpoch(2));
+    }
+
+    @Test
+    public void testPartitionRemovedAgainIsListedWithItsNewFinalOffset() {
+        Uuid topicId = Uuid.randomUuid();
+        MetadataImage image = new MetadataImageBuilder().addTopic(topicId, "foo", 3).build();
+        MetadataDelta removal = new MetadataDelta.Builder().setImage(image).build();
+        removal.replay(new RemovePartitionRecord().setTopicId(topicId).setPartitionId(2).setFinalOffset(40L));
+        MetadataImage removed = removal.apply(MetadataProvenance.EMPTY);
+
+        // An unrelated change keeps the entry.
+        MetadataDelta unrelated = new MetadataDelta.Builder().setImage(removed).build();
+        unrelated.replay(new PartitionChangeRecord().setTopicId(topicId).setPartitionId(0).setLeader(1));
+        MetadataImage stillRemoved = unrelated.apply(MetadataProvenance.EMPTY);
+        assertEquals(OptionalLong.of(40L),
+            new KRaftCoordinatorMetadataImage(stillRemoved).topicMetadata(topicId).orElseThrow().removedPartitionFinalOffset(2));
+
+        MetadataDelta recreation = new MetadataDelta.Builder().setImage(stillRemoved).build();
+        recreation.replay(new PartitionRecord().setTopicId(topicId).setPartitionId(2).setReplicas(List.of(2, 3))
+            .setLeaderEpoch(1).setStartLeaderEpoch(1).setStartOffset(40L));
+        MetadataImage recreated = recreation.apply(MetadataProvenance.EMPTY);
+        assertEquals(OptionalLong.empty(),
+            new KRaftCoordinatorMetadataImage(recreated).topicMetadata(topicId).orElseThrow().removedPartitionFinalOffset(2));
+
+        MetadataDelta secondRemoval = new MetadataDelta.Builder().setImage(recreated).build();
+        secondRemoval.replay(new RemovePartitionRecord().setTopicId(topicId).setPartitionId(2).setFinalOffset(55L));
+        CoordinatorMetadataImage.TopicMetadata topic = new KRaftCoordinatorMetadataImage(secondRemoval.apply(MetadataProvenance.EMPTY))
+            .topicMetadata(topicId).orElseThrow();
+        assertTrue(topic.isPartitionDeleted(2));
+        assertEquals(OptionalLong.of(55L), topic.removedPartitionFinalOffset(2));
+        assertEquals(0, topic.partitionStartLeaderEpoch(2));
+    }
+
+    @Test
+    public void testDrainingPartitionIsNotDeleted() {
+        Uuid topicId = Uuid.randomUuid();
+        MetadataImage image = new MetadataImageBuilder().addTopic(topicId, "foo", 3).build();
+        MetadataDelta delta = new MetadataDelta.Builder().setImage(image).build();
+        delta.replay(new PartitionDrainingRecord().setTopicId(topicId).setPartitionId(2)
+            .setWriteFenceMs(500L).setDeadlineMs(1000L).setWritesFenced(true).setSealed(true).setFinalOffset(40L));
+        CoordinatorMetadataImage.TopicMetadata topic = new KRaftCoordinatorMetadataImage(delta.apply(MetadataProvenance.EMPTY))
+            .topicMetadata(topicId).orElseThrow();
+
+        // Even a sealed partition whose final offset is known exists until it is removed.
+        assertFalse(topic.isPartitionDeleted(2));
+        assertEquals(OptionalLong.empty(), topic.removedPartitionFinalOffset(2));
+        assertEquals(0, topic.partitionStartLeaderEpoch(2));
+        assertEquals(3, topic.partitionCount());
+    }
+
+    @Test
+    public void testTopicCreatedAgainUnderTheSameNameListsNoRemovedPartitions() {
+        Uuid topicId = Uuid.randomUuid();
+        Uuid newTopicId = Uuid.randomUuid();
+        MetadataImage image = new MetadataImageBuilder().addTopic(topicId, "foo", 3).build();
+        MetadataDelta delta = new MetadataDelta.Builder().setImage(image).build();
+        delta.replay(new RemovePartitionRecord().setTopicId(topicId).setPartitionId(2).setFinalOffset(40L));
+        delta.replay(new RemoveTopicRecord().setTopicId(topicId));
+        delta.replay(new TopicRecord().setTopicId(newTopicId).setName("foo"));
+        delta.replay(new PartitionRecord().setTopicId(newTopicId).setPartitionId(0).setReplicas(List.of(0, 1)));
+        CoordinatorMetadataImage metadata = new KRaftCoordinatorMetadataImage(delta.apply(MetadataProvenance.EMPTY));
+
+        assertTrue(metadata.topicMetadata(topicId).isEmpty());
+        CoordinatorMetadataImage.TopicMetadata topic = metadata.topicMetadata("foo").orElseThrow();
+        assertEquals(newTopicId, topic.id());
+        assertFalse(topic.isPartitionDeleted(2));
+        assertEquals(OptionalLong.empty(), topic.removedPartitionFinalOffset(2));
+    }
+
+    @Test
+    public void testTopicMetadataWithoutKnowledgeOfRemovedPartitions() {
+        // An implementation that does not override the methods reports that nothing was removed or created again.
+        CoordinatorMetadataImage.TopicMetadata topic = new CoordinatorMetadataImage.TopicMetadata() {
+            @Override
+            public String name() {
+                return "foo";
+            }
+
+            @Override
+            public Uuid id() {
+                return Uuid.ZERO_UUID;
+            }
+
+            @Override
+            public int partitionCount() {
+                return 3;
+            }
+
+            @Override
+            public List<String> partitionRacks(int partitionId) {
+                return List.of();
+            }
+        };
+
+        for (int partitionId : List.of(-1, 0, 2, 3, 100)) {
+            assertFalse(topic.isPartitionDeleted(partitionId));
+            assertEquals(OptionalLong.empty(), topic.removedPartitionFinalOffset(partitionId));
+            assertEquals(0, topic.partitionStartLeaderEpoch(partitionId));
+        }
+    }
+
+    @Test
+    public void testEmptyImageHasNoTopicMetadata() {
+        assertTrue(CoordinatorMetadataImage.EMPTY.topicMetadata("foo").isEmpty());
+        assertTrue(CoordinatorMetadataImage.EMPTY.topicMetadata(Uuid.randomUuid()).isEmpty());
+        assertTrue(new KRaftCoordinatorMetadataImage(MetadataImage.EMPTY).topicMetadata("foo").isEmpty());
     }
 
 }

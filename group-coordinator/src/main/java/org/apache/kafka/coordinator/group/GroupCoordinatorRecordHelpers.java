@@ -488,8 +488,7 @@ public class GroupCoordinatorRecordHelpers {
                     .setCommitTimestamp(offsetAndMetadata.commitTimestampMs)
                     // Version 1 has a non-empty expireTimestamp field
                     .setExpireTimestamp(offsetAndMetadata.expireTimestampMs.orElse(OffsetCommitRequest.DEFAULT_TIMESTAMP))
-                    .setTopicId(offsetAndMetadata.topicId)
-                    .setPartitionStartLeaderEpoch(offsetAndMetadata.partitionStartLeaderEpoch),
+                    .setTopicId(offsetAndMetadata.topicId),
                 version
             )
         );
@@ -779,17 +778,11 @@ public class GroupCoordinatorRecordHelpers {
         Map<Uuid, String> deletingTopics
     ) {
         List<ShareGroupStatePartitionMetadataValue.TopicPartitionsInfo> initializingTopicPartitionInfo = initializingTopics.entrySet().stream()
-            .map(entry -> new ShareGroupStatePartitionMetadataValue.TopicPartitionsInfo()
-                .setTopicId(entry.getKey())
-                .setTopicName(entry.getValue().name())
-                .setPartitions(entry.getValue().partitions().stream().toList()))
+            .map(entry -> toTopicPartitionsInfo(entry.getKey(), entry.getValue()))
             .toList();
 
         List<ShareGroupStatePartitionMetadataValue.TopicPartitionsInfo> initializedTopicPartitionInfo = initializedTopics.entrySet().stream()
-            .map(entry -> new ShareGroupStatePartitionMetadataValue.TopicPartitionsInfo()
-                .setTopicId(entry.getKey())
-                .setTopicName(entry.getValue().name())
-                .setPartitions(entry.getValue().partitions().stream().toList()))
+            .map(entry -> toTopicPartitionsInfo(entry.getKey(), entry.getValue()))
             .toList();
 
         List<ShareGroupStatePartitionMetadataValue.TopicInfo> deletingTopicsInfo = deletingTopics.entrySet().stream()
@@ -809,6 +802,23 @@ public class GroupCoordinatorRecordHelpers {
                 (short) 0
             )
         );
+    }
+
+    private static ShareGroupStatePartitionMetadataValue.TopicPartitionsInfo toTopicPartitionsInfo(
+        Uuid topicId,
+        InitMapValue value
+    ) {
+        List<Integer> partitions = value.partitions().stream().toList();
+        ShareGroupStatePartitionMetadataValue.TopicPartitionsInfo info = new ShareGroupStatePartitionMetadataValue.TopicPartitionsInfo()
+            .setTopicId(topicId)
+            .setTopicName(value.name())
+            .setPartitions(partitions);
+        // The start leader epochs are written only when one of them is not 0, which is the value of a partition
+        // whose ID was never removed and created again.
+        if (!value.startLeaderEpochs().isEmpty()) {
+            info.setPartitionStartLeaderEpochs(partitions.stream().map(value::startLeaderEpoch).toList());
+        }
+        return info;
     }
 
     private static List<ConsumerGroupCurrentMemberAssignmentValue.TopicPartitions> toTopicPartitions(

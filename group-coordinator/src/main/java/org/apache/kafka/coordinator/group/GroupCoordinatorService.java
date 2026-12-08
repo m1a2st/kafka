@@ -2649,7 +2649,8 @@ public class GroupCoordinatorService implements GroupCoordinator {
                     }
                 );
             }
-            // A recreated ID never appears as absent, so the state of its removed incarnation is cleaned up here.
+            // An ID that was removed and created again may never have been observed as absent. Its share-group
+            // state was initialized for data that no longer exists and is initialized again.
             Set<Integer> recreatedPartitions = topicDelta.recreatedPartitions();
             if (!recreatedPartitions.isEmpty()) {
                 FutureUtils.mapExceptionally(
@@ -2658,7 +2659,7 @@ public class GroupCoordinatorService implements GroupCoordinator {
                         coordinator -> coordinator.onPartitionsRecreated(topicId, recreatedPartitions)
                     ),
                     exception -> {
-                        log.error("Could not clean up state of removed incarnations of partitions {} of topic {} due to: {}.",
+                        log.error("Could not clean up the state of recreated partitions {} of topic {} due to: {}.",
                             recreatedPartitions, topicId, exception.getMessage(), exception);
                         return null;
                     }

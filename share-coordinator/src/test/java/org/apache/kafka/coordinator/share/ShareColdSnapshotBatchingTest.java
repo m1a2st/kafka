@@ -20,6 +20,7 @@ import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.Uuid;
 import org.apache.kafka.common.errors.RecordTooLargeException;
 import org.apache.kafka.common.internals.Topic;
+import org.apache.kafka.common.metadata.PartitionRecord;
 import org.apache.kafka.common.metadata.RemovePartitionRecord;
 import org.apache.kafka.common.record.internal.MemoryRecords;
 import org.apache.kafka.coordinator.common.runtime.CoordinatorEvent;
@@ -41,7 +42,7 @@ import org.apache.kafka.server.share.SharePartitionKey;
 import org.apache.kafka.server.util.timer.MockTimer;
 
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.time.Duration;
 import java.util.ArrayDeque;
@@ -73,9 +74,13 @@ class ShareColdSnapshotBatchingTest {
     private static final int REMOVED_KEYS = 12;
     private static final String RETAINED_GROUP = "retained-" + "r".repeat(120);
 
+    /**
+     * The state of twelve groups for partition 2 is left behind, either because the partition was removed or
+     * because its ID was removed and created again. The tombstones do not fit into one batch.
+     */
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void coldCleanupSplitsWritesAtThePartitionLimit(boolean includeRetainedSnapshot) throws Exception {
+    @CsvSource({"false, false", "true, false", "false, true", "true, true"})
+    void coldCleanupSplitsWritesAtThePartitionLimit(boolean includeRetainedSnapshot, boolean createdAgain) throws Exception {
         MockTimer timer = new MockTimer();
         QueuedEvents events = new QueuedEvents();
         List<CoordinatorRecord> persisted = new ArrayList<>();
@@ -94,7 +99,7 @@ class ShareColdSnapshotBatchingTest {
                 throw new RecordTooLargeException("Batch exceeds the configured partition limit");
             }
             batchSizes.add(batch.sizeInBytes());
-            batch.records().forEach(record -> persisted.add(serde.deserialize(record.key(), record.value())));
+            batch.records().forEachRemaining(record -> persisted.add(serde.deserialize(record.key(), record.value())));
             listener.get().onHighWatermarkUpdated(STATE_PARTITION, persisted.size());
             return (long) persisted.size();
         });
@@ -131,8 +136,7 @@ class ShareColdSnapshotBatchingTest {
             events.drain();
             int persistedBefore = persisted.size();
             int batchesBefore = batchSizes.size();
-            MetadataDelta delta = new MetadataDelta.Builder().setImage(original).build();
-            delta.replay(new RemovePartitionRecord().setTopicId(TOPIC_ID).setPartitionId(2));
+            MetadataDelta delta = removal(original, createdAgain);
 
             var cleaned = runtime.scheduleWriteOperation("snapshot-cold-partitions", STATE_PARTITION, shard -> {
                 shard.onMetadataUpdate(new KRaftCoordinatorMetadataDelta(delta),
@@ -162,6 +166,17 @@ class ShareColdSnapshotBatchingTest {
             events.drain();
             assertArrayEquals(new long[]{0, includeRetainedSnapshot ? 1 : 0}, state.get(5, TimeUnit.SECONDS));
         }
+    }
+
+    private static MetadataDelta removal(MetadataImage original, boolean createdAgain) {
+        MetadataDelta delta = new MetadataDelta.Builder().setImage(original).build();
+        delta.replay(new RemovePartitionRecord().setTopicId(TOPIC_ID).setPartitionId(2).setFinalOffset(40L));
+        if (createdAgain) {
+            // The partition exists again and starts above the leader epoch of the state that was left behind.
+            delta.replay(new PartitionRecord().setTopicId(TOPIC_ID).setPartitionId(2).setReplicas(List.of(2, 3))
+                .setLeaderEpoch(5).setStartLeaderEpoch(5).setStartOffset(40L));
+        }
+        return delta;
     }
 
     private static String removedGroup(int index) {

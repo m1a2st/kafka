@@ -1218,30 +1218,33 @@ public class GroupCoordinatorShard implements CoordinatorShard<CoordinatorRecord
     }
 
     /**
-     * Remove offsets of the partitions that have been deleted from a topic.
+     * Clean up the state of partitions that have been removed from a topic: their committed offsets, except those
+     * that equal the final offset of the partition, and their share-group initialization state.
+     * <p>
+     * The cleanup reads the metadata image of this shard, which has been updated before this operation runs, so it
+     * also covers the partitions that were removed while this shard was unavailable.
      *
      * @param topicName             The topic name.
      * @param removedPartitionIds   The partition IDs that have been removed.
-     * @return The list of tombstones (offset commit) to append.
+     * @return The records to append.
      */
     public CoordinatorResult<Void, CoordinatorRecord> onPartitionsDeleted(
         String topicName,
         Set<Integer> removedPartitionIds
     ) {
         final long startTimeMs = time.milliseconds();
-        final List<CoordinatorRecord> records = new ArrayList<>(offsetMetadataManager.onPartitionsDeleted(topicName, removedPartitionIds));
-        records.addAll(groupMetadataManager.cleanupDeletedShareGroupPartitions());
+        final List<CoordinatorRecord> records = cleanupDeletedPartitionRecords();
 
-        log.info("Generated {} tombstone records in {} milliseconds while deleting offsets for removed partitions of topic {}.",
-            records.size(), time.milliseconds() - startTimeMs, topicName);
+        log.info("Generated {} records in {} milliseconds while cleaning up the state of removed partitions {} of topic {}.",
+            records.size(), time.milliseconds() - startTimeMs, removedPartitionIds, topicName);
 
         return new CoordinatorResult<>(records, false);
     }
 
     /**
-     * Cleans up state kept for removed incarnations of partition IDs that have been created again.
-     * Committed offsets are matched by the incarnation they were committed for, so offsets already
-     * committed for the new incarnation are retained.
+     * Initialize again the share-group state of partitions whose ID was removed and created again. The committed
+     * offsets of such a partition are left alone: an offset equal to its start offset is the position of a group
+     * that had read the removed data to its end, and a lower offset is out of range as after retention.
      *
      * @param topicId               The topic ID.
      * @param recreatedPartitionIds The recreated partition IDs.
@@ -1251,10 +1254,9 @@ public class GroupCoordinatorShard implements CoordinatorShard<CoordinatorRecord
         Uuid topicId,
         Set<Integer> recreatedPartitionIds
     ) {
-        final List<CoordinatorRecord> records = new ArrayList<>(cleanupDeletedPartitionRecords());
-        records.addAll(groupMetadataManager.cleanupRecreatedShareGroupPartitions(topicId, recreatedPartitionIds));
+        final List<CoordinatorRecord> records = cleanupDeletedPartitionRecords();
 
-        log.info("Generated {} records while cleaning up state of removed incarnations of partitions {} of topic {}.",
+        log.info("Generated {} records while cleaning up the state of partitions {} of topic {}, which were removed and created again.",
             records.size(), recreatedPartitionIds, topicId);
 
         return new CoordinatorResult<>(records, false);

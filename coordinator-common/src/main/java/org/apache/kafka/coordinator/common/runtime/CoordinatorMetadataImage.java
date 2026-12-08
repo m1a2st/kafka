@@ -20,6 +20,7 @@ import org.apache.kafka.common.Uuid;
 
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 
 /**
@@ -65,15 +66,24 @@ public interface CoordinatorMetadataImage {
 
         List<String> partitionRacks(int partitionId);
 
-        /** Whether this ID was allocated and has since been permanently removed. */
+        /** Whether this ID was removed from the topic and has not been created again. */
         default boolean isPartitionDeleted(int partitionId) {
             return false;
         }
 
         /**
-         * The first leader epoch of the current incarnation of this partition ID. It is zero unless the
-         * ID was recreated after removal, in which case it exceeds every leader epoch of the removed
-         * incarnations: state recorded under a lower epoch belongs to a partition that no longer exists.
+         * The offset at which a removed partition ended, or empty if the ID is not listed as removed. An ID
+         * that is created again starts at this offset, so a committed offset equal to it is the position of
+         * a group that has read the removed partition to its end.
+         */
+        default OptionalLong removedPartitionFinalOffset(int partitionId) {
+            return OptionalLong.empty();
+        }
+
+        /**
+         * The first leader epoch of this partition since its ID was last created. It is zero unless the ID
+         * was created again after removal, in which case it is above every leader epoch of the removed
+         * partition: state recorded under a lower epoch belongs to data that no longer exists.
          */
         default int partitionStartLeaderEpoch(int partitionId) {
             return 0;

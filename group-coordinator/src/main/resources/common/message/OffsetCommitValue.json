@@ -34,9 +34,6 @@
     { "name": "expireTimestamp", "type": "int64", "versions": "1", "default": -1, "ignorable": true,
       "about": "The time at which the offset will expire."},
     { "name": "topicId", "type": "uuid", "versions": "4+", "taggedVersions": "4+", "tag": 0, "ignorable": true,
-      "about": "The topic id of the committed offset."},
-    { "name": "partitionStartLeaderEpoch", "type": "int32", "versions": "4+", "taggedVersions": "4+", "tag": 1,
-      "default": "0", "ignorable": true,
-      "about": "The start leader epoch of the partition incarnation the offset was committed for; 0 unless the partition ID was recreated after removal."}
+      "about": "The topic id of the committed offset."}
   ]
 }

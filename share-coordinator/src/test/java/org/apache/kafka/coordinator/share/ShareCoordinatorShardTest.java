@@ -2366,8 +2366,9 @@ class ShareCoordinatorShardTest {
 
     @Test
     public void testSnapshotColdPartitionsConsidersUpdatesAfterColdSnapshot() {
-        MetadataImage image = mock(MetadataImage.class);
-        shard.onMetadataUpdate(null, new KRaftCoordinatorMetadataImage(image));
+        CoordinatorMetadataImage image = new MetadataImageBuilder().addTopic(TOPIC_ID, "source", 1)
+            .buildCoordinatorMetadataImage();
+        shard.onMetadataUpdate(image.emptyDelta(), image);
         int offset = 0;
         int producerId = 0;
         short producerEpoch = 0;
