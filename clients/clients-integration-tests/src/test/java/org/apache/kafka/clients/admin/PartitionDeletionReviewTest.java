@@ -18,13 +18,12 @@ package org.apache.kafka.clients.admin;
 
 import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
+import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.clients.producer.Producer;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.TopicPartition;
-import org.apache.kafka.common.config.TopicConfig;
-import org.apache.kafka.common.serialization.StringDeserializer;
-import org.apache.kafka.common.serialization.StringSerializer;
+import org.apache.kafka.common.TopicPartitionInfo;
 import org.apache.kafka.common.test.ClusterInstance;
 import org.apache.kafka.common.test.api.ClusterConfigProperty;
 import org.apache.kafka.common.test.api.ClusterTest;
@@ -37,17 +36,41 @@ import org.junit.jupiter.api.Timeout;
 
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
+import static org.apache.kafka.clients.PartitionDeletionTestUtils.CHECK_INTERVAL_MS;
+import static org.apache.kafka.clients.PartitionDeletionTestUtils.WAIT_MS;
+import static org.apache.kafka.clients.PartitionDeletionTestUtils.beginningOffset;
+import static org.apache.kafka.clients.PartitionDeletionTestUtils.committedOffsets;
+import static org.apache.kafka.clients.PartitionDeletionTestUtils.consume;
+import static org.apache.kafka.clients.PartitionDeletionTestUtils.consumer;
+import static org.apache.kafka.clients.PartitionDeletionTestUtils.createTopic;
+import static org.apache.kafka.clients.PartitionDeletionTestUtils.decreaseTo;
+import static org.apache.kafka.clients.PartitionDeletionTestUtils.endOffset;
+import static org.apache.kafka.clients.PartitionDeletionTestUtils.increaseTo;
+import static org.apache.kafka.clients.PartitionDeletionTestUtils.leaderEpoch;
+import static org.apache.kafka.clients.PartitionDeletionTestUtils.partition;
+import static org.apache.kafka.clients.PartitionDeletionTestUtils.partitionCount;
+import static org.apache.kafka.clients.PartitionDeletionTestUtils.produce;
+import static org.apache.kafka.clients.PartitionDeletionTestUtils.producer;
+import static org.apache.kafka.clients.PartitionDeletionTestUtils.restartBroker;
+import static org.apache.kafka.clients.PartitionDeletionTestUtils.waitForActive;
+import static org.apache.kafka.clients.PartitionDeletionTestUtils.waitForDrainState;
+import static org.apache.kafka.clients.PartitionDeletionTestUtils.waitForDrainingFrom;
+import static org.apache.kafka.clients.PartitionDeletionTestUtils.waitForPartitionCount;
+import static org.apache.kafka.common.PartitionDrainState.CONFIRMED;
+import static org.apache.kafka.common.PartitionDrainState.WRITES_FENCED;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+/**
+ * Partition deletion as its users see it: producers, consumer groups of both protocols and transactions, on a
+ * single broker.
+ */
 @ClusterTestDefaults(
     types = {Type.KRAFT},
     brokers = 1,
@@ -58,91 +81,71 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
         @ClusterConfigProperty(key = "transaction.state.log.replication.factor", value = "1"),
         @ClusterConfigProperty(key = "transaction.state.log.min.isr", value = "1"),
         @ClusterConfigProperty(key = "transaction.state.log.num.partitions", value = "1"),
-        @ClusterConfigProperty(key = "group.initial.rebalance.delay.ms", value = "0")
+        @ClusterConfigProperty(key = "group.initial.rebalance.delay.ms", value = "0"),
+        @ClusterConfigProperty(key = "partition.drain.check.interval.ms", value = CHECK_INTERVAL_MS)
     }
 )
 public class PartitionDeletionReviewTest {
-    @ClusterTest(metadataVersion = MetadataVersion.IBP_4_4_IV2)
+    @ClusterTest(metadataVersion = MetadataVersion.IBP_4_5_IV2)
     @Timeout(180)
-    public void normalRemovalWaitsForTransactionWhileAnotherTopicCompletes(ClusterInstance cluster) throws Exception {
+    public void removalWaitsForTransactionWhileAnotherTopicCompletes(ClusterInstance cluster) throws Exception {
         String blocked = "review-transaction-blocked";
         String control = "review-transaction-control";
         try (Admin admin = cluster.admin();
-             Producer<String, String> producer = stringProducer(cluster, Map.of(
+             Producer<String, String> producer = producer(cluster, Map.of(
                  ProducerConfig.TRANSACTIONAL_ID_CONFIG, "review-normal-transaction"))) {
-            createTopic(admin, blocked, 2, 0);
-            createTopic(admin, control, 2, 0);
+            createTopic(admin, blocked, 2, 1, 0L, 0L);
+            createTopic(admin, control, 2, 1, 0L, 0L);
             producer.initTransactions();
             producer.beginTransaction();
             producer.send(new ProducerRecord<>(blocked, 1, "key", "unresolved")).get(20, TimeUnit.SECONDS);
 
-            admin.deletePartitions(Map.of(blocked, 1, control, 1)).all().get(20, TimeUnit.SECONDS);
+            admin.deletePartitions(Map.of(
+                blocked, PartitionsToDelete.decreaseTo(1),
+                control, PartitionsToDelete.decreaseTo(1))).all().get(20, TimeUnit.SECONDS);
             // Completion on the control topic proves that removal processing has actually run.
-            waitForCount(admin, control, 1);
-            TopicDescription description = describe(admin, blocked);
-            assertEquals(2, description.partitions().size(), "An unresolved transaction must block normal removal");
-            assertTrue(description.partitions().get(1).isDraining());
+            waitForPartitionCount(admin, control, 1);
+            TopicPartitionInfo tail = waitForDrainState(admin, blocked, 1, WRITES_FENCED, CONFIRMED);
+            assertEquals(WRITES_FENCED, tail.drainState(), "An unresolved transaction must block the confirmation");
+            assertEquals(2, partitionCount(admin, blocked));
 
             producer.abortTransaction();
-            waitForCount(admin, blocked, 1);
+            waitForPartitionCount(admin, blocked, 1);
             producer.beginTransaction();
             producer.send(new ProducerRecord<>(blocked, 0, "key", "surviving-transaction")).get(20, TimeUnit.SECONDS);
             producer.commitTransaction();
+            assertEquals(List.of("surviving-transaction"), consume(cluster, blocked, 0, 1));
         }
     }
 
-    @ClusterTest(metadataVersion = MetadataVersion.IBP_4_4_IV2)
-    @Timeout(180)
-    public void forcedRemovalAllowsTransactionCoordinatorToConverge(ClusterInstance cluster) throws Exception {
-        String topic = "review-forced-transaction";
-        try (Admin admin = cluster.admin();
-             Producer<String, String> producer = stringProducer(cluster, Map.of(
-                 ProducerConfig.TRANSACTIONAL_ID_CONFIG, "review-force-transaction"))) {
-            createTopic(admin, topic, 2, 0);
-            producer.initTransactions();
-            producer.beginTransaction();
-            producer.send(new ProducerRecord<>(topic, 1, "key", "forced-away")).get(20, TimeUnit.SECONDS);
-            admin.deletePartitions(Map.of(topic, 1), new DeletePartitionsOptions().force(true))
-                .all().get(20, TimeUnit.SECONDS);
-            waitForCount(admin, topic, 1);
-
-            producer.abortTransaction();
-            producer.beginTransaction();
-            producer.send(new ProducerRecord<>(topic, 0, "key", "after-force")).get(20, TimeUnit.SECONDS);
-            producer.commitTransaction();
-            assertEquals(List.of("after-force"), consumePartition(cluster, topic, 0, 1));
-        }
-    }
-
-    @ClusterTest(metadataVersion = MetadataVersion.IBP_4_4_IV2)
+    @ClusterTest(metadataVersion = MetadataVersion.IBP_4_5_IV2)
     @Timeout(180)
     public void reopeningRetainsLogAndContinuesOffsets(ClusterInstance cluster) throws Exception {
         String topic = "review-reopen-log";
-        try (Admin admin = cluster.admin(); Producer<String, String> producer = stringProducer(cluster, Map.of())) {
-            createTopic(admin, topic, 2, 60000);
-            assertEquals(0L, producer.send(new ProducerRecord<>(topic, 1, "key", "before"))
-                .get(20, TimeUnit.SECONDS).offset());
-            admin.deletePartitions(Map.of(topic, 1)).all().get(20, TimeUnit.SECONDS);
-            waitForDraining(admin, topic, 1);
+        try (Admin admin = cluster.admin(); Producer<String, String> producer = producer(cluster)) {
+            createTopic(admin, topic, 2, 1, 0L, 60000L);
+            assertEquals(0L, produce(producer, topic, 1, "before"));
+            decreaseTo(admin, topic, 1);
+            waitForDrainState(admin, topic, 1, CONFIRMED);
 
-            admin.createPartitions(Map.of(topic, NewPartitions.increaseTo(2))).all().get(20, TimeUnit.SECONDS);
-            TestUtils.waitForCondition(() -> !describe(admin, topic).partitions().get(1).isDraining(),
-                30000, "Reopened partition must become active");
-            assertEquals(1L, producer.send(new ProducerRecord<>(topic, 1, "key", "after"))
-                .get(20, TimeUnit.SECONDS).offset());
-            assertEquals(List.of("before", "after"), consumePartition(cluster, topic, 1, 2));
+            increaseTo(admin, topic, 2);
+            waitForActive(admin, topic, 2);
+            TestUtils.waitForCondition(() -> producer.partitionsFor(topic).size() == 2, WAIT_MS,
+                "The producer must see the reopened partition");
+            assertEquals(1L, produce(producer, topic, 1, "after"));
+            assertEquals(List.of("before", "after"), consume(cluster, topic, 1, 2));
         }
     }
 
-    @ClusterTest(metadataVersion = MetadataVersion.IBP_4_4_IV2)
+    @ClusterTest(metadataVersion = MetadataVersion.IBP_4_5_IV2)
     @Timeout(180)
     public void keyedAndUnkeyedProducersRouteOnlyToActivePartitions(ClusterInstance cluster) throws Exception {
         String topic = "review-producer-convergence";
         try (Admin admin = cluster.admin()) {
-            createTopic(admin, topic, 4, 60000);
-            admin.deletePartitions(Map.of(topic, 2)).all().get(20, TimeUnit.SECONDS);
-            waitForDraining(admin, topic, 2);
-            try (Producer<String, String> producer = stringProducer(cluster, Map.of())) {
+            createTopic(admin, topic, 4, 1, 0L, 60000L);
+            decreaseTo(admin, topic, 2);
+            waitForDrainingFrom(admin, topic, 2);
+            try (Producer<String, String> producer = producer(cluster)) {
                 for (int i = 0; i < 32; i++) {
                     assertTrue(producer.send(new ProducerRecord<>(topic, "key-" + i, "keyed-" + i))
                         .get(20, TimeUnit.SECONDS).partition() < 2);
@@ -150,34 +153,34 @@ public class PartitionDeletionReviewTest {
                         .get(20, TimeUnit.SECONDS).partition() < 2);
                 }
             }
-            assertEquals(4, describe(admin, topic).partitions().size(),
+            assertEquals(4, partitionCount(admin, topic),
                 "Successful routing must not depend on physically deleting the draining replicas");
         }
     }
 
-    @ClusterTest(metadataVersion = MetadataVersion.IBP_4_4_IV2)
+    @ClusterTest(metadataVersion = MetadataVersion.IBP_4_5_IV2)
     @Timeout(180)
     public void classicSubscriptionIncludesRetainedDrainingPartitions(ClusterInstance cluster) throws Exception {
         verifySubscriptionDuringDrain(cluster, "classic");
     }
 
-    @ClusterTest(metadataVersion = MetadataVersion.IBP_4_4_IV2)
+    @ClusterTest(metadataVersion = MetadataVersion.IBP_4_5_IV2)
     @Timeout(180)
     public void consumerProtocolSubscriptionIncludesRetainedDrainingPartitions(ClusterInstance cluster) throws Exception {
         verifySubscriptionDuringDrain(cluster, "consumer");
     }
 
-    @ClusterTest(metadataVersion = MetadataVersion.IBP_4_4_IV2)
+    @ClusterTest(metadataVersion = MetadataVersion.IBP_4_5_IV2)
     @Timeout(180)
     public void consumerProtocolGroupReconcilesAfterPhysicalRemoval(ClusterInstance cluster) throws Exception {
         String topic = "review-consumer-physical-removal";
         try (Admin admin = cluster.admin();
-             Producer<String, String> producer = stringProducer(cluster, Map.of(
+             Producer<String, String> producer = producer(cluster, Map.of(
                  ProducerConfig.TRANSACTIONAL_ID_CONFIG, "review-consumer-removal-transaction"));
-             Consumer<String, String> consumer = stringConsumer(cluster, Map.of(
+             Consumer<String, String> consumer = consumer(cluster, Map.of(
                  ConsumerConfig.GROUP_ID_CONFIG, "review-consumer-removal-group",
                  ConsumerConfig.GROUP_PROTOCOL_CONFIG, "consumer"))) {
-            createTopic(admin, topic, 4, 0);
+            createTopic(admin, topic, 4, 1, 0L, 0L);
             producer.initTransactions();
             producer.beginTransaction();
             producer.send(new ProducerRecord<>(topic, 3, "key", "hold-tail-until-assigned"))
@@ -186,149 +189,165 @@ public class PartitionDeletionReviewTest {
             TestUtils.waitForCondition(() -> {
                 consumer.poll(Duration.ofMillis(100));
                 return consumer.assignment().size() == 4;
-            }, 30000, "Consumer must own the original partition set before shrinking");
+            }, WAIT_MS, "Consumer must own the original partition set before shrinking");
 
-            admin.deletePartitions(Map.of(topic, 2)).all().get(20, TimeUnit.SECONDS);
-            waitForDraining(admin, topic, 3);
+            decreaseTo(admin, topic, 2);
+            waitForDrainState(admin, topic, 3, WRITES_FENCED);
             producer.abortTransaction();
-            waitForCount(admin, topic, 2);
+            waitForPartitionCount(admin, topic, 2);
 
             TestUtils.waitForCondition(() -> {
                 consumer.poll(Duration.ofMillis(100));
                 return consumer.assignment().equals(Set.of(
                     new TopicPartition(topic, 0), new TopicPartition(topic, 1)));
-            }, 15000, "The consumer group must revoke physically removed tail partitions and keep consuming");
+            }, WAIT_MS, "The consumer group must revoke physically removed tail partitions and keep consuming");
         }
     }
 
-    @ClusterTest(metadataVersion = MetadataVersion.IBP_4_4_IV2)
+    @ClusterTest(metadataVersion = MetadataVersion.IBP_4_5_IV2)
     @Timeout(180)
-    public void physicalRemovalAllowsPartitionIdToBeRecreatedEmpty(ClusterInstance cluster) throws Exception {
+    public void removedPartitionIdIsRecreatedEmptyAtItsFinalOffset(ClusterInstance cluster) throws Exception {
         String topic = "review-partition-id-recreation";
-        // The same producer spans both incarnations: its cached metadata for the removed partition
-        // must be replaced by the recreated one rather than keep it pointed at a stale leader epoch.
+        // The same producer writes before the removal and after the recreation: its cached metadata for the
+        // removed partition must be replaced rather than keep it pointed at a leader epoch that is gone.
         try (Admin admin = cluster.admin();
-             Producer<String, String> producer = stringProducer(cluster, Map.of())) {
-            createTopic(admin, topic, 3, 0);
-            producer.send(new ProducerRecord<>(topic, 2, "key", "old-incarnation")).get(20, TimeUnit.SECONDS);
+             Producer<String, String> producer = producer(cluster)) {
+            createTopic(admin, topic, 3, 1, 0L, 0L);
+            assertEquals(1L, produce(producer, topic, 2, "removed-0", "removed-1"));
             int removedLeaderEpoch = leaderEpoch(admin, topic, 2);
-            admin.deletePartitions(Map.of(topic, 1)).all().get(20, TimeUnit.SECONDS);
-            waitForCount(admin, topic, 1);
+            decreaseTo(admin, topic, 1);
+            waitForPartitionCount(admin, topic, 1);
 
-            // 3 -> 1 -> 3: the removed IDs are created again as new incarnations.
-            admin.createPartitions(Map.of(topic, NewPartitions.increaseTo(3))).all().get(20, TimeUnit.SECONDS);
-            waitForCount(admin, topic, 3);
+            // 3 -> 1 -> 3: the removed IDs are created again.
+            increaseTo(admin, topic, 3);
+            waitForActive(admin, topic, 3);
+            TestUtils.waitForCondition(() -> endOffset(admin, topic, 2) == 2L, WAIT_MS,
+                "The recreated partition must start at the offset at which the removed one ended");
+            assertEquals(2L, beginningOffset(admin, topic, 2));
+            assertEquals(0L, endOffset(admin, topic, 1), "A partition that never held a record starts at offset 0");
             assertTrue(leaderEpoch(admin, topic, 2) > removedLeaderEpoch,
-                "A recreated partition must start above the leader epochs of the removed incarnation");
-            assertEquals(0L, producer.send(new ProducerRecord<>(topic, 2, "key", "new-incarnation"))
-                .get(20, TimeUnit.SECONDS).offset());
-            assertEquals(List.of("new-incarnation"), consumePartition(cluster, topic, 2, 1));
+                "A recreated partition must start above the leader epochs of the removed one");
+            assertEquals(2L, produce(producer, topic, 2, "recreated"));
+            assertEquals(List.of("recreated"), consume(cluster, topic, 2, 1));
         }
     }
 
-    @ClusterTest(metadataVersion = MetadataVersion.IBP_4_4_IV2)
+    @ClusterTest(metadataVersion = MetadataVersion.IBP_4_5_IV2)
     @Timeout(180)
     public void brokerRestartRestoresDrainAndReopeningKeepsData(ClusterInstance cluster) throws Exception {
         String topic = "review-drain-restart";
         try (Admin admin = cluster.admin()) {
-            createTopic(admin, topic, 2, 60000);
-            try (Producer<String, String> producer = stringProducer(cluster, Map.of())) {
-                producer.send(new ProducerRecord<>(topic, 1, "key", "before-restart")).get(20, TimeUnit.SECONDS);
+            createTopic(admin, topic, 2, 1, 0L, 600000L);
+            try (Producer<String, String> producer = producer(cluster)) {
+                produce(producer, topic, 1, "before-restart");
             }
-            admin.deletePartitions(Map.of(topic, 1)).all().get(20, TimeUnit.SECONDS);
-            waitForDraining(admin, topic, 1);
-            OptionalLong deadline = describe(admin, topic).partitions().get(1).drainDeadlineMs();
+            decreaseTo(admin, topic, 1);
+            TopicPartitionInfo before = waitForDrainState(admin, topic, 1, CONFIRMED);
             int brokerId = cluster.brokerIds().iterator().next();
-            cluster.shutdownBroker(brokerId);
-            cluster.startBroker(brokerId);
-            waitForDraining(admin, topic, 1);
-            assertEquals(deadline, describe(admin, topic).partitions().get(1).drainDeadlineMs());
+            restartBroker(cluster, brokerId);
+            // The restart changes the leader epoch, so the confirmation is void and the leader confirms again.
+            TopicPartitionInfo after = waitForDrainState(admin, topic, 1, CONFIRMED);
+            assertEquals(before.drainDeadlineMs(), after.drainDeadlineMs());
+            assertEquals(before.drainWriteFenceMs(), after.drainWriteFenceMs());
 
-            admin.createPartitions(Map.of(topic, NewPartitions.increaseTo(2))).all().get(20, TimeUnit.SECONDS);
-            try (Producer<String, String> producer = stringProducer(cluster, Map.of())) {
-                assertEquals(1L, producer.send(new ProducerRecord<>(topic, 1, "key", "after-restart"))
-                    .get(20, TimeUnit.SECONDS).offset());
+            increaseTo(admin, topic, 2);
+            waitForActive(admin, topic, 2);
+            try (Producer<String, String> producer = producer(cluster)) {
+                assertEquals(1L, produce(producer, topic, 1, "after-restart"));
             }
-            assertEquals(List.of("before-restart", "after-restart"), consumePartition(cluster, topic, 1, 2));
+            assertEquals(List.of("before-restart", "after-restart"), consume(cluster, topic, 1, 2));
         }
     }
 
-    @ClusterTest(metadataVersion = MetadataVersion.IBP_4_4_IV2)
+    @ClusterTest(metadataVersion = MetadataVersion.IBP_4_5_IV2)
     @Timeout(180)
-    public void classicGroupOffsetsAreDeletedAfterPhysicalRemoval(ClusterInstance cluster) throws Exception {
+    public void classicGroupOffsetsAreCleanedAfterPhysicalRemoval(ClusterInstance cluster) throws Exception {
         verifyOffsetsAfterPhysicalRemoval(cluster, "classic");
     }
 
-    @ClusterTest(metadataVersion = MetadataVersion.IBP_4_4_IV2)
+    @ClusterTest(metadataVersion = MetadataVersion.IBP_4_5_IV2)
     @Timeout(180)
-    public void consumerProtocolGroupOffsetsAreDeletedAfterPhysicalRemoval(ClusterInstance cluster) throws Exception {
+    public void consumerProtocolGroupOffsetsAreCleanedAfterPhysicalRemoval(ClusterInstance cluster) throws Exception {
         verifyOffsetsAfterPhysicalRemoval(cluster, "consumer");
     }
 
+    /**
+     * A group that is running when the tail is removed. It had read partition 3 to its end and was one record
+     * behind in partition 2: the offset of partition 3 is kept, the offset of partition 2 is deleted.
+     */
     private static void verifyOffsetsAfterPhysicalRemoval(ClusterInstance cluster, String protocol) throws Exception {
         String topic = "review-offset-removal-" + protocol;
         String groupId = "review-offset-removal-group-" + protocol;
+        TopicPartition behind = new TopicPartition(topic, 2);
+        TopicPartition atEnd = new TopicPartition(topic, 3);
         Set<TopicPartition> retained = Set.of(new TopicPartition(topic, 0), new TopicPartition(topic, 1));
         try (Admin admin = cluster.admin();
-             Producer<String, String> producer = stringProducer(cluster, Map.of());
-             Consumer<String, String> consumer = stringConsumer(cluster, Map.of(
+             Producer<String, String> producer = producer(cluster);
+             Consumer<String, String> consumer = consumer(cluster, Map.of(
                  ConsumerConfig.GROUP_ID_CONFIG, groupId, ConsumerConfig.GROUP_PROTOCOL_CONFIG, protocol))) {
-            createTopic(admin, topic, 4, 0);
+            createTopic(admin, topic, 4, 1, 0L, 0L);
             for (int partition = 0; partition < 4; partition++) {
-                producer.send(new ProducerRecord<>(topic, partition, "key", "before-" + partition))
-                    .get(20, TimeUnit.SECONDS);
+                produce(producer, topic, partition, "before-" + partition + "-a", "before-" + partition + "-b");
             }
             consumer.subscribe(List.of(topic));
             Set<String> beforeValues = new HashSet<>();
             TestUtils.waitForCondition(() -> {
                 consumer.poll(Duration.ofMillis(100)).forEach(record -> beforeValues.add(record.value()));
-                return beforeValues.equals(Set.of("before-0", "before-1", "before-2", "before-3"));
-            }, 30000, "The active group must consume and own all four original partitions");
+                return beforeValues.size() == 8;
+            }, WAIT_MS, "The active group must consume and own all four original partitions");
             consumer.commitSync();
-            var beforeOffsets = admin.listConsumerGroupOffsets(groupId).partitionsToOffsetAndMetadata()
-                .get(20, TimeUnit.SECONDS);
+            consumer.commitSync(Map.of(behind, new OffsetAndMetadata(1L)));
+            Map<TopicPartition, OffsetAndMetadata> beforeOffsets = committedOffsets(admin, groupId);
             assertEquals(4, beforeOffsets.size());
-            beforeOffsets.values().forEach(offset -> assertEquals(1L, offset.offset()));
+            assertEquals(1L, beforeOffsets.get(behind).offset());
+            assertEquals(2L, beforeOffsets.get(atEnd).offset());
 
-            admin.deletePartitions(Map.of(topic, 2)).all().get(20, TimeUnit.SECONDS);
-            waitForCount(admin, topic, 2);
+            decreaseTo(admin, topic, 2);
+            waitForPartitionCount(admin, topic, 2);
+            Set<TopicPartition> expected = new HashSet<>(retained);
+            expected.add(atEnd);
             TestUtils.waitForCondition(() -> {
                 consumer.poll(Duration.ofMillis(100));
-                var offsets = admin.listConsumerGroupOffsets(groupId).partitionsToOffsetAndMetadata()
-                    .get(20, TimeUnit.SECONDS);
-                return consumer.assignment().equals(retained) && offsets.keySet().equals(retained);
-            }, 30000, "Removal must tombstone tail offsets while the group remains active");
-            var retainedOffsets = admin.listConsumerGroupOffsets(groupId).partitionsToOffsetAndMetadata()
-                .get(20, TimeUnit.SECONDS);
-            retained.forEach(partition -> assertEquals(1L, retainedOffsets.get(partition).offset()));
+                return consumer.assignment().equals(retained) && committedOffsets(admin, groupId).keySet().equals(expected);
+            }, WAIT_MS, () -> "Removal must delete the offset inside the removed data and keep the one at its end: " +
+                committedOffsetsQuietly(admin, groupId));
+            Map<TopicPartition, OffsetAndMetadata> retainedOffsets = committedOffsets(admin, groupId);
+            retained.forEach(partition -> assertEquals(2L, retainedOffsets.get(partition).offset()));
+            assertEquals(2L, retainedOffsets.get(atEnd).offset());
 
             for (int partition = 0; partition < 2; partition++) {
-                producer.send(new ProducerRecord<>(topic, partition, "key", "after-" + partition))
-                    .get(20, TimeUnit.SECONDS);
+                produce(producer, topic, partition, "after-" + partition);
             }
             Set<String> afterValues = new HashSet<>();
             TestUtils.waitForCondition(() -> {
                 consumer.poll(Duration.ofMillis(100)).forEach(record -> afterValues.add(record.value()));
                 return afterValues.equals(Set.of("after-0", "after-1"));
-            }, 30000, "The same group must continue reading both retained partitions after cleanup");
+            }, WAIT_MS, "The same group must continue reading both retained partitions after cleanup");
             consumer.commitSync();
-            var afterOffsets = admin.listConsumerGroupOffsets(groupId).partitionsToOffsetAndMetadata()
-                .get(20, TimeUnit.SECONDS);
-            assertEquals(retained, afterOffsets.keySet());
-            retained.forEach(partition -> assertEquals(2L, afterOffsets.get(partition).offset()));
+            Map<TopicPartition, OffsetAndMetadata> afterOffsets = committedOffsets(admin, groupId);
+            assertEquals(expected, afterOffsets.keySet());
+            retained.forEach(partition -> assertEquals(3L, afterOffsets.get(partition).offset()));
+        }
+    }
+
+    private static String committedOffsetsQuietly(Admin admin, String groupId) {
+        try {
+            return committedOffsets(admin, groupId).toString();
+        } catch (Exception e) {
+            return e.toString();
         }
     }
 
     private static void verifySubscriptionDuringDrain(ClusterInstance cluster, String protocol) throws Exception {
         String topic = "review-subscription-" + protocol;
         try (Admin admin = cluster.admin()) {
-            createTopic(admin, topic, 2, 60000);
-            try (Producer<String, String> producer = stringProducer(cluster, Map.of())) {
-                producer.send(new ProducerRecord<>(topic, 1, "key", "readable-during-drain")).get(20, TimeUnit.SECONDS);
+            createTopic(admin, topic, 2, 1, 0L, 600000L);
+            try (Producer<String, String> producer = producer(cluster)) {
+                produce(producer, topic, 1, "readable-during-drain");
             }
-            admin.deletePartitions(Map.of(topic, 1)).all().get(20, TimeUnit.SECONDS);
-            waitForDraining(admin, topic, 1);
-            try (Consumer<String, String> consumer = stringConsumer(cluster, Map.of(
+            decreaseTo(admin, topic, 1);
+            waitForDrainState(admin, topic, 1, CONFIRMED);
+            try (Consumer<String, String> consumer = consumer(cluster, Map.of(
                 ConsumerConfig.GROUP_ID_CONFIG, "review-group-" + protocol,
                 ConsumerConfig.GROUP_PROTOCOL_CONFIG, protocol))) {
                 consumer.subscribe(List.of(topic));
@@ -336,77 +355,11 @@ public class PartitionDeletionReviewTest {
                 TestUtils.waitForCondition(() -> {
                     consumer.poll(Duration.ofMillis(100)).forEach(record -> values.add(record.value()));
                     return !values.isEmpty();
-                }, 30000, "A subscription started during draining must still consume retained tail data");
+                }, WAIT_MS, "A subscription started during draining must still consume retained tail data");
                 assertEquals(List.of("readable-during-drain"), values);
                 assertTrue(consumer.assignment().contains(new TopicPartition(topic, 1)));
-                assertTrue(describe(admin, topic).partitions().get(1).isDraining());
+                assertTrue(partition(admin, topic, 1).isDraining());
             }
         }
-    }
-
-    private static Producer<String, String> stringProducer(ClusterInstance cluster, Map<String, Object> overrides) {
-        Map<String, Object> config = new HashMap<>(overrides);
-        config.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class.getName());
-        config.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class.getName());
-        config.put(ProducerConfig.MAX_BLOCK_MS_CONFIG, 20000);
-        config.put(ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG, 15000);
-        config.put(ProducerConfig.REQUEST_TIMEOUT_MS_CONFIG, 5000);
-        config.put(ProducerConfig.TRANSACTION_TIMEOUT_CONFIG, 120000);
-        return cluster.producer(config);
-    }
-
-    private static Consumer<String, String> stringConsumer(ClusterInstance cluster, Map<String, Object> overrides) {
-        Map<String, Object> config = new HashMap<>(overrides);
-        config.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class.getName());
-        config.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class.getName());
-        config.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest");
-        config.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false);
-        config.put(ConsumerConfig.ISOLATION_LEVEL_CONFIG, "read_committed");
-        return cluster.consumer(config);
-    }
-
-    private static int leaderEpoch(Admin admin, String topic, int partition) throws Exception {
-        TopicPartition topicPartition = new TopicPartition(topic, partition);
-        return admin.listOffsets(Map.of(topicPartition, OffsetSpec.latest())).partitionResult(topicPartition)
-            .get(20, TimeUnit.SECONDS).leaderEpoch().orElseThrow();
-    }
-
-    private static List<String> consumePartition(ClusterInstance cluster, String topic, int partition, int expected)
-        throws Exception {
-        try (Consumer<String, String> consumer = stringConsumer(cluster, Map.of())) {
-            TopicPartition topicPartition = new TopicPartition(topic, partition);
-            consumer.assign(List.of(topicPartition));
-            consumer.seekToBeginning(List.of(topicPartition));
-            List<String> values = new ArrayList<>();
-            TestUtils.waitForCondition(() -> {
-                consumer.poll(Duration.ofMillis(100)).forEach(record -> values.add(record.value()));
-                return values.size() >= expected;
-            }, 30000, "Expected retained records in " + topicPartition);
-            assertEquals(expected, values.size());
-            return values;
-        }
-    }
-
-    private static void createTopic(Admin admin, String topic, int count, long drainTimeoutMs) throws Exception {
-        NewTopic newTopic = new NewTopic(topic, count, (short) 1)
-            .configs(Map.of(TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_CONFIG, Long.toString(drainTimeoutMs)));
-        admin.createTopics(List.of(newTopic)).all().get(20, TimeUnit.SECONDS);
-        waitForCount(admin, topic, count);
-    }
-
-    private static TopicDescription describe(Admin admin, String topic) throws Exception {
-        return admin.describeTopics(List.of(topic)).allTopicNames().get(20, TimeUnit.SECONDS).get(topic);
-    }
-
-    private static void waitForCount(Admin admin, String topic, int expected) throws Exception {
-        TestUtils.waitForCondition(() -> describe(admin, topic).partitions().size() == expected,
-            65000, "Expected " + expected + " physical partitions in " + topic);
-    }
-
-    private static void waitForDraining(Admin admin, String topic, int partition) throws Exception {
-        TestUtils.waitForCondition(() -> {
-            TopicDescription description = describe(admin, topic);
-            return description.partitions().size() > partition && description.partitions().get(partition).isDraining();
-        }, 30000, "Expected draining partition " + topic + "-" + partition);
     }
 }

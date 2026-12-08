@@ -19,10 +19,12 @@ package org.apache.kafka.clients.consumer;
 import kafka.server.BrokerServer;
 import kafka.server.KafkaBroker;
 
+import org.apache.kafka.clients.PartitionDeletionTestUtils;
 import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.admin.DeletePartitionsOptions;
 import org.apache.kafka.clients.admin.NewPartitions;
 import org.apache.kafka.clients.admin.NewTopic;
+import org.apache.kafka.clients.admin.PartitionsToDelete;
 import org.apache.kafka.clients.admin.RecordsToDelete;
 import org.apache.kafka.clients.admin.ShareGroupDescription;
 import org.apache.kafka.clients.admin.SharePartitionOffsetInfo;
@@ -40,6 +42,7 @@ import org.apache.kafka.common.errors.GroupMaxSizeReachedException;
 import org.apache.kafka.common.errors.InterruptException;
 import org.apache.kafka.common.errors.InvalidTopicException;
 import org.apache.kafka.common.errors.NetworkException;
+import org.apache.kafka.common.errors.NotLeaderOrFollowerException;
 import org.apache.kafka.common.errors.RecordDeserializationException;
 import org.apache.kafka.common.errors.SerializationException;
 import org.apache.kafka.common.errors.UnknownTopicIdException;
@@ -47,6 +50,7 @@ import org.apache.kafka.common.errors.WakeupException;
 import org.apache.kafka.common.header.Header;
 import org.apache.kafka.common.header.Headers;
 import org.apache.kafka.common.internals.Topic;
+import org.apache.kafka.common.protocol.Errors;
 import org.apache.kafka.common.record.TimestampType;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
 import org.apache.kafka.common.serialization.Deserializer;
@@ -2265,7 +2269,7 @@ public class ShareConsumerTest extends ShareConsumerTestBase {
         }
     }
 
-    @ClusterTest(metadataVersion = MetadataVersion.IBP_4_4_IV2)
+    @ClusterTest(metadataVersion = MetadataVersion.IBP_4_5_IV2)
     public void testShareConsumerCanFetchFromDrainingPartition() throws Exception {
         String topicName = "share-draining-fetch-test";
         createTopic(topicName, 4, 1);
@@ -2298,9 +2302,14 @@ public class ShareConsumerTest extends ShareConsumerTestBase {
                 "Expected at least 20 records before draining, got " + initialRecords.get());
         }
 
-        // Now delete partitions to reduce from 4 to 2 (partitions 2,3 become draining)
+        // Now delete partitions to reduce from 4 to 2. Partitions 2 and 3 start to drain; with the default
+        // configuration they stay in their write grace period for the rest of the test.
         try (Admin admin = createAdminClient()) {
-            admin.deletePartitions(Map.of(topicName, 2), new DeletePartitionsOptions()).all().get();
+            admin.deletePartitions(Map.of(topicName, PartitionsToDelete.decreaseTo(2)), new DeletePartitionsOptions()).all().get();
+            waitForCondition(() -> {
+                var partitions = admin.describeTopics(List.of(topicName)).allTopicNames().get().get(topicName).partitions();
+                return partitions.size() == 4 && partitions.get(2).isDraining() && partitions.get(3).isDraining();
+            }, DEFAULT_MAX_WAIT_MS, "The tail must be draining");
         }
 
         // Produce more records to non-draining partitions only
@@ -2313,29 +2322,34 @@ public class ShareConsumerTest extends ShareConsumerTestBase {
             }
         }
 
-        // A new share consumer group should still receive records from non-draining partitions
+        // A new share group is delivered the records of the draining partitions as well as the others:
+        // five in each of the four partitions, and the ten that were added to partitions 0 and 1.
         String groupId2 = "share-draining-group2";
         alterShareAutoOffsetReset(groupId2, "earliest");
         try (ShareConsumer<byte[], byte[]> shareConsumer = createShareConsumer(groupId2)) {
             shareConsumer.subscribe(Set.of(topicName));
 
-            AtomicInteger recordCount = new AtomicInteger(0);
+            Map<Integer, Integer> recordsPerPartition = new HashMap<>();
             waitForCondition(() -> {
                 ConsumerRecords<byte[], byte[]> records = shareConsumer.poll(Duration.ofMillis(2000));
-                recordCount.addAndGet(records.count());
-                return recordCount.get() >= 10;
-            }, DEFAULT_MAX_WAIT_MS, "Share consumer should receive records from non-draining partitions");
+                records.forEach(record -> recordsPerPartition.merge(record.partition(), 1, Integer::sum));
+                return recordsPerPartition.values().stream().mapToInt(Integer::intValue).sum() >= 30;
+            }, DEFAULT_MAX_WAIT_MS, () -> "Share consumer should receive the records of every partition, got " + recordsPerPartition);
 
-            // Should get at least the 10 new records from partitions 0 and 1
-            assertTrue(recordCount.get() >= 10,
-                "Expected at least 10 records from non-draining partitions, got " + recordCount.get());
+            assertEquals(Map.of(0, 10, 1, 10, 2, 5, 3, 5), recordsPerPartition);
         }
     }
 
-    @ClusterTest(metadataVersion = MetadataVersion.IBP_4_4_IV2)
+    @ClusterTest(metadataVersion = MetadataVersion.IBP_4_5_IV2)
     public void testShareConsumerProduceToDrainingPartitionFails() throws Exception {
         String topicName = "share-draining-produce-test";
-        createTopic(topicName, 4, 1);
+        // Without a write grace period, the request that starts the drain also fences the writes of the tail.
+        try (Admin admin = createAdminClient()) {
+            admin.createTopics(List.of(new NewTopic(topicName, 4, (short) 1).configs(Map.of(
+                TopicConfig.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG, "0",
+                TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_CONFIG, "3600000")))).all().get(20, TimeUnit.SECONDS);
+            cluster.waitTopicCreation(topicName, 4);
+        }
 
         // Produce initial records
         try (Producer<byte[], byte[]> producer = createProducer()) {
@@ -2347,25 +2361,30 @@ public class ShareConsumerTest extends ShareConsumerTestBase {
 
         // Delete partitions to reduce from 4 to 2 (partitions 2,3 become draining)
         try (Admin admin = createAdminClient()) {
-            admin.deletePartitions(Map.of(topicName, 2), new DeletePartitionsOptions()).all().get();
+            admin.deletePartitions(Map.of(topicName, PartitionsToDelete.decreaseTo(2)), new DeletePartitionsOptions()).all().get();
+            // The leader rejects a write to the tail with the error that makes a producer refresh its metadata.
+            PartitionDeletionTestUtils.waitForProduceError(cluster, admin, topicName, 2, Errors.NOT_LEADER_OR_FOLLOWER);
+            PartitionDeletionTestUtils.waitForProduceError(cluster, admin, topicName, 3, Errors.NOT_LEADER_OR_FOLLOWER);
         }
 
         // Produce to draining partition should fail
         try (Producer<byte[], byte[]> producer = createProducer(Map.of(
             ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG, 5000,
             ProducerConfig.REQUEST_TIMEOUT_MS_CONFIG, 2000,
+            ProducerConfig.MAX_BLOCK_MS_CONFIG, 5000,
             ProducerConfig.RETRIES_CONFIG, 1
         ))) {
             // Produce to non-draining partition should succeed
             producer.send(new ProducerRecord<>(topicName, 0, null,
                 "key".getBytes(), "value".getBytes())).get();
 
-            // Produce to draining partition should fail
+            // A producer that knows of the drain does not list the tail, so a record addressed to it cannot be
+            // sent. One that did not know yet would have its record rejected by the leader.
             ExecutionException e = assertThrows(ExecutionException.class, () ->
                 producer.send(new ProducerRecord<>(topicName, 2, null,
                     "key".getBytes(), "value".getBytes())).get());
             assertTrue(e.getCause() instanceof NotLeaderOrFollowerException ||
-                    e.getCause() instanceof TimeoutException,
+                    e.getCause() instanceof org.apache.kafka.common.errors.TimeoutException,
                 "Expected NotLeaderOrFollowerException or TimeoutException but got " + e.getCause().getClass());
         }
 
@@ -2387,7 +2406,7 @@ public class ShareConsumerTest extends ShareConsumerTestBase {
         }
     }
 
-    @ClusterTest(metadataVersion = MetadataVersion.IBP_4_4_IV2)
+    @ClusterTest(metadataVersion = MetadataVersion.IBP_4_5_IV2)
     public void testShareConsumerDeletePartitionsSubscriptionAdjusts() throws Exception {
         String topicName = "share-draining-sub-test";
         createTopic(topicName, 4, 1);
@@ -2417,7 +2436,7 @@ public class ShareConsumerTest extends ShareConsumerTestBase {
 
             // Now delete partitions (reduce 4 -> 2)
             try (Admin admin = createAdminClient()) {
-                admin.deletePartitions(Map.of(topicName, 2), new DeletePartitionsOptions()).all().get();
+                admin.deletePartitions(Map.of(topicName, PartitionsToDelete.decreaseTo(2)), new DeletePartitionsOptions()).all().get();
             }
 
             // Produce more records to non-draining partitions
@@ -2441,7 +2460,9 @@ public class ShareConsumerTest extends ShareConsumerTestBase {
         }
     }
 
-    @ClusterTest(metadataVersion = MetadataVersion.IBP_4_4_IV2)
+    @ClusterTest(metadataVersion = MetadataVersion.IBP_4_5_IV2, serverProperties = {
+        @ClusterConfigProperty(key = "partition.drain.check.interval.ms", value = "200")
+    })
     @Timeout(180)
     public void testShareConsumerReconcilesPhysicalPartitionRemovalWithoutEpochChurn() throws Exception {
         String topic = "share-physical-removal-review";
@@ -2452,8 +2473,9 @@ public class ShareConsumerTest extends ShareConsumerTestBase {
              Producer<byte[], byte[]> producer = createProducer();
              Producer<byte[], byte[]> transactionalProducer = createProducer("share-physical-removal-review-txn");
              ShareConsumer<byte[], byte[]> consumer = createShareConsumer(groupId)) {
-            admin.createTopics(List.of(new NewTopic(topic, 4, (short) 1)
-                .configs(Map.of(TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_CONFIG, "0"))))
+            admin.createTopics(List.of(new NewTopic(topic, 4, (short) 1).configs(Map.of(
+                TopicConfig.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG, "0",
+                TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_CONFIG, "0"))))
                 .all().get(20, TimeUnit.SECONDS);
             for (int partition = 0; partition < 4; partition++) {
                 producer.send(new ProducerRecord<>(topic, partition, null, new byte[] {(byte) partition}))
@@ -2464,13 +2486,13 @@ public class ShareConsumerTest extends ShareConsumerTestBase {
             transactionalProducer.beginTransaction();
             transactionalProducer.send(new ProducerRecord<>(topic, 3, null, new byte[] {99}))
                 .get(20, TimeUnit.SECONDS);
-            admin.deletePartitions(Map.of(topic, 2)).all().get(20, TimeUnit.SECONDS);
+            admin.deletePartitions(Map.of(topic, PartitionsToDelete.decreaseTo(2))).all().get(20, TimeUnit.SECONDS);
             waitForCondition(() -> {
                 var description = admin.describeTopics(List.of(topic)).allTopicNames()
                     .get(20, TimeUnit.SECONDS).get(topic);
                 return description.partitions().size() == 4
                     && description.partitions().get(2).isDraining() && description.partitions().get(3).isDraining();
-            }, 30000, "The tail must remain readable while the transaction holds normal removal");
+            }, 30000, "The tail must remain readable while the transaction holds up the removal");
 
             consumer.subscribe(Set.of(topic));
             Set<Integer> consumedDuringDrain = new HashSet<>();

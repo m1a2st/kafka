@@ -139,6 +139,7 @@ import org.apache.kafka.clients.admin.NewPartitionReassignment;
 import org.apache.kafka.clients.admin.NewPartitions;
 import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.admin.OffsetSpec;
+import org.apache.kafka.clients.admin.PartitionsToDelete;
 import org.apache.kafka.clients.admin.RaftVoterEndpoint;
 import org.apache.kafka.clients.admin.RecordsToDelete;
 import org.apache.kafka.clients.admin.RemoveMembersFromConsumerGroupOptions;
@@ -267,8 +268,8 @@ public class TestingMetricsInterceptingAdminClient extends AdminClient {
     }
 
     @Override
-    public DeletePartitionsResult deletePartitions(final Map<String, Integer> partitionCounts, final DeletePartitionsOptions options) {
-        return adminDelegate.deletePartitions(partitionCounts, options);
+    public DeletePartitionsResult deletePartitions(final Map<String, PartitionsToDelete> partitionsToDelete, final DeletePartitionsOptions options) {
+        return adminDelegate.deletePartitions(partitionsToDelete, options);
     }
 
     @Override

@@ -19,6 +19,7 @@ package org.apache.kafka.clients.consumer;
 import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.admin.NewPartitions;
 import org.apache.kafka.clients.admin.NewTopic;
+import org.apache.kafka.clients.admin.PartitionsToDelete;
 import org.apache.kafka.clients.admin.ShareGroupDescription;
 import org.apache.kafka.clients.admin.TopicDescription;
 import org.apache.kafka.clients.producer.Producer;
@@ -58,8 +59,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Share consumers that are running when partitions are deleted: explicit and implicit acknowledgement, redelivery,
- * and records that are still held when their partition goes away, through draining, physical removal, recreation
- * of the removed IDs, and reopening of a drain.
+ * and records that are still held when their partition goes away, through draining, removal, recreation of the
+ * removed IDs, and reopening of a drain.
  */
 @Timeout(1200)
 @ClusterTestDefaults(
@@ -75,7 +76,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
         @ClusterConfigProperty(key = "share.coordinator.state.topic.replication.factor", value = "1"),
         @ClusterConfigProperty(key = "transaction.state.log.min.isr", value = "1"),
         @ClusterConfigProperty(key = "transaction.state.log.replication.factor", value = "1"),
-        @ClusterConfigProperty(key = "partition.drain.confirmation.interval.ms", value = "200")
+        @ClusterConfigProperty(key = "partition.drain.check.interval.ms", value = "200")
     }
 )
 public class ShareConsumerPartitionDeletionTest extends ShareConsumerTestBase {
@@ -177,7 +178,7 @@ public class ShareConsumerPartitionDeletionTest extends ShareConsumerTestBase {
         });
     }
 
-    @ClusterTest(metadataVersion = MetadataVersion.IBP_4_4_IV2)
+    @ClusterTest(metadataVersion = MetadataVersion.IBP_4_5_IV2)
     @Timeout(420)
     public void shareGroupsFollowDrainRemovalAndRecreation() throws Exception {
         String topic = "share-lifecycle";
@@ -195,14 +196,15 @@ public class ShareConsumerPartitionDeletionTest extends ShareConsumerTestBase {
              ShareConsumer<String, String> implicitA = shareConsumer("share-implicit", IMPLICIT);
              ShareConsumer<String, String> implicitB = shareConsumer("share-implicit", IMPLICIT);
              ShareConsumer<String, String> holder = shareConsumer("share-holder", EXPLICIT)) {
-            admin.createTopics(List.of(new NewTopic(topic, 3, (short) 1)
-                .configs(Map.of(TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_CONFIG, "0")))).all().get(20, TimeUnit.SECONDS);
+            admin.createTopics(List.of(new NewTopic(topic, 3, (short) 1).configs(Map.of(
+                TopicConfig.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG, "0",
+                TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_CONFIG, "0")))).all().get(20, TimeUnit.SECONDS);
             produce(producer, topic, "active", List.of(0, 1, 2), 3);
             // An unresolved transaction in the tail keeps the deleted partition draining while it is examined.
             blocker.initTransactions();
             blocker.beginTransaction();
             blocker.send(new ProducerRecord<>(topic, 2, "key", "draining-2-0")).get(20, TimeUnit.SECONDS);
-            admin.deletePartitions(Map.of(topic, 1)).all().get(20, TimeUnit.SECONDS);
+            admin.deletePartitions(Map.of(topic, PartitionsToDelete.decreaseTo(1))).all().get(20, TimeUnit.SECONDS);
             waitForDraining(admin, topic, 1);
             waitForDraining(admin, topic, 2);
 
@@ -258,8 +260,9 @@ public class ShareConsumerPartitionDeletionTest extends ShareConsumerTestBase {
                     member.assignment().topicPartitions().equals(Set.of(new TopicPartition(topic, 0))));
             }, 60000, "The share group must stop owning the removed partitions");
 
-            // The removed IDs come back holding more records than the old partition ever delivered. A position
-            // carried over from the old partition would skip the first of them.
+            // The removed IDs come back, empty, and are written to. Partition 2 ended at offset 5, after four
+            // records and the marker of the aborted transaction, and starts again there. The groups are
+            // delivered every new record: their state for the removed data does not apply any more.
             admin.createPartitions(Map.of(topic, NewPartitions.increaseTo(3))).all().get(20, TimeUnit.SECONDS);
             waitForCount(admin, topic, 3);
             produce(producer, topic, "recreated", List.of(1, 2), 6);
@@ -268,8 +271,9 @@ public class ShareConsumerPartitionDeletionTest extends ShareConsumerTestBase {
             acceptUntil(holder, holderDeliveries, recreatedValues, null, "recreated, for the holding consumer");
             pollUntil(List.of(implicitA, implicitB), implicitDeliveries, recreatedValues, "recreated");
             for (Deliveries deliveries : List.of(explicitDeliveries, implicitDeliveries, holderDeliveries)) {
-                assertEquals(0L, deliveries.offsets.get("recreated-2-0"));
-                assertEquals(5L, deliveries.offsets.get("recreated-2-5"));
+                assertEquals(5L, deliveries.offsets.get("recreated-2-0"));
+                assertEquals(10L, deliveries.offsets.get("recreated-2-5"));
+                assertEquals(3L, deliveries.offsets.get("recreated-1-0"));
             }
             assertEquals(12, implicitDeliveries.count("recreated-"), "Each record goes to one member of the group: " +
                 implicitDeliveries.values);
@@ -277,7 +281,7 @@ public class ShareConsumerPartitionDeletionTest extends ShareConsumerTestBase {
         }
     }
 
-    @ClusterTest(metadataVersion = MetadataVersion.IBP_4_4_IV2)
+    @ClusterTest(metadataVersion = MetadataVersion.IBP_4_5_IV2)
     @Timeout(300)
     public void shareGroupKeepsItsDeliveryStateWhenADrainIsReopened() throws Exception {
         String topic = "share-reopen";
@@ -288,8 +292,9 @@ public class ShareConsumerPartitionDeletionTest extends ShareConsumerTestBase {
         try (Admin admin = createAdminClient();
              Producer<String, String> producer = stringProducer(Map.of());
              ShareConsumer<String, String> consumer = shareConsumer(groupId, EXPLICIT)) {
-            admin.createTopics(List.of(new NewTopic(topic, 2, (short) 1)
-                .configs(Map.of(TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_CONFIG, "600000")))).all().get(20, TimeUnit.SECONDS);
+            admin.createTopics(List.of(new NewTopic(topic, 2, (short) 1).configs(Map.of(
+                TopicConfig.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG, "0",
+                TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_CONFIG, "600000")))).all().get(20, TimeUnit.SECONDS);
             produce(producer, topic, "active", List.of(1), 4);
             consumer.subscribe(Set.of(topic));
 
@@ -303,7 +308,7 @@ public class ShareConsumerPartitionDeletionTest extends ShareConsumerTestBase {
                 return deliveries.values.containsAll(values("active", List.of(1), 4));
             }, 60000, "The share group must be given the records before the deletion");
             consumer.commitSync();
-            admin.deletePartitions(Map.of(topic, 1)).all().get(20, TimeUnit.SECONDS);
+            admin.deletePartitions(Map.of(topic, PartitionsToDelete.decreaseTo(1))).all().get(20, TimeUnit.SECONDS);
             waitForDraining(admin, topic, 1);
 
             // While draining, the released record is delivered again and the accepted ones are not.
@@ -324,6 +329,56 @@ public class ShareConsumerPartitionDeletionTest extends ShareConsumerTestBase {
             assertEquals(List.of("reopened-1-0", "reopened-1-1"), deliveries.values);
             assertFalse(deliveries.values.stream().anyMatch(value -> value.startsWith("active-")));
             waitForNoShareLag(admin, groupId, tail);
+        }
+    }
+
+    @ClusterTest(metadataVersion = MetadataVersion.IBP_4_5_IV2)
+    @Timeout(300)
+    public void shareGroupThatWasAwayDuringRemovalAndRecreationIsDeliveredTheNewRecords() throws Exception {
+        String topic = "share-away";
+        String groupId = "share-away-group";
+        alterShareAutoOffsetReset(groupId, "earliest");
+        try (Admin admin = createAdminClient(); Producer<String, String> producer = stringProducer(Map.of())) {
+            admin.createTopics(List.of(new NewTopic(topic, 3, (short) 1).configs(Map.of(
+                TopicConfig.PARTITION_DRAIN_WRITE_GRACE_MS_CONFIG, "0",
+                TopicConfig.PARTITION_DRAIN_TIMEOUT_MS_CONFIG, "0")))).all().get(20, TimeUnit.SECONDS);
+            produce(producer, topic, "old", List.of(0, 1, 2), 4);
+
+            // The group reads the topic and leaves, with one record of partition 2 given back and not yet
+            // delivered again.
+            Deliveries before = new Deliveries();
+            try (ShareConsumer<String, String> consumer = shareConsumer(groupId, EXPLICIT)) {
+                consumer.subscribe(Set.of(topic));
+                TestUtils.waitForCondition(() -> {
+                    for (ConsumerRecord<String, String> record : consumer.poll(Duration.ofMillis(200))) {
+                        before.add(record);
+                        consumer.acknowledge(record, record.value().equals("old-2-1") ? AcknowledgeType.RELEASE : AcknowledgeType.ACCEPT);
+                    }
+                    return before.values.containsAll(values("old", List.of(0, 1, 2), 4));
+                }, 60000, () -> "The share group was not delivered the records before the removal: " + before.values);
+                consumer.commitSync();
+            }
+
+            // While the group is away, the tail is removed and created again, and every partition is written to.
+            admin.deletePartitions(Map.of(topic, PartitionsToDelete.decreaseTo(1))).all().get(20, TimeUnit.SECONDS);
+            waitForCount(admin, topic, 1);
+            admin.createPartitions(Map.of(topic, NewPartitions.increaseTo(3))).all().get(20, TimeUnit.SECONDS);
+            waitForCount(admin, topic, 3);
+            produce(producer, topic, "new", List.of(0, 1, 2), 3);
+
+            // The group neither saw the removal nor the recreation. Its state for the removed data does not
+            // apply to the recreated partitions: it is delivered every new record, and nothing of the old ones.
+            Deliveries after = new Deliveries();
+            try (ShareConsumer<String, String> consumer = shareConsumer(groupId, EXPLICIT)) {
+                consumer.subscribe(Set.of(topic));
+                acceptUntil(consumer, after, values("new", List.of(0, 1, 2), 3), null, "back after the recreation");
+            }
+            assertEquals(0, after.count("old-"), "Records of the removed partitions were delivered: " + after.values);
+            // Each partition goes on at the offset at which it ended.
+            for (int partition = 0; partition < 3; partition++) {
+                assertEquals(4L, after.offsets.get("new-" + partition + "-0"), "Partition " + partition);
+                waitForNoShareLag(admin, groupId, new TopicPartition(topic, partition));
+            }
         }
     }
 
