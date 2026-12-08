@@ -36,12 +36,15 @@ import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.Node;
+import org.apache.kafka.common.PartitionDrainState;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.TopicPartitionInfo;
 import org.apache.kafka.common.config.ConfigException;
 import org.apache.kafka.common.config.ConfigResource;
 import org.apache.kafka.common.config.TopicConfig;
 import org.apache.kafka.common.errors.ClusterAuthorizationException;
+import org.apache.kafka.common.errors.InvalidPartitionsException;
+import org.apache.kafka.common.errors.InvalidRequestException;
 import org.apache.kafka.common.errors.ThrottlingQuotaExceededException;
 import org.apache.kafka.common.errors.TopicExistsException;
 import org.apache.kafka.common.internals.Topic;
@@ -1339,7 +1342,7 @@ public class TopicCommandTest {
     }
 
     @ClusterTemplate("generate")
-    public void testAlterWithDeletePartitions(ClusterInstance clusterInstance) throws Exception {
+    public void testAlterWithDecreasePartitionsTo(ClusterInstance clusterInstance) throws Exception {
         String testTopicName = TestUtils.randomString(10);
         try (Admin adminClient = clusterInstance.admin();
              TopicCommand.TopicService topicService = new TopicCommand.TopicService(adminClient)) {
@@ -1348,26 +1351,192 @@ public class TopicCommandTest {
             adminClient.createTopics(List.of(new NewTopic(testTopicName, partition, replicationFactor)));
             clusterInstance.waitTopicCreation(testTopicName, partition);
 
-            topicService.alterTopic(buildTopicCommandOptionsWithBootstrap(clusterInstance, "--alter", "--topic", testTopicName, "--delete-partitions", "2"));
+            String output = ToolsTestUtils.captureStandardOut(() -> {
+                try {
+                    topicService.alterTopic(buildTopicCommandOptionsWithBootstrap(clusterInstance, "--alter", "--topic", testTopicName, "--decrease-partitions-to", "2"));
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            });
+            assertEquals("Initiated partition deletion for topic '" + testTopicName + "' to target count 2. Removal is asynchronous.",
+                output.trim());
+
+            // Brokers learn of the drain from the metadata log, shortly after the controller has accepted it.
+            waitForActivePartitionCount(adminClient, testTopicName, 2);
+
+            // The partitions are retained while they drain. With the default write grace period they still accept writes.
+            List<TopicPartitionInfo> partitions = adminClient.describeTopics(List.of(testTopicName))
+                .allTopicNames().get().get(testTopicName).partitions();
+            assertEquals(partition, partitions.size());
+            for (TopicPartitionInfo info : partitions) {
+                assertEquals(info.partition() >= 2, info.isDraining(), "partition " + info.partition());
+                if (info.isDraining()) {
+                    assertEquals(PartitionDrainState.WRITE_GRACE, info.drainState());
+                    assertTrue(info.drainWriteFenceMs().isPresent());
+                    assertTrue(info.drainDeadlineMs().getAsLong() > info.drainWriteFenceMs().getAsLong());
+                }
+            }
+
+            String description = ToolsTestUtils.captureStandardOut(() -> {
+                try {
+                    topicService.describeTopic(buildTopicCommandOptionsWithBootstrap(clusterInstance, "--describe", "--topic", testTopicName));
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            });
+            assertTrue(description.contains("PartitionCount: 4"), description);
+            assertTrue(description.contains("ActivePartitionCount: 2"), description);
+            assertTrue(description.contains("DrainingPartitionCount: 2"), description);
+            assertEquals(2, description.lines().filter(line -> line.contains("DrainState: WRITE_GRACE") &&
+                line.contains("DrainWriteFenceMs: ") && line.contains("DrainDeadlineMs: ")).count(), description);
         }
     }
 
     @ClusterTemplate("generate")
-    public void testAlterWithDeletePartitionsInvalidCount(ClusterInstance clusterInstance) throws Exception {
+    public void testAlterWithDecreasePartitionsToRepeatedAndExtended(ClusterInstance clusterInstance) throws Exception {
+        String testTopicName = TestUtils.randomString(10);
+        try (Admin adminClient = clusterInstance.admin();
+             TopicCommand.TopicService topicService = new TopicCommand.TopicService(adminClient)) {
+            adminClient.createTopics(List.of(new NewTopic(testTopicName, 6, (short) 1)));
+            clusterInstance.waitTopicCreation(testTopicName, 6);
+
+            topicService.alterTopic(buildTopicCommandOptionsWithBootstrap(clusterInstance, "--alter", "--topic", testTopicName, "--decrease-partitions-to", "4"));
+            // The target of the drain in progress: accepted without any change.
+            topicService.alterTopic(buildTopicCommandOptionsWithBootstrap(clusterInstance, "--alter", "--topic", testTopicName, "--decrease-partitions-to", "4"));
+            waitForActivePartitionCount(adminClient, testTopicName, 4);
+            // A lower target extends the drain.
+            topicService.alterTopic(buildTopicCommandOptionsWithBootstrap(clusterInstance, "--alter", "--topic", testTopicName, "--decrease-partitions-to", "3"));
+            waitForActivePartitionCount(adminClient, testTopicName, 3);
+            // A target between the active and the retained count would reopen partitions, which --partitions does.
+            ExecutionException exception = assertThrows(ExecutionException.class,
+                () -> topicService.alterTopic(buildTopicCommandOptionsWithBootstrap(clusterInstance, "--alter", "--topic", testTopicName, "--decrease-partitions-to", "5")));
+            assertInstanceOf(InvalidPartitionsException.class, exception.getCause());
+            waitForActivePartitionCount(adminClient, testTopicName, 3);
+        }
+    }
+
+    @ClusterTemplate("generate")
+    public void testAlterWithDecreasePartitionsToInvalidCount(ClusterInstance clusterInstance) throws Exception {
         String testTopicName = TestUtils.randomString(10);
         try (Admin adminClient = clusterInstance.admin();
              TopicCommand.TopicService topicService = new TopicCommand.TopicService(adminClient)) {
             adminClient.createTopics(List.of(new NewTopic(testTopicName, defaultNumPartitions, defaultReplicationFactor)));
             clusterInstance.waitTopicCreation(testTopicName, defaultNumPartitions);
 
+            // The controller rejects a target that is not below the active count.
+            for (int target : List.of(defaultNumPartitions, defaultNumPartitions + 1, 100)) {
+                ExecutionException exception = assertThrows(ExecutionException.class,
+                    () -> topicService.alterTopic(buildTopicCommandOptionsWithBootstrap(clusterInstance, "--alter", "--topic", testTopicName,
+                        "--decrease-partitions-to", Integer.toString(target))),
+                    "Expected to fail since the target " + target + " is not a decrease");
+                assertInstanceOf(InvalidPartitionsException.class, exception.getCause());
+            }
+            // The tool rejects a target that is not positive.
             assertThrows(IllegalArgumentException.class,
-                    () -> topicService.alterTopic(buildTopicCommandOptionsWithBootstrap(clusterInstance, "--alter", "--topic", testTopicName, "--delete-partitions", "100")),
-                    "Expected to fail since delete count exceeds partition count");
+                () -> topicService.alterTopic(buildTopicCommandOptionsWithBootstrap(clusterInstance, "--alter", "--topic", testTopicName,
+                    "--decrease-partitions-to", "0")));
+            waitForActivePartitionCount(adminClient, testTopicName, defaultNumPartitions);
         }
     }
 
     @ClusterTemplate("generate")
-    public void testAlterWithDeletePartitionsMutuallyExclusiveWithPartitions(ClusterInstance clusterInstance) throws Exception {
+    public void testAlterWithDecreasePartitionsToValidateOnly(ClusterInstance clusterInstance) throws Exception {
+        String testTopicName = TestUtils.randomString(10);
+        try (Admin adminClient = clusterInstance.admin();
+             TopicCommand.TopicService topicService = new TopicCommand.TopicService(adminClient)) {
+            adminClient.createTopics(List.of(new NewTopic(testTopicName, 4, (short) 1)));
+            clusterInstance.waitTopicCreation(testTopicName, 4);
+
+            String output = ToolsTestUtils.captureStandardOut(() -> {
+                try {
+                    topicService.alterTopic(buildTopicCommandOptionsWithBootstrap(clusterInstance, "--alter", "--topic", testTopicName,
+                        "--decrease-partitions-to", "2", "--validate-only"));
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            });
+
+            assertEquals("Validated partition deletion for topic '" + testTopicName + "' to target count 2. No change was made.",
+                output.trim());
+            waitForActivePartitionCount(adminClient, testTopicName, 4);
+            // Validation applies every check of a real request.
+            ExecutionException exception = assertThrows(ExecutionException.class,
+                () -> topicService.alterTopic(buildTopicCommandOptionsWithBootstrap(clusterInstance, "--alter", "--topic", testTopicName,
+                    "--decrease-partitions-to", "4", "--validate-only")));
+            assertInstanceOf(InvalidPartitionsException.class, exception.getCause());
+        }
+    }
+
+    @ClusterTemplate("generate")
+    public void testAlterWithDecreasePartitionsToOfCompactedTopic(ClusterInstance clusterInstance) throws Exception {
+        String testTopicName = TestUtils.randomString(10);
+        try (Admin adminClient = clusterInstance.admin();
+             TopicCommand.TopicService topicService = new TopicCommand.TopicService(adminClient)) {
+            adminClient.createTopics(List.of(new NewTopic(testTopicName, 4, (short) 1)
+                .configs(Map.of(TopicConfig.CLEANUP_POLICY_CONFIG, TopicConfig.CLEANUP_POLICY_COMPACT))));
+            clusterInstance.waitTopicCreation(testTopicName, 4);
+
+            ExecutionException exception = assertThrows(ExecutionException.class,
+                () -> topicService.alterTopic(buildTopicCommandOptionsWithBootstrap(clusterInstance, "--alter", "--topic", testTopicName,
+                    "--decrease-partitions-to", "2")));
+            assertInstanceOf(InvalidRequestException.class, exception.getCause());
+            assertTrue(exception.getCause().getMessage().contains("cleanup.policy=compact"), exception.getCause().getMessage());
+            assertTrue(exception.getCause().getMessage().endsWith("Use --allow-compacted to delete them anyway."),
+                exception.getCause().getMessage());
+            waitForActivePartitionCount(adminClient, testTopicName, 4);
+
+            topicService.alterTopic(buildTopicCommandOptionsWithBootstrap(clusterInstance, "--alter", "--topic", testTopicName,
+                "--decrease-partitions-to", "2", "--allow-compacted"));
+            waitForActivePartitionCount(adminClient, testTopicName, 2);
+        }
+    }
+
+    @ClusterTemplate("generate")
+    public void testAlterPartitionsReopensDrainingPartitions(ClusterInstance clusterInstance) throws Exception {
+        String testTopicName = TestUtils.randomString(10);
+        try (Admin adminClient = clusterInstance.admin();
+             TopicCommand.TopicService topicService = new TopicCommand.TopicService(adminClient)) {
+            adminClient.createTopics(List.of(new NewTopic(testTopicName, 5, (short) 1)));
+            clusterInstance.waitTopicCreation(testTopicName, 5);
+            topicService.alterTopic(buildTopicCommandOptionsWithBootstrap(clusterInstance, "--alter", "--topic", testTopicName, "--decrease-partitions-to", "2"));
+            waitForActivePartitionCount(adminClient, testTopicName, 2);
+
+            // --partitions never reduces a topic, and an equal target changes nothing.
+            ExecutionException reduction = assertThrows(ExecutionException.class,
+                () -> topicService.alterTopic(buildTopicCommandOptionsWithBootstrap(clusterInstance, "--alter", "--topic", testTopicName, "--partitions", "1")));
+            assertInstanceOf(InvalidPartitionsException.class, reduction.getCause());
+            assertTrue(reduction.getCause().getMessage().contains("Use --decrease-partitions-to to delete partitions."),
+                reduction.getCause().getMessage());
+            topicService.alterTopic(buildTopicCommandOptionsWithBootstrap(clusterInstance, "--alter", "--topic", testTopicName, "--partitions", "2"));
+            waitForActivePartitionCount(adminClient, testTopicName, 2);
+
+            String reopened = ToolsTestUtils.captureStandardOut(() -> {
+                try {
+                    topicService.alterTopic(buildTopicCommandOptionsWithBootstrap(clusterInstance, "--alter", "--topic", testTopicName, "--partitions", "4"));
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            });
+            assertEquals("Reopened partitions 2-3 of topic '" + testTopicName + "'. Their data is retained.", reopened.trim());
+            waitForActivePartitionCount(adminClient, testTopicName, 4);
+
+            String grown = ToolsTestUtils.captureStandardOut(() -> {
+                try {
+                    topicService.alterTopic(buildTopicCommandOptionsWithBootstrap(clusterInstance, "--alter", "--topic", testTopicName, "--partitions", "7"));
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            });
+            assertEquals(List.of(
+                "Reopened partition 4 of topic '" + testTopicName + "'. Its data is retained.",
+                "Created partitions 5-6 of topic '" + testTopicName + "'. They are empty."), grown.lines().toList());
+            clusterInstance.waitTopicCreation(testTopicName, 7);
+            waitForActivePartitionCount(adminClient, testTopicName, 7);
+        }
+    }
+
+    @ClusterTemplate("generate")
+    public void testAlterWithDecreasePartitionsToMutuallyExclusiveWithPartitions(ClusterInstance clusterInstance) throws Exception {
         Exit.setExitProcedure((exitCode, message) -> {
             assertEquals(1, exitCode);
             throw new RuntimeException();
@@ -1375,11 +1544,26 @@ public class TopicCommandTest {
         try {
             assertThrows(RuntimeException.class,
                     () -> buildTopicCommandOptionsWithBootstrap(clusterInstance, "--alter", "--topic", "test",
-                            "--partitions", "5", "--delete-partitions", "2"),
-                    "Expected to fail because --partitions and --delete-partitions are mutually exclusive");
+                            "--partitions", "5", "--decrease-partitions-to", "2"),
+                    "Expected to fail because --partitions and --decrease-partitions-to are mutually exclusive");
         } finally {
             Exit.resetExitProcedure();
         }
+    }
+
+    private static int activePartitionCount(Admin adminClient, String topic) throws Exception {
+        return (int) adminClient.describeTopics(List.of(topic)).allTopicNames().get().get(topic).partitions().stream()
+            .filter(partition -> !partition.isDraining())
+            .count();
+    }
+
+    /**
+     * The controller answers once it has committed a change; the broker that serves a describe request applies the
+     * change a moment later.
+     */
+    private static void waitForActivePartitionCount(Admin adminClient, String topic, int expected) throws Exception {
+        TestUtils.waitForCondition(() -> activePartitionCount(adminClient, topic) == expected,
+            () -> "Topic " + topic + " did not reach " + expected + " active partitions");
     }
 
     private void checkReplicaDistribution(Map<Integer, List<Integer>> assignment,

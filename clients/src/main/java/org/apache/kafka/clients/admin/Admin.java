@@ -691,27 +691,33 @@ public interface Admin extends AutoCloseable {
      * This is a convenience method for {@link #deletePartitions(Map, DeletePartitionsOptions)} with default options.
      * See the overload for more details.
      *
-     * @param partitionCounts A map from topic names to the new (reduced) partition count.
+     * @param partitionsToDelete The topics from which partitions should be deleted, and the number of active
+     *                           partitions that each of them keeps.
      * @return The DeletePartitionsResult.
      */
-    default DeletePartitionsResult deletePartitions(Map<String, Integer> partitionCounts) {
-        return deletePartitions(partitionCounts, new DeletePartitionsOptions());
+    default DeletePartitionsResult deletePartitions(Map<String, PartitionsToDelete> partitionsToDelete) {
+        return deletePartitions(partitionsToDelete, new DeletePartitionsOptions());
     }
 
     /**
-     * Reduce the number of partitions for the topics given as the keys of {@code partitionCounts}
-     * to the corresponding values. Partitions are removed from the tail (highest partition IDs first).
+     * Decrease the number of partitions of the topics given as the keys of {@code partitionsToDelete}
+     * according to the corresponding values. Partitions are removed from the tail (highest partition IDs first).
      * <p>
-     * Deleted partitions go through a DRAINING phase where produces are rejected but consumers
-     * can still read existing data. The drain timeout is the earliest removal time. Removal waits
-     * for pending transactions and their completion markers unless {@link DeletePartitionsOptions#force(boolean) force}
-     * is explicitly enabled. Transaction markers retain their normal acknowledgement and minimum ISR requirements.
+     * The deleted partitions are drained before they are removed. They first keep accepting writes for the write
+     * grace period ({@code partition.drain.write.grace.ms}), in which metadata already reports them as draining so
+     * that producers stop selecting them. Their writes are then fenced, and consumers can keep reading for the
+     * drain interval ({@code partition.drain.timeout.ms}). After that the partitions are removed, once the leader
+     * of each has confirmed that no transaction is pending. Both intervals are topic configurations and are read
+     * when the request is accepted.
      * <p>
      * The returned futures confirm that the deletion request was accepted or validated, rather than
      * that the partitions have been physically removed. Use {@link #describeTopics(Collection)} and
-     * {@link org.apache.kafka.common.TopicPartitionInfo#isDraining()} to observe the retained partitions.
+     * {@link org.apache.kafka.common.TopicPartitionInfo#drainState()} to observe the retained partitions.
      * Draining partitions can be reopened with {@link #createPartitions(Map, CreatePartitionsOptions)}
      * before they are removed.
+     * <p>
+     * A topic that is already draining can be decreased further. A request that names the count that a topic
+     * is already draining to succeeds without any effect, so a request can be repeated safely.
      * <p>
      * Quota violations are retried by default until the operation deadline. Disable this with
      * {@link DeletePartitionsOptions#retryOnQuotaViolation(boolean)} to receive the quota failure immediately.
@@ -722,24 +728,30 @@ public interface Admin extends AutoCloseable {
      * {@link DeletePartitionsResult#values() values()} method of the returned {@link DeletePartitionsResult}
      * <ul>
      * <li>{@link org.apache.kafka.common.errors.AuthorizationException}
-     * if the authenticated user is not authorized to alter the topic</li>
+     * if the authenticated user is not authorized to delete the topic</li>
+     * <li>{@link org.apache.kafka.common.errors.TopicDeletionDisabledException}
+     * if topic deletion is disabled on the cluster.</li>
      * <li>{@link org.apache.kafka.common.errors.TimeoutException}
      * if the request was not completed in within the given {@link DeletePartitionsOptions#timeoutMs()}.</li>
-     * <li>{@link org.apache.kafka.common.errors.InvalidDeletePartitionCountException}
-     * if the requested partition count is greater than or equal to the current partition count.</li>
+     * <li>{@link org.apache.kafka.common.errors.InvalidPartitionsException}
+     * if the requested count is not positive, is not below the current partition count, or would reopen
+     * partitions that are draining.</li>
      * <li>{@link org.apache.kafka.common.errors.InvalidTopicException}
-     * if a topic name cannot be represented in a request.</li>
+     * if a topic name cannot be represented in a request, or the topic is an internal topic whose partition
+     * count cannot be decreased.</li>
+     * <li>{@link org.apache.kafka.common.errors.InvalidRequestException}
+     * if the cleanup policy of the topic contains {@code compact} and
+     * {@link PartitionsToDelete#allowCompacted(boolean)} is not set.</li>
      * <li>{@link org.apache.kafka.common.errors.ThrottlingQuotaExceededException}
      * if a quota violation is not retried or the operation deadline is reached while retrying it.</li>
-     * <li>{@link org.apache.kafka.common.errors.PartitionOperationInProgressException}
-     * if a partition deletion is already in progress for the topic and force is not enabled.</li>
      * </ul>
      *
-     * @param partitionCounts A map from topic names to the new (reduced) partition count.
-     * @param options         The options to use when deleting the partitions.
+     * @param partitionsToDelete The topics from which partitions should be deleted, and the number of active
+     *                           partitions that each of them keeps.
+     * @param options            The options to use when deleting the partitions.
      * @return The DeletePartitionsResult.
      */
-    DeletePartitionsResult deletePartitions(Map<String, Integer> partitionCounts,
+    DeletePartitionsResult deletePartitions(Map<String, PartitionsToDelete> partitionsToDelete,
                                             DeletePartitionsOptions options);
 
     /**

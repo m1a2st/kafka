@@ -630,7 +630,7 @@ public class MockAdminClient extends AdminClient {
     }
 
     @Override
-    public synchronized DeletePartitionsResult deletePartitions(Map<String, Integer> partitionCounts, DeletePartitionsOptions options) {
+    public synchronized DeletePartitionsResult deletePartitions(Map<String, PartitionsToDelete> partitionsToDelete, DeletePartitionsOptions options) {
         throw new UnsupportedOperationException("Not implemented yet");
     }
 

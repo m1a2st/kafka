@@ -52,14 +52,17 @@ class AdminRetriesDeletionReviewTest {
         List.of(FIRST_CONTROLLER, SECOND_CONTROLLER), List.of(), Set.of(), Set.of(), FIRST_CONTROLLER);
 
     @Test
-    void testDisconnectDoesNotChangeCapturedQuotaAndForceOptions() throws Exception {
+    void testDisconnectDoesNotChangeCapturedQuotaAndRequestOptions() throws Exception {
         try (AdminClientUnitTestEnv env = new AdminClientUnitTestEnv(CLUSTER)) {
             List<DeletePartitionsRequestData> requests = new ArrayList<>();
-            DeletePartitionsOptions options = new DeletePartitionsOptions().force(true).validateOnly(true)
+            DeletePartitionsOptions options = new DeletePartitionsOptions().validateOnly(true)
                 .retryOnQuotaViolation(false).timeoutMs(5000);
+            PartitionsToDelete target = PartitionsToDelete.decreaseTo(2).allowCompacted(true);
             env.kafkaClient().prepareResponse(request -> {
                 requests.add(((DeletePartitionsRequest) request).data().duplicate());
-                options.force(false).validateOnly(false).retryOnQuotaViolation(true);
+                // Changing the caller's objects after the call must not change the retried request.
+                options.validateOnly(false).retryOnQuotaViolation(true);
+                target.allowCompacted(false);
                 return true;
             }, response(0, result("orders", Errors.NONE)), true);
             env.kafkaClient().prepareResponse(request -> {
@@ -67,7 +70,7 @@ class AdminRetriesDeletionReviewTest {
                 return true;
             }, response(17, result("orders", Errors.THROTTLING_QUOTA_EXCEEDED)));
 
-            DeletePartitionsResult deletion = env.adminClient().deletePartitions(Map.of("orders", 2), options);
+            DeletePartitionsResult deletion = env.adminClient().deletePartitions(Map.of("orders", target), options);
 
             ThrottlingQuotaExceededException failure = TestUtils.assertFutureThrows(
                 ThrottlingQuotaExceededException.class, deletion.values().get("orders"));
@@ -75,12 +78,13 @@ class AdminRetriesDeletionReviewTest {
             assertEquals(2, requests.size());
             for (DeletePartitionsRequestData request : requests) {
                 assertTrue(request.validateOnly());
-                assertTrue(request.topics().find("orders").force());
+                assertTrue(request.topics().find("orders").allowCompacted());
                 assertEquals(2, request.topics().find("orders").count());
             }
 
             env.kafkaClient().prepareResponse(response(0, result("next", Errors.NONE)));
-            assertNull(env.adminClient().deletePartitions(Map.of("next", 1)).all().get(5, TimeUnit.SECONDS));
+            assertNull(env.adminClient().deletePartitions(Map.of("next", PartitionsToDelete.decreaseTo(1)))
+                .all().get(5, TimeUnit.SECONDS));
         }
     }
 
@@ -103,8 +107,10 @@ class AdminRetriesDeletionReviewTest {
             }, response(0, result("throttled", Errors.NONE)));
 
             DeletePartitionsResult deletion = env.adminClient().deletePartitions(
-                Map.of("accepted", 2, "throttled", 3, "denied", 4),
-                new DeletePartitionsOptions().force(true).validateOnly(true).timeoutMs(5000));
+                Map.of("accepted", PartitionsToDelete.decreaseTo(2),
+                    "throttled", PartitionsToDelete.decreaseTo(3).allowCompacted(true),
+                    "denied", PartitionsToDelete.decreaseTo(4)),
+                new DeletePartitionsOptions().validateOnly(true).timeoutMs(5000));
 
             assertNull(deletion.values().get("accepted").get(5, TimeUnit.SECONDS));
             assertNull(deletion.values().get("throttled").get(5, TimeUnit.SECONDS));
@@ -114,7 +120,7 @@ class AdminRetriesDeletionReviewTest {
             for (DeletePartitionsRequestData request : requests.subList(1, 3)) {
                 assertEquals(Set.of("throttled"), requestedTopics(request));
                 assertEquals(3, request.topics().find("throttled").count());
-                assertTrue(request.topics().find("throttled").force());
+                assertTrue(request.topics().find("throttled").allowCompacted());
                 assertTrue(request.validateOnly());
             }
         }
@@ -135,8 +141,9 @@ class AdminRetriesDeletionReviewTest {
                 return true;
             }, response(0, result("orders", Errors.NONE)), SECOND_CONTROLLER);
 
-            assertNull(env.adminClient().deletePartitions(Map.of("orders", 3),
-                new DeletePartitionsOptions().force(true).validateOnly(true).timeoutMs(5000))
+            assertNull(env.adminClient().deletePartitions(
+                Map.of("orders", PartitionsToDelete.decreaseTo(3).allowCompacted(true)),
+                new DeletePartitionsOptions().validateOnly(true).timeoutMs(5000))
                 .all().get(5, TimeUnit.SECONDS));
 
             assertEquals(2, requests.size());
@@ -144,7 +151,7 @@ class AdminRetriesDeletionReviewTest {
                 assertEquals(Set.of("orders"), requestedTopics(request));
                 assertEquals(3, request.topics().find("orders").count());
                 assertTrue(request.validateOnly());
-                assertTrue(request.topics().find("orders").force());
+                assertTrue(request.topics().find("orders").allowCompacted());
             }
         }
     }
@@ -153,10 +160,10 @@ class AdminRetriesDeletionReviewTest {
     void testUnsupportedVersionAndInvalidNamesDoNotPoisonLaterRequests() throws Exception {
         try (AdminClientUnitTestEnv env = new AdminClientUnitTestEnv(CLUSTER)) {
             env.kafkaClient().prepareUnsupportedVersionResponse(request -> request instanceof DeletePartitionsRequest);
-            Map<String, Integer> targets = new HashMap<>();
-            targets.put(null, 1);
-            targets.put("", 1);
-            targets.put("orders", 2);
+            Map<String, PartitionsToDelete> targets = new HashMap<>();
+            targets.put(null, PartitionsToDelete.decreaseTo(1));
+            targets.put("", PartitionsToDelete.decreaseTo(1));
+            targets.put("orders", PartitionsToDelete.decreaseTo(2));
 
             DeletePartitionsResult deletion = env.adminClient().deletePartitions(targets,
                 new DeletePartitionsOptions().timeoutMs(5000));
@@ -165,7 +172,8 @@ class AdminRetriesDeletionReviewTest {
             TestUtils.assertFutureThrows(InvalidTopicException.class, deletion.values().get(""));
             TestUtils.assertFutureThrows(UnsupportedVersionException.class, deletion.values().get("orders"));
             env.kafkaClient().prepareResponse(response(0, result("next", Errors.NONE)));
-            assertNull(env.adminClient().deletePartitions(Map.of("next", 1)).all().get(5, TimeUnit.SECONDS));
+            assertNull(env.adminClient().deletePartitions(Map.of("next", PartitionsToDelete.decreaseTo(1)))
+                .all().get(5, TimeUnit.SECONDS));
         }
     }
 

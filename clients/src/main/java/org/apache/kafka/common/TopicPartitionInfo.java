@@ -36,7 +36,8 @@ public class TopicPartitionInfo {
     private final List<Node> isr;
     private final List<Node> elr;
     private final List<Node> lastKnownElr;
-    private final boolean isDraining;
+    private final PartitionDrainState drainState;
+    private final long drainWriteFenceMs;
     private final long drainDeadlineMs;
 
     /**
@@ -58,11 +59,11 @@ public class TopicPartitionInfo {
         List<Node> elr,
         List<Node> lastKnownElr
     ) {
-        this(partition, leader, replicas, isr, elr, lastKnownElr, false, -1L);
+        this(partition, leader, replicas, isr, elr, lastKnownElr, PartitionDrainState.NOT_DRAINING, -1L, -1L);
     }
 
     /**
-     * Create an instance including partition draining information.
+     * Create an instance including the state of the drain that precedes the removal of a partition.
      *
      * @param partition the partition id
      * @param leader the leader of the partition or null if there is none
@@ -70,8 +71,11 @@ public class TopicPartitionInfo {
      * @param isr the in-sync replicas
      * @param elr the eligible leader replicas, or null if unavailable
      * @param lastKnownElr the last known eligible leader replicas, or null if unavailable
-     * @param isDraining whether the partition is draining before removal
-     * @param drainDeadlineMs the earliest removal time in milliseconds since the epoch, or -1 if unavailable
+     * @param drainState the step that the drain of the partition has reached
+     * @param drainWriteFenceMs the time in milliseconds since the epoch from which the partition rejects data
+     *                          writes, or a negative value if unavailable
+     * @param drainDeadlineMs the earliest removal time in milliseconds since the epoch, or a negative value if
+     *                        unavailable
      */
     public TopicPartitionInfo(
         int partition,
@@ -80,7 +84,8 @@ public class TopicPartitionInfo {
         List<Node> isr,
         List<Node> elr,
         List<Node> lastKnownElr,
-        boolean isDraining,
+        PartitionDrainState drainState,
+        long drainWriteFenceMs,
         long drainDeadlineMs
     ) {
         this.partition = partition;
@@ -89,12 +94,13 @@ public class TopicPartitionInfo {
         this.isr = Collections.unmodifiableList(isr);
         this.elr = elr == null ? null : Collections.unmodifiableList(elr);
         this.lastKnownElr = lastKnownElr == null ? null : Collections.unmodifiableList(lastKnownElr);
-        this.isDraining = isDraining;
-        this.drainDeadlineMs = drainDeadlineMs;
+        this.drainState = Objects.requireNonNull(drainState, "drainState");
+        this.drainWriteFenceMs = drainWriteFenceMs < 0 ? -1L : drainWriteFenceMs;
+        this.drainDeadlineMs = drainDeadlineMs < 0 ? -1L : drainDeadlineMs;
     }
 
     public TopicPartitionInfo(int partition, Node leader, List<Node> replicas, List<Node> isr) {
-        this(partition, leader, replicas, isr, null, null, false, -1L);
+        this(partition, leader, replicas, isr, null, null, PartitionDrainState.NOT_DRAINING, -1L, -1L);
     }
 
     /**
@@ -147,12 +153,29 @@ public class TopicPartitionInfo {
      * draining information reports false.
      */
     public boolean isDraining() {
-        return isDraining;
+        return drainState != PartitionDrainState.NOT_DRAINING;
+    }
+
+    /**
+     * Return the step that the drain of the partition has reached. This is
+     * {@link PartitionDrainState#NOT_DRAINING} for an active partition, and {@link PartitionDrainState#UNKNOWN}
+     * for a draining partition that was described through the Metadata API, including descriptions by topic ID.
+     */
+    public PartitionDrainState drainState() {
+        return drainState;
+    }
+
+    /**
+     * Return the time in milliseconds since the epoch from which the partition rejects data writes, if
+     * available. Before the controller has recorded the write fence, this is the planned time.
+     */
+    public OptionalLong drainWriteFenceMs() {
+        return drainWriteFenceMs < 0 ? OptionalLong.empty() : OptionalLong.of(drainWriteFenceMs);
     }
 
     /**
      * Return the earliest removal time in milliseconds since the epoch, if available.
-     * Removal may wait longer for replication and transaction safety. The deadline is unavailable
+     * Removal may wait longer for transaction safety. The deadline is unavailable
      * when describing topics through the Metadata API, including descriptions by topic ID.
      */
     public OptionalLong drainDeadlineMs() {
@@ -166,7 +189,8 @@ public class TopicPartitionInfo {
         return "(partition=" + partition + ", leader=" + leader + ", replicas=" +
             replicas.stream().map(Node::toString).collect(Collectors.joining(", ")) + ", isr=" + isr.stream().map(Node::toString).collect(Collectors.joining(", ")) +
             ", elr=" + elrString + ", lastKnownElr=" + lastKnownElrString +
-            (isDraining || drainDeadlineMs >= 0 ? ", isDraining=" + isDraining + ", drainDeadlineMs=" + drainDeadlineMs : "") + ")";
+            (isDraining() ? ", drainState=" + drainState + ", drainWriteFenceMs=" + drainWriteFenceMs +
+                ", drainDeadlineMs=" + drainDeadlineMs : "") + ")";
     }
 
     @Override
@@ -177,7 +201,8 @@ public class TopicPartitionInfo {
         TopicPartitionInfo that = (TopicPartitionInfo) o;
 
         return partition == that.partition &&
-            isDraining == that.isDraining &&
+            drainState == that.drainState &&
+            drainWriteFenceMs == that.drainWriteFenceMs &&
             drainDeadlineMs == that.drainDeadlineMs &&
             Objects.equals(leader, that.leader) &&
             Objects.equals(replicas, that.replicas) &&
@@ -194,7 +219,8 @@ public class TopicPartitionInfo {
         result = 31 * result + (isr != null ? isr.hashCode() : 0);
         result = 31 * result + (elr != null ? elr.hashCode() : 0);
         result = 31 * result + (lastKnownElr != null ? lastKnownElr.hashCode() : 0);
-        result = 31 * result + Boolean.hashCode(isDraining);
+        result = 31 * result + drainState.hashCode();
+        result = 31 * result + Long.hashCode(drainWriteFenceMs);
         result = 31 * result + Long.hashCode(drainDeadlineMs);
         return result;
     }

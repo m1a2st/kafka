@@ -37,9 +37,7 @@ import org.apache.kafka.common.errors.AuthenticationException;
 import org.apache.kafka.common.errors.BootstrapResolutionException;
 import org.apache.kafka.common.errors.DuplicateVoterException;
 import org.apache.kafka.common.errors.FencedInstanceIdException;
-import org.apache.kafka.common.errors.InvalidDeletePartitionCountException;
 import org.apache.kafka.common.errors.InvalidRequestException;
-import org.apache.kafka.common.errors.PartitionOperationInProgressException;
 import org.apache.kafka.common.errors.MismatchedEndpointTypeException;
 import org.apache.kafka.common.errors.SaslAuthenticationException;
 import org.apache.kafka.common.errors.TimeoutException;
@@ -53,9 +51,6 @@ import org.apache.kafka.common.message.AddRaftVoterResponseData;
 import org.apache.kafka.common.message.ApiMessageType;
 import org.apache.kafka.common.message.ApiVersionsResponseData;
 import org.apache.kafka.common.message.ApiVersionsResponseData.ApiVersion;
-import org.apache.kafka.common.message.DeletePartitionsResponseData;
-import org.apache.kafka.common.message.DeletePartitionsResponseData.DeletePartitionsTopicResult;
-import org.apache.kafka.common.message.DeletePartitionsRequestData;
 import org.apache.kafka.common.message.DescribeClusterResponseData;
 import org.apache.kafka.common.message.DescribeClusterResponseData.DescribeClusterBroker;
 import org.apache.kafka.common.message.DescribeQuorumResponseData;
@@ -76,9 +71,7 @@ import org.apache.kafka.common.requests.AddRaftVoterResponse;
 import org.apache.kafka.common.requests.ApiError;
 import org.apache.kafka.common.requests.ApiVersionsRequest;
 import org.apache.kafka.common.requests.ApiVersionsResponse;
-import org.apache.kafka.common.requests.DeletePartitionsResponse;
 import org.apache.kafka.common.requests.CreateTopicsRequest;
-import org.apache.kafka.common.requests.DeletePartitionsRequest;
 import org.apache.kafka.common.requests.DescribeClusterRequest;
 import org.apache.kafka.common.requests.DescribeClusterResponse;
 import org.apache.kafka.common.requests.DescribeQuorumRequest;
@@ -1903,240 +1896,5 @@ public class KafkaAdminClientTest extends KafkaAdminClientTestBase {
         Map<String, Object> configs = new HashMap<>();
         configs.put(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG, "localhost:9999");
         ClientInstanceIdCapture.assertGenerated(() -> Admin.create(configs));
-    }
-
-    @Test
-    public void testDeletePartitions() throws Exception {
-        try (AdminClientUnitTestEnv env = mockClientEnv()) {
-            env.kafkaClient().setNodeApiVersions(NodeApiVersions.create());
-
-            env.kafkaClient().prepareResponse(
-                prepareDeletePartitionsResponse(0,
-                    deletePartitionsTopicResult("my_topic", Errors.NONE),
-                    deletePartitionsTopicResult("other_topic", Errors.INVALID_DELETE_PARTITION_COUNT,
-                        "count must be less than current")));
-
-            Map<String, Integer> counts = new HashMap<>();
-            counts.put("my_topic", 2);
-            counts.put("other_topic", 5);
-
-            DeletePartitionsResult results = env.adminClient().deletePartitions(counts);
-            Map<String, KafkaFuture<Void>> values = results.values();
-
-            KafkaFuture<Void> myTopicResult = values.get("my_topic");
-            myTopicResult.get();
-
-            KafkaFuture<Void> otherTopicResult = values.get("other_topic");
-            assertEquals("count must be less than current",
-                assertInstanceOf(InvalidDeletePartitionCountException.class,
-                    assertThrows(ExecutionException.class, otherTopicResult::get).getCause()).getMessage());
-        }
-    }
-
-    @ParameterizedTest
-    @CsvSource({"false,false", "false,true", "true,false", "true,true"})
-    public void testDeletePartitionsForwardsForceAndValidateOnly(final boolean force, final boolean validateOnly) throws Exception {
-        try (AdminClientUnitTestEnv env = mockClientEnv()) {
-            env.kafkaClient().setNodeApiVersions(NodeApiVersions.create());
-            AtomicReference<DeletePartitionsRequestData> requestData = new AtomicReference<>();
-            env.kafkaClient().prepareResponse(request -> {
-                requestData.set(((DeletePartitionsRequest) request).data());
-                return true;
-            }, prepareDeletePartitionsResponse(0,
-                deletePartitionsTopicResult("my_topic", Errors.NONE),
-                deletePartitionsTopicResult("other_topic", Errors.NONE)));
-            DeletePartitionsOptions options = new DeletePartitionsOptions().validateOnly(validateOnly);
-            if (force) {
-                options.force(true);
-            }
-            assertEquals(force, options.force());
-
-            env.adminClient().deletePartitions(Map.of("my_topic", 2, "other_topic", 3), options).all().get();
-
-            assertEquals(validateOnly, requestData.get().validateOnly());
-            assertEquals(2, requestData.get().topics().size());
-            assertEquals(2, requestData.get().topics().find("my_topic").count());
-            assertEquals(3, requestData.get().topics().find("other_topic").count());
-            requestData.get().topics().forEach(topic -> assertEquals(force, topic.force()));
-        }
-    }
-
-    @Test
-    public void testDeletePartitionsAlreadyDraining() throws Exception {
-        try (AdminClientUnitTestEnv env = mockClientEnv()) {
-            env.kafkaClient().setNodeApiVersions(NodeApiVersions.create());
-
-            env.kafkaClient().prepareResponse(
-                prepareDeletePartitionsResponse(0,
-                    deletePartitionsTopicResult("my_topic", Errors.PARTITION_OPERATION_IN_PROGRESS,
-                        "partition is already being drained")));
-
-            Map<String, Integer> counts = new HashMap<>();
-            counts.put("my_topic", 2);
-
-            DeletePartitionsResult results = env.adminClient().deletePartitions(counts);
-            KafkaFuture<Void> myTopicResult = results.values().get("my_topic");
-
-            assertEquals("partition is already being drained",
-                assertInstanceOf(PartitionOperationInProgressException.class,
-                    assertThrows(ExecutionException.class, myTopicResult::get).getCause()).getMessage());
-        }
-    }
-
-    @Test
-    public void testDeletePartitionsRejectsInvalidNamesWithoutFailingValidTopics() throws Exception {
-        try (AdminClientUnitTestEnv env = mockClientEnv()) {
-            env.kafkaClient().setNodeApiVersions(NodeApiVersions.create());
-            env.kafkaClient().prepareResponse(request -> {
-                DeletePartitionsRequestData data = ((DeletePartitionsRequest) request).data();
-                return data.topics().size() == 1 && data.topics().find("valid_topic") != null;
-            }, prepareDeletePartitionsResponse(0, deletePartitionsTopicResult("valid_topic", Errors.NONE)));
-            Map<String, Integer> counts = new HashMap<>();
-            counts.put(null, 1);
-            counts.put("", 1);
-            counts.put("valid_topic", 2);
-
-            DeletePartitionsResult result = env.adminClient().deletePartitions(counts);
-
-            assertTrue(result.values().get(null).isDone());
-            assertTrue(result.values().get("").isDone());
-            TestUtils.assertFutureThrows(InvalidTopicException.class, result.values().get(null));
-            TestUtils.assertFutureThrows(InvalidTopicException.class, result.values().get(""));
-            assertNull(result.values().get("valid_topic").get(10, TimeUnit.SECONDS));
-
-            env.kafkaClient().prepareResponse(prepareDeletePartitionsResponse(0,
-                deletePartitionsTopicResult("another_topic", Errors.NONE)));
-            assertNull(env.adminClient().deletePartitions(Map.of("another_topic", 1)).all().get(10, TimeUnit.SECONDS));
-        }
-    }
-
-    @Test
-    public void testDeletePartitionsWithOnlyInvalidNamesSendsNoRequest() {
-        try (AdminClientUnitTestEnv env = mockClientEnv()) {
-            Map<String, Integer> counts = new HashMap<>();
-            counts.put(null, 1);
-            counts.put("", 1);
-
-            DeletePartitionsResult result = env.adminClient().deletePartitions(counts);
-
-            assertTrue(result.values().get(null).isDone());
-            assertTrue(result.values().get("").isDone());
-            TestUtils.assertFutureThrows(InvalidTopicException.class, result.values().get(null));
-            TestUtils.assertFutureThrows(InvalidTopicException.class, result.values().get(""));
-            assertEquals(0, env.kafkaClient().inFlightRequestCount());
-        }
-    }
-
-    @Test
-    public void testDeletePartitionsRetriesOnlyThrottledTopicsWithOriginalOptions() throws Exception {
-        try (AdminClientUnitTestEnv env = mockClientEnv()) {
-            env.kafkaClient().setNodeApiVersions(NodeApiVersions.create());
-            DeletePartitionsOptions options = new DeletePartitionsOptions().force(true).validateOnly(true);
-            List<DeletePartitionsRequestData> requests = new ArrayList<>();
-            env.kafkaClient().prepareResponse(request -> {
-                requests.add(((DeletePartitionsRequest) request).data().duplicate());
-                options.force(false).validateOnly(false);
-                return true;
-            }, prepareDeletePartitionsResponse(1000,
-                deletePartitionsTopicResult("accepted_topic", Errors.NONE),
-                deletePartitionsTopicResult("throttled_topic", Errors.THROTTLING_QUOTA_EXCEEDED),
-                deletePartitionsTopicResult("unauthorized_topic", Errors.TOPIC_AUTHORIZATION_FAILED)));
-            env.kafkaClient().prepareResponse(request -> {
-                requests.add(((DeletePartitionsRequest) request).data().duplicate());
-                return true;
-            }, prepareDeletePartitionsResponse(1000,
-                deletePartitionsTopicResult("throttled_topic", Errors.THROTTLING_QUOTA_EXCEEDED)));
-            env.kafkaClient().prepareResponse(request -> {
-                requests.add(((DeletePartitionsRequest) request).data().duplicate());
-                return true;
-            }, prepareDeletePartitionsResponse(0, deletePartitionsTopicResult("throttled_topic", Errors.NONE)));
-
-            DeletePartitionsResult result = env.adminClient().deletePartitions(
-                Map.of("accepted_topic", 2, "throttled_topic", 3, "unauthorized_topic", 4), options);
-
-            assertNull(result.values().get("accepted_topic").get(10, TimeUnit.SECONDS));
-            assertNull(result.values().get("throttled_topic").get(10, TimeUnit.SECONDS));
-            TestUtils.assertFutureThrows(TopicAuthorizationException.class, result.values().get("unauthorized_topic"));
-            assertEquals(3, requests.size());
-            assertEquals(3, requests.get(0).topics().size());
-            for (DeletePartitionsRequestData request : requests.subList(1, requests.size())) {
-                assertEquals(1, request.topics().size());
-                assertEquals(3, request.topics().find("throttled_topic").count());
-                assertTrue(request.topics().find("throttled_topic").force());
-                assertTrue(request.validateOnly());
-            }
-        }
-    }
-
-    @Test
-    public void testDeletePartitionsDoesNotRetryQuotaViolationWhenDisabled() throws Exception {
-        try (AdminClientUnitTestEnv env = mockClientEnv()) {
-            env.kafkaClient().setNodeApiVersions(NodeApiVersions.create());
-            env.kafkaClient().prepareResponse(prepareDeletePartitionsResponse(1200,
-                deletePartitionsTopicResult("accepted_topic", Errors.NONE),
-                deletePartitionsTopicResult("throttled_topic", Errors.THROTTLING_QUOTA_EXCEEDED,
-                    "partition mutation quota exceeded")));
-            DeletePartitionsOptions options = new DeletePartitionsOptions().retryOnQuotaViolation(false);
-
-            DeletePartitionsResult result = env.adminClient().deletePartitions(
-                Map.of("accepted_topic", 2, "throttled_topic", 3), options);
-
-            assertNull(result.values().get("accepted_topic").get(10, TimeUnit.SECONDS));
-            ThrottlingQuotaExceededException exception = TestUtils.assertFutureThrows(
-                ThrottlingQuotaExceededException.class, result.values().get("throttled_topic"));
-            assertEquals(1200, exception.throttleTimeMs());
-            assertEquals("partition mutation quota exceeded", exception.getMessage());
-        }
-    }
-
-    @Test
-    public void testDeletePartitionsQuotaRetryPreservesOriginalDeadline() throws Exception {
-        MockTime time = new MockTime();
-        try (AdminClientUnitTestEnv env = mockClientEnv(time,
-            AdminClientConfig.DEFAULT_API_TIMEOUT_MS_CONFIG, "60000")) {
-            env.kafkaClient().setNodeApiVersions(NodeApiVersions.create());
-            env.kafkaClient().prepareResponse(request -> {
-                time.sleep(40000);
-                return true;
-            }, prepareDeletePartitionsResponse(25000,
-                deletePartitionsTopicResult("accepted_topic", Errors.NONE),
-                deletePartitionsTopicResult("throttled_topic", Errors.THROTTLING_QUOTA_EXCEEDED,
-                    "partition mutation quota exceeded")));
-
-            DeletePartitionsResult result = env.adminClient().deletePartitions(
-                Map.of("accepted_topic", 2, "throttled_topic", 3));
-
-            assertNull(result.values().get("accepted_topic").get(10, TimeUnit.SECONDS));
-            TestUtils.waitForCondition(() -> result.values().get("throttled_topic").isDone() ||
-                    env.kafkaClient().inFlightRequestCount() == 1,
-                "The throttled partition deletion was not retried");
-            assertFalse(result.values().get("throttled_topic").isDone());
-            time.sleep(20001);
-
-            ExecutionException failure = assertThrows(ExecutionException.class,
-                () -> result.values().get("throttled_topic").get(10, TimeUnit.SECONDS));
-            ThrottlingQuotaExceededException exception = assertInstanceOf(
-                ThrottlingQuotaExceededException.class, failure.getCause());
-            assertEquals(4999, exception.throttleTimeMs());
-            assertEquals("partition mutation quota exceeded", exception.getMessage());
-        }
-    }
-
-    private static DeletePartitionsResponse prepareDeletePartitionsResponse(int throttleTimeMs, DeletePartitionsTopicResult... topics) {
-        DeletePartitionsResponseData data = new DeletePartitionsResponseData()
-            .setThrottleTimeMs(throttleTimeMs)
-            .setResults(asList(topics));
-        return new DeletePartitionsResponse(data);
-    }
-
-    private static DeletePartitionsTopicResult deletePartitionsTopicResult(String name, Errors error) {
-        return deletePartitionsTopicResult(name, error, null);
-    }
-
-    private static DeletePartitionsTopicResult deletePartitionsTopicResult(String name, Errors error, String errorMessage) {
-        return new DeletePartitionsTopicResult()
-            .setName(name)
-            .setErrorCode(error.code())
-            .setErrorMessage(errorMessage);
     }
 }

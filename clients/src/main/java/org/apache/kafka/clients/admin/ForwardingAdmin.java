@@ -131,8 +131,8 @@ public class ForwardingAdmin implements Admin {
     }
 
     @Override
-    public DeletePartitionsResult deletePartitions(Map<String, Integer> partitionCounts, DeletePartitionsOptions options) {
-        return delegate.deletePartitions(partitionCounts, options);
+    public DeletePartitionsResult deletePartitions(Map<String, PartitionsToDelete> partitionsToDelete, DeletePartitionsOptions options) {
+        return delegate.deletePartitions(partitionsToDelete, options);
     }
 
     @Override

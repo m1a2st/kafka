@@ -78,6 +78,7 @@ import org.apache.kafka.common.KafkaFuture;
 import org.apache.kafka.common.Metric;
 import org.apache.kafka.common.MetricName;
 import org.apache.kafka.common.Node;
+import org.apache.kafka.common.PartitionDrainState;
 import org.apache.kafka.common.PartitionInfo;
 import org.apache.kafka.common.TopicCollection;
 import org.apache.kafka.common.TopicCollection.TopicIdCollection;
@@ -2579,7 +2580,9 @@ public class KafkaAdminClient extends AdminClient {
             TopicPartitionInfo topicPartitionInfo = new TopicPartitionInfo(
                 partitionInfo.partition(), leader(partitionInfo), Arrays.asList(partitionInfo.replicas()),
                 Arrays.asList(partitionInfo.inSyncReplicas()), null, null,
-                drainingPartitions.contains(new TopicPartition(topicName, partitionInfo.partition())), -1L);
+                // The Metadata API only says whether a partition is draining.
+                drainingPartitions.contains(new TopicPartition(topicName, partitionInfo.partition())) ?
+                    PartitionDrainState.UNKNOWN : PartitionDrainState.NOT_DRAINING, -1L, -1L);
             partitions.add(topicPartitionInfo);
         }
         partitions.sort(Comparator.comparingInt(TopicPartitionInfo::partition));
@@ -3406,14 +3409,13 @@ public class KafkaAdminClient extends AdminClient {
     }
 
     @Override
-    public DeletePartitionsResult deletePartitions(final Map<String, Integer> partitionCounts,
+    public DeletePartitionsResult deletePartitions(final Map<String, PartitionsToDelete> partitionsToDelete,
                                                    final DeletePartitionsOptions options) {
-        final Map<String, KafkaFutureImpl<Void>> futures = new HashMap<>(partitionCounts.size());
-        final DeletePartitionsTopicCollection topics = new DeletePartitionsTopicCollection(partitionCounts.size());
-        final boolean force = options.force();
+        final Map<String, KafkaFutureImpl<Void>> futures = new HashMap<>(partitionsToDelete.size());
+        final DeletePartitionsTopicCollection topics = new DeletePartitionsTopicCollection(partitionsToDelete.size());
         final boolean validateOnly = options.validateOnly();
         final boolean retryOnQuotaViolation = options.shouldRetryOnQuotaViolation();
-        for (Map.Entry<String, Integer> entry : partitionCounts.entrySet()) {
+        for (Map.Entry<String, PartitionsToDelete> entry : partitionsToDelete.entrySet()) {
             String topicName = entry.getKey();
             KafkaFutureImpl<Void> future = new KafkaFutureImpl<>();
             futures.put(topicName, future);
@@ -3423,8 +3425,8 @@ public class KafkaAdminClient extends AdminClient {
             } else {
                 topics.add(new DeletePartitionsTopic()
                     .setName(topicName)
-                    .setCount(entry.getValue())
-                    .setForce(force));
+                    .setCount(entry.getValue().totalCount())
+                    .setAllowCompacted(entry.getValue().allowCompacted()));
             }
         }
         if (!topics.isEmpty()) {

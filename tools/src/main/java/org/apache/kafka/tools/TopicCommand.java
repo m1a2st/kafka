@@ -32,6 +32,7 @@ import org.apache.kafka.clients.admin.ListTopicsResult;
 import org.apache.kafka.clients.admin.NewPartitions;
 import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.admin.PartitionReassignment;
+import org.apache.kafka.clients.admin.PartitionsToDelete;
 import org.apache.kafka.clients.admin.TopicListing;
 import org.apache.kafka.common.KafkaFuture;
 import org.apache.kafka.common.Node;
@@ -42,6 +43,9 @@ import org.apache.kafka.common.Uuid;
 import org.apache.kafka.common.config.ConfigResource;
 import org.apache.kafka.common.config.TopicConfig;
 import org.apache.kafka.common.errors.ClusterAuthorizationException;
+import org.apache.kafka.common.errors.InvalidPartitionsException;
+import org.apache.kafka.common.errors.InvalidReplicaAssignmentException;
+import org.apache.kafka.common.errors.InvalidRequestException;
 import org.apache.kafka.common.errors.TopicExistsException;
 import org.apache.kafka.common.errors.UnsupportedVersionException;
 import org.apache.kafka.common.internals.Topic;
@@ -57,7 +61,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
-import java.util.AbstractMap;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -70,6 +74,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
@@ -319,6 +324,17 @@ public abstract class TopicCommand {
             this.reassignment = reassignment;
         }
 
+        /**
+         * A time of a drain in epoch milliseconds, followed by the same time in ISO 8601 UTC so that an operator
+         * can see at a glance whether it has passed.
+         */
+        static String formatDrainTime(OptionalLong timeMs) {
+            if (timeMs.isEmpty()) {
+                return "unknown";
+            }
+            return timeMs.getAsLong() + " (" + Instant.ofEpochMilli(timeMs.getAsLong()) + ")";
+        }
+
         // Effective min ISR, capped at the replica count like Partition#effectiveMinIsr on the broker.
         int minIsrCount() {
             int configuredMinIsr = Integer.parseInt(config.get(TopicConfig.MIN_IN_SYNC_REPLICAS_CONFIG).value());
@@ -356,9 +372,9 @@ public abstract class TopicCommand {
                 .map(node -> Integer.toString(node.id()))
                 .collect(Collectors.joining(",")));
             if (info.isDraining()) {
-                System.out.print("\tDraining: true");
-                System.out.print("\tDrainDeadlineMs: " + (info.drainDeadlineMs().isPresent() ?
-                    Long.toString(info.drainDeadlineMs().getAsLong()) : "unknown"));
+                System.out.print("\tDrainState: " + info.drainState());
+                System.out.print("\tDrainWriteFenceMs: " + formatDrainTime(info.drainWriteFenceMs()));
+                System.out.print("\tDrainDeadlineMs: " + formatDrainTime(info.drainDeadlineMs()));
             }
             if (reassignment != null) {
                 System.out.print("\tAdding Replicas: " + reassignment.addingReplicas().stream()
@@ -494,93 +510,201 @@ public abstract class TopicCommand {
             CommandTopicPartition topic = new CommandTopicPartition(opts);
             List<String> topics = getTopics(opts.topic(), opts.excludeInternalTopics());
             ensureTopicExists(topics, opts.topic(), !opts.ifExists());
-
-            if (!topics.isEmpty()) {
-                Map<String, KafkaFuture<org.apache.kafka.clients.admin.TopicDescription>> topicsInfo = adminClient.describeTopics(topics).topicNameValues();
-
-                if (opts.deletePartitions().isPresent()) {
-                    initiatePartitionDeletion(relativePartitionDeletionTargets(opts, topics, topicsInfo), opts.force());
-                } else {
-                    Map<String, NewPartitions> increases = new HashMap<>();
-                    Map<String, Integer> decreases = new HashMap<>();
-                    for (String topicName : topics) {
-                        planPartitionAlteration(topic, opts, topicsInfo.get(topicName).get(), topicsInfo, increases, decreases);
-                    }
-                    if (!increases.isEmpty()) {
-                        adminClient.createPartitions(increases, new CreatePartitionsOptions().retryOnQuotaViolation(false)).all().get();
-                    }
-                    if (!decreases.isEmpty()) {
-                        initiatePartitionDeletion(decreases, opts.force());
-                    }
-                }
+            if (topics.isEmpty()) {
+                return;
             }
-        }
-
-        private static Map<String, Integer> relativePartitionDeletionTargets(
-            TopicCommandOptions opts,
-            List<String> topics,
-            Map<String, KafkaFuture<org.apache.kafka.clients.admin.TopicDescription>> topicsInfo
-        ) throws ExecutionException, InterruptedException {
-            int deleteCount = opts.deletePartitions().get();
-            if (deleteCount <= 0) {
-                throw new IllegalArgumentException("--delete-partitions must be a positive integer");
+            if (opts.decreasePartitionsTo().isPresent()) {
+                deletePartitions(topics, opts.decreasePartitionsTo().get(), opts.allowCompacted(), opts.validateOnly());
+                return;
             }
-            Map<String, Integer> decreases = new HashMap<>();
+
+            Map<String, KafkaFuture<org.apache.kafka.clients.admin.TopicDescription>> topicsInfo = adminClient.describeTopics(topics).topicNameValues();
+            // Every matched topic is checked before the first request is sent.
+            List<PartitionIncrease> increases = new ArrayList<>();
             for (String topicName : topics) {
-                org.apache.kafka.clients.admin.TopicDescription description = topicsInfo.get(topicName).get();
-                int currentCount = activePartitionCount(description);
-                if (opts.force() && currentCount < description.partitions().size()) {
-                    throw new IllegalArgumentException("Use --partitions <target> --force to upgrade an existing drain; " +
-                        "--delete-partitions is relative to the active partition count");
+                try {
+                    planPartitionIncrease(topic, topicsInfo.get(topicName).get()).ifPresent(increases::add);
+                } catch (InvalidPartitionsException e) {
+                    // Reported like the controller's rejection of the same request.
+                    throw new ExecutionException(e);
                 }
-                int targetCount = currentCount - deleteCount;
-                if (targetCount < 1) {
-                    throw new IllegalArgumentException("Cannot delete " + deleteCount +
-                        " partitions from topic '" + topicName + "' which only has " + currentCount + " active partitions");
-                }
-                decreases.put(topicName, targetCount);
             }
-            return decreases;
+            if (increases.isEmpty()) {
+                return;
+            }
+            Map<String, NewPartitions> newPartitions = new LinkedHashMap<>();
+            increases.forEach(increase -> newPartitions.put(increase.topicName(), increase.newPartitions()));
+            Map<String, KafkaFuture<Void>> results = adminClient.createPartitions(newPartitions,
+                new CreatePartitionsOptions().retryOnQuotaViolation(false)).values();
+            List<Throwable> failures = new ArrayList<>();
+            for (PartitionIncrease increase : increases) {
+                try {
+                    results.get(increase.topicName()).get();
+                    increase.report().forEach(System.out::println);
+                } catch (ExecutionException e) {
+                    failures.add(increase.describeFailure(Objects.requireNonNullElse(e.getCause(), e)));
+                }
+            }
+            throwFailures(failures);
         }
 
-        private void planPartitionAlteration(
+        /**
+         * Delete the partitions of every matched topic that have an ID of {@code targetCount} or higher.
+         * The target is sent as it was given: it is not computed from a partition count that this tool has read,
+         * so a concurrent change of the partition count cannot make it delete other partitions than intended.
+         */
+        private void deletePartitions(List<String> topics, int targetCount, boolean allowCompacted, boolean validateOnly)
+                throws ExecutionException, InterruptedException {
+            if (targetCount <= 0) {
+                throw new IllegalArgumentException("--decrease-partitions-to must be a positive integer");
+            }
+            Map<String, PartitionsToDelete> targets = new LinkedHashMap<>();
+            topics.forEach(topicName -> targets.put(topicName, PartitionsToDelete.decreaseTo(targetCount).allowCompacted(allowCompacted)));
+            Map<String, KafkaFuture<Void>> results = adminClient.deletePartitions(targets, new DeletePartitionsOptions()
+                .validateOnly(validateOnly).retryOnQuotaViolation(false)).values();
+            List<Throwable> failures = new ArrayList<>();
+            for (String topicName : topics) {
+                try {
+                    results.get(topicName).get();
+                    if (validateOnly) {
+                        System.out.println("Validated partition deletion for topic '" + topicName +
+                            "' to target count " + targetCount + ". No change was made.");
+                    } else {
+                        System.out.println("Initiated partition deletion for topic '" + topicName +
+                            "' to target count " + targetCount + ". Removal is asynchronous.");
+                    }
+                } catch (ExecutionException e) {
+                    failures.add(withCommandLineOptionNames(Objects.requireNonNullElse(e.getCause(), e)));
+                }
+            }
+            throwFailures(failures);
+        }
+
+        /**
+         * The controller names the request field that permits deleting partitions of a compacted topic. Name the
+         * option of this tool instead.
+         */
+        private static Throwable withCommandLineOptionNames(Throwable failure) {
+            String message = failure.getMessage();
+            if (failure instanceof InvalidRequestException && message != null && message.contains("Set AllowCompacted")) {
+                return new InvalidRequestException(message.replace("Set AllowCompacted", "Use --allow-compacted"), failure);
+            }
+            return failure;
+        }
+
+        /**
+         * With a topic pattern the controller decides each topic separately, so some topics can fail while others
+         * are accepted. The accepted topics have been reported; this reports the ones that failed.
+         */
+        private static void throwFailures(List<Throwable> failures) throws ExecutionException {
+            if (failures.isEmpty()) {
+                return;
+            }
+            if (failures.size() == 1) {
+                throw new ExecutionException(failures.get(0));
+            }
+            String message = failures.stream().map(Throwable::getMessage).collect(Collectors.joining("\n\t", "\n\t", ""));
+            ExecutionException combined = new ExecutionException(new RuntimeException(failures.size() + " topics failed:" + message));
+            failures.forEach(combined::addSuppressed);
+            throw combined;
+        }
+
+        /**
+         * What an increase of the active partition count does to one topic: the draining partitions that it reopens,
+         * which keep their data, and the partitions that it creates, which are empty.
+         *
+         * @param reopenedFrom the first reopened partition ID.
+         * @param reopenedTo   the ID after the last reopened partition; equal to {@code reopenedFrom} if none is reopened.
+         * @param createdTo    the ID after the last created partition; equal to {@code reopenedTo} if none is created.
+         */
+        record PartitionIncrease(String topicName, NewPartitions newPartitions, int reopenedFrom, int reopenedTo, int createdTo) {
+            boolean reopensOnly() {
+                return createdTo == reopenedTo;
+            }
+
+            List<String> report() {
+                List<String> lines = new ArrayList<>();
+                if (reopenedTo > reopenedFrom) {
+                    boolean single = reopenedTo - reopenedFrom == 1;
+                    lines.add("Reopened " + partitionRange(reopenedFrom, reopenedTo) + " of topic '" + topicName + "'. " +
+                        (single ? "Its data is retained." : "Their data is retained."));
+                }
+                if (createdTo > reopenedTo) {
+                    boolean single = createdTo - reopenedTo == 1;
+                    lines.add("Created " + partitionRange(reopenedTo, createdTo) + " of topic '" + topicName + "'. " +
+                        (single ? "It is empty." : "They are empty."));
+                }
+                return lines;
+            }
+
+            /**
+             * A request that only reopens partitions carries an empty assignment list, so the controller rejects it
+             * if it would have to create a partition. That happens only when a partition that this tool read as
+             * draining was removed before the request arrived.
+             */
+            Throwable describeFailure(Throwable failure) {
+                if (reopensOnly() && failure instanceof InvalidReplicaAssignmentException) {
+                    return new InvalidReplicaAssignmentException("Partitions of topic '" + topicName +
+                        "' were removed while this command ran and cannot be reopened. " +
+                        "Run the command again to create them; they will be empty.", failure);
+                }
+                return failure;
+            }
+
+            private static String partitionRange(int from, int to) {
+                return to - from == 1 ? "partition " + from : "partitions " + from + "-" + (to - 1);
+            }
+        }
+
+        private Optional<PartitionIncrease> planPartitionIncrease(
             CommandTopicPartition topic,
-            TopicCommandOptions opts,
-            org.apache.kafka.clients.admin.TopicDescription description,
-            Map<String, KafkaFuture<org.apache.kafka.clients.admin.TopicDescription>> topicsInfo,
-            Map<String, NewPartitions> increases,
-            Map<String, Integer> decreases
+            org.apache.kafka.clients.admin.TopicDescription description
         ) {
-            int currentCount = activePartitionCount(description);
+            String topicName = description.name();
+            int activeCount = activePartitionCount(description);
             int retainedCount = description.partitions().size();
             int targetCount = topic.partitions.get();
-            if (opts.force() && (targetCount > currentCount ||
-                    (targetCount == currentCount && currentCount == retainedCount))) {
-                throw new IllegalArgumentException("--force requires decreasing the partition count for every matched topic " +
-                    "or upgrading an existing drain at its active target");
+            if (targetCount < activeCount) {
+                // The controller rejects such a request as well. It is rejected here so that nothing is sent for any
+                // matched topic, and so that the message can name the option that does delete partitions.
+                throw new InvalidPartitionsException("Topic '" + topicName + "' has " + activeCount +
+                    " active partitions, which is higher than the requested " + targetCount +
+                    ". --partitions cannot reduce the partition count. Use --decrease-partitions-to to delete partitions.");
             }
-            if (topic.hasReplicaAssignment() && targetCount <= currentCount) {
+            if (topic.hasReplicaAssignment() && targetCount == activeCount) {
                 throw new IllegalArgumentException("--replica-assignment requires increasing the active partition count");
             }
-            if (targetCount > currentCount) {
-                if (topic.hasReplicaAssignment() && currentCount < retainedCount) {
+            if (targetCount == activeCount) {
+                System.out.println("Topic '" + topicName + "' already has " + activeCount + " active partitions. No change was made.");
+                return Optional.empty();
+            }
+            // IDs below the retained count exist and are reopened; IDs at or above it are created.
+            int reopenedTo = Math.min(targetCount, retainedCount);
+            int createdTo = Math.max(targetCount, reopenedTo);
+            NewPartitions newPartitions;
+            if (topic.hasReplicaAssignment()) {
+                if (activeCount < retainedCount) {
                     validateRetainedReplicaAssignments(topic, description);
                 }
-                increases.put(description.name(), topicNewPartitions(topic, topicsInfo, description.name()).getValue());
-            } else if (targetCount < currentCount || (opts.force() && currentCount < retainedCount)) {
-                decreases.put(description.name(), targetCount);
+                // Only the entries for partitions that do not exist are sent. When every partition below the target
+                // exists, the list is empty and the request can only reopen partitions.
+                List<List<Integer>> newAssignment = topic.replicaAssignment.entrySet().stream()
+                    .skip(retainedCount)
+                    .map(Map.Entry::getValue)
+                    .collect(Collectors.toList());
+                newPartitions = NewPartitions.increaseTo(targetCount, newAssignment);
+            } else if (targetCount <= retainedCount) {
+                // The request can only reopen partitions: with an empty assignment list it fails, instead of creating
+                // empty partitions, if a removal was committed after this tool read the topic.
+                newPartitions = NewPartitions.increaseTo(targetCount, List.of());
+            } else {
+                newPartitions = NewPartitions.increaseTo(targetCount);
             }
+            return Optional.of(new PartitionIncrease(topicName, newPartitions, activeCount, reopenedTo, createdTo));
         }
 
         private static int activePartitionCount(org.apache.kafka.clients.admin.TopicDescription description) {
             return (int) description.partitions().stream().filter(partition -> !partition.isDraining()).count();
-        }
-
-        private void initiatePartitionDeletion(Map<String, Integer> targets, boolean force) throws ExecutionException, InterruptedException {
-            adminClient.deletePartitions(targets, new DeletePartitionsOptions()
-                .force(force).retryOnQuotaViolation(false)).all().get();
-            targets.forEach((topicName, count) -> System.out.println("Initiated partition deletion for topic '" +
-                topicName + "' to target count " + count + ". Removal is asynchronous."));
         }
 
         private static void validateRetainedReplicaAssignments(
@@ -600,25 +724,6 @@ public abstract class TopicCommand {
                     }
                 }
             }
-        }
-
-        private AbstractMap.SimpleEntry<String, NewPartitions> topicNewPartitions(
-            CommandTopicPartition topic,
-            Map<String, KafkaFuture<org.apache.kafka.clients.admin.TopicDescription>> topicsInfo,
-            String topicName) {
-            if (topic.hasReplicaAssignment()) {
-                try {
-                    int startPartitionId = topicsInfo.get(topicName).get().partitions().size();
-                    Map<Integer, List<Integer>> replicaMap = topic.replicaAssignment.entrySet().stream()
-                        .skip(startPartitionId)
-                        .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
-                    List<List<Integer>> newAssignment = new ArrayList<>(replicaMap.values());
-                    return new AbstractMap.SimpleEntry<>(topicName, NewPartitions.increaseTo(topic.partitions.get(), newAssignment));
-                } catch (InterruptedException | ExecutionException e) {
-                    throw new RuntimeException(e);
-                }
-            }
-            return new AbstractMap.SimpleEntry<>(topicName, NewPartitions.increaseTo(topic.partitions.get()));
         }
 
         Map<TopicPartition, PartitionReassignment> listAllReassignments(Set<TopicPartition> topicPartitions) {
@@ -805,9 +910,11 @@ public abstract class TopicCommand {
 
         private final ArgumentAcceptingOptionSpec<Integer> replicationFactorOpt;
 
-        private final ArgumentAcceptingOptionSpec<Integer> deletePartitionsOpt;
+        private final ArgumentAcceptingOptionSpec<Integer> decreasePartitionsToOpt;
 
-        private final OptionSpecBuilder forceOpt;
+        private final OptionSpecBuilder validateOnlyOpt;
+
+        private final OptionSpecBuilder allowCompactedOpt;
 
         private final ArgumentAcceptingOptionSpec<String> replicaAssignmentOpt;
 
@@ -876,7 +983,9 @@ public abstract class TopicCommand {
                 .describedAs("name")
                 .ofType(String.class);
             partitionsOpt = parser.accepts("partitions", "The number of partitions for the topic being created or " +
-                    "altered. If not supplied with --create, the topic uses the cluster default. (WARNING: If partitions are increased for a topic that has a key, the partition logic or ordering of the messages will be affected).")
+                    "altered. If not supplied with --create, the topic uses the cluster default. With --alter it is the target number of active partitions, " +
+                    "which can only increase: it reopens partitions that are being deleted, creates partitions, or both. Use --decrease-partitions-to to delete partitions. " +
+                    "(WARNING: If partitions are increased for a topic that has a key, the partition logic or ordering of the messages will be affected).")
                 .withRequiredArg()
                 .describedAs("# of partitions")
                 .ofType(java.lang.Integer.class);
@@ -884,14 +993,18 @@ public abstract class TopicCommand {
                 .withRequiredArg()
                 .describedAs("replication factor")
                 .ofType(java.lang.Integer.class);
-            deletePartitionsOpt = parser.accepts("delete-partitions", "The number of partitions to delete from " +
-                    "the active tail of a topic. Used with --alter. Mutually exclusive with --partitions. " +
-                    "Use an absolute --partitions target with --force when a drain is already in progress.")
+            decreasePartitionsToOpt = parser.accepts("decrease-partitions-to", "The number of active partitions that the topic keeps. " +
+                    "The partitions with an ID of this value or higher are deleted after the topic's write grace period and drain interval. " +
+                    "Used with --alter. Must be positive and below the topic's number of active partitions. " +
+                    "Mutually exclusive with --partitions and --replica-assignment.")
                 .withRequiredArg()
-                .describedAs("# of partitions to delete")
+                .describedAs("# of partitions to keep")
                 .ofType(java.lang.Integer.class);
-            forceOpt = parser.accepts("force", "Allow partition deletion after the draining deadline even when transactions " +
-                "are pending. May cause transaction data loss. Only valid with --alter when decreasing partitions.");
+            validateOnlyOpt = parser.accepts("validate-only", "Validate the deletion of partitions without starting it. " +
+                "Only valid with --alter and --decrease-partitions-to.");
+            allowCompactedOpt = parser.accepts("allow-compacted", "Allow deleting partitions of a topic whose cleanup.policy includes compact. " +
+                "Deleting them permanently removes the latest value of the keys stored in them. " +
+                "Only valid with --alter and --decrease-partitions-to.");
             replicaAssignmentOpt = parser.accepts("replica-assignment", "A list of manual partition-to-broker assignments for the topic being created or altered.")
                     .withRequiredArg()
                     .describedAs("broker_id_for_part1_replica1 : broker_id_for_part1_replica2 , " +
@@ -980,12 +1093,16 @@ public abstract class TopicCommand {
             return valueAsOption(replicationFactorOpt);
         }
 
-        Optional<Integer> deletePartitions() {
-            return valueAsOption(deletePartitionsOpt);
+        Optional<Integer> decreasePartitionsTo() {
+            return valueAsOption(decreasePartitionsToOpt);
         }
 
-        boolean force() {
-            return has(forceOpt);
+        boolean validateOnly() {
+            return has(validateOnlyOpt);
+        }
+
+        boolean allowCompacted() {
+            return has(allowCompactedOpt);
         }
 
         Optional<Map<Integer, List<Integer>>> replicaAssignment() {
@@ -1078,10 +1195,12 @@ public abstract class TopicCommand {
             // check invalid args
             CommandLineUtils.checkInvalidArgs(parser, options, configOpt, invalidOptions(List.of(alterOpt, createOpt)));
             CommandLineUtils.checkInvalidArgs(parser, options, partitionsOpt, invalidOptions(List.of(alterOpt, createOpt)));
-            CommandLineUtils.checkInvalidArgs(parser, options, deletePartitionsOpt, invalidOptions(List.of(alterOpt)));
-            CommandLineUtils.checkInvalidArgs(parser, options, deletePartitionsOpt, replicaAssignmentOpt);
-            CommandLineUtils.checkInvalidArgs(parser, options, forceOpt, invalidOptions(List.of(alterOpt)));
-            CommandLineUtils.checkInvalidArgs(parser, options, forceOpt, replicaAssignmentOpt);
+            CommandLineUtils.checkInvalidArgs(parser, options, decreasePartitionsToOpt, invalidOptions(List.of(alterOpt)));
+            CommandLineUtils.checkInvalidArgs(parser, options, decreasePartitionsToOpt, partitionsOpt, replicaAssignmentOpt);
+            CommandLineUtils.checkInvalidArgs(parser, options, validateOnlyOpt, invalidOptions(List.of(alterOpt)));
+            CommandLineUtils.checkInvalidArgs(parser, options, validateOnlyOpt, partitionsOpt, replicaAssignmentOpt);
+            CommandLineUtils.checkInvalidArgs(parser, options, allowCompactedOpt, invalidOptions(List.of(alterOpt)));
+            CommandLineUtils.checkInvalidArgs(parser, options, allowCompactedOpt, partitionsOpt, replicaAssignmentOpt);
             CommandLineUtils.checkInvalidArgs(parser, options, replicationFactorOpt, invalidOptions(List.of(createOpt)));
             CommandLineUtils.checkInvalidArgs(parser, options, replicaAssignmentOpt, invalidOptions(List.of(alterOpt, createOpt)));
             if (options.has(createOpt)) {
@@ -1105,11 +1224,14 @@ public abstract class TopicCommand {
         }
 
         private void checkAlterPartitionArgs() {
-            if (!has(partitionsOpt) && !has(deletePartitionsOpt)) {
-                CommandLineUtils.printUsageAndExit(parser, "--alter requires either --partitions or --delete-partitions");
+            if (!has(partitionsOpt) && !has(decreasePartitionsToOpt)) {
+                CommandLineUtils.printUsageAndExit(parser, "--alter requires either --partitions or --decrease-partitions-to");
             }
-            if (has(partitionsOpt) && has(deletePartitionsOpt)) {
-                CommandLineUtils.printUsageAndExit(parser, "--partitions and --delete-partitions are mutually exclusive");
+            if (has(partitionsOpt) && has(decreasePartitionsToOpt)) {
+                CommandLineUtils.printUsageAndExit(parser, "--partitions and --decrease-partitions-to are mutually exclusive");
+            }
+            if ((has(validateOnlyOpt) || has(allowCompactedOpt)) && !has(decreasePartitionsToOpt)) {
+                CommandLineUtils.printUsageAndExit(parser, "--validate-only and --allow-compacted require --decrease-partitions-to");
             }
         }
 
