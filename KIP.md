@@ -1609,7 +1609,6 @@ data.
 |:----:|------|:---------:|-------------|-----------|
 | 3 | `UNKNOWN_TOPIC_OR_PARTITION` | Yes | `DeletePartitions`, `Produce`, `Fetch`, `OffsetCommit`, `TxnOffsetCommit` | Topic does not exist, or partition removed. `OffsetCommit` and `TxnOffsetCommit` return it for a removed partition only when the offset is above the partition's final offset |
 | 6 | `NOT_LEADER_OR_FOLLOWER` | Yes | `Produce` | Produce request targets a draining partition whose writes are fenced |
-
 | 17 | `INVALID_TOPIC_EXCEPTION` | No | `DeletePartitions` | Topic is an internal topic, such as `__consumer_offsets`, `__transaction_state` or `__share_group_state`, or is `__remote_log_metadata` |
 | 29 | `TOPIC_AUTHORIZATION_FAILED` | No | `DeletePartitions` | Caller lacks DELETE permission on topic |
 | 35 | `UNSUPPORTED_VERSION` | No | `DeletePartitions` | MetadataVersion < IBP_4_5_IV2 |
