@@ -230,8 +230,15 @@ public class ClientMetricsManager implements AutoCloseable {
         if (metrics != null && metrics.limit() > 0) {
             try {
                 long exportTimeStartMs = time.hiResClockMs();
-                clientTelemetryExporterPlugin.exportMetrics(requestContext, request, clientInstanceId, clientInstance.pushIntervalMs(), clientTelemetryMaxBytes);
-                clientMetricsStats.recordPluginExport(clientInstanceId, time.hiResClockMs() - exportTimeStartMs);
+                int failedExports = clientTelemetryExporterPlugin.exportMetrics(requestContext, request, clientInstanceId, clientInstance.pushIntervalMs(), clientTelemetryMaxBytes);
+                if (failedExports > 0) {
+                    // The payload is valid but some receivers/exporters failed to export it. That is a broker side
+                    // failure, already logged by the plugin, so it is only recorded and not reported to the client:
+                    // INVALID_RECORD would tell the client to stop pushing telemetry entirely.
+                    clientMetricsStats.recordPluginErrorCount(clientInstanceId);
+                } else {
+                    clientMetricsStats.recordPluginExport(clientInstanceId, time.hiResClockMs() - exportTimeStartMs);
+                }
             } catch (TelemetryTooLargeException exception) {
                 // The decompressed payload exceeded the configured size limit. This is retryable (the client may
                 // shrink its metric set or the broker may be reconfigured), unlike a malformed payload, so it must

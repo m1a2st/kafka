@@ -22,6 +22,9 @@ import org.apache.kafka.common.requests.RequestContext;
 import org.apache.kafka.server.telemetry.ClientTelemetryExporter;
 import org.apache.kafka.server.telemetry.ClientTelemetryReceiver;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -32,6 +35,8 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 @SuppressWarnings({"deprecation", "overloads", "removal"})
 public class ClientTelemetryExporterPlugin {
+
+    private static final Logger log = LoggerFactory.getLogger(ClientTelemetryExporterPlugin.class);
 
     private final Map<String, ClientTelemetryReceiver> receivers;
     private final Map<String, ClientTelemetryExporter> exporters;
@@ -62,20 +67,34 @@ public class ClientTelemetryExporterPlugin {
         return new DefaultClientTelemetryPayload(request, clientInstanceId, maxDecompressedBytes);
     }
 
-    public void exportMetrics(RequestContext context, PushTelemetryRequest request, Uuid clientInstanceId, int pushIntervalMs, int maxDecompressedBytes) {
+    public int exportMetrics(RequestContext context, PushTelemetryRequest request, Uuid clientInstanceId, int pushIntervalMs, int maxDecompressedBytes) {
         DefaultClientTelemetryPayload payload = getPayLoad(request, clientInstanceId, maxDecompressedBytes);
+        int failures = 0;
 
         // Export to deprecated receivers
-        for (ClientTelemetryReceiver receiver : receivers.values()) {
-            receiver.exportMetrics(context, payload);
+        for (Map.Entry<String, ClientTelemetryReceiver> receiver : receivers.entrySet()) {
+            try {
+                receiver.getValue().exportMetrics(context, payload);
+            } catch (Throwable exception) {
+                failures++;
+                log.error("Error exporting client metrics to the receiver [{}] for client instance id: {}",
+                    receiver.getKey(), clientInstanceId, exception);
+            }
         }
 
         // Export to new exporters with push interval context
         if (!exporters.isEmpty()) {
             DefaultClientTelemetryContext telemetryContext = new DefaultClientTelemetryContext(pushIntervalMs, context);
-            for (ClientTelemetryExporter exporter : exporters.values()) {
-                exporter.exportMetrics(telemetryContext, payload);
+            for (Map.Entry<String, ClientTelemetryExporter> exporter : exporters.entrySet()) {
+                try {
+                    exporter.getValue().exportMetrics(telemetryContext, payload);
+                } catch (Throwable exception) {
+                    failures++;
+                    log.error("Error exporting client metrics to the exporter [{}] for client instance id: {}",
+                        exporter.getKey(), clientInstanceId, exception);
+                }
             }
         }
+        return failures;
     }
 }

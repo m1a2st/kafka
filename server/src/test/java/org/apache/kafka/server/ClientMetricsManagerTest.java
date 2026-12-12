@@ -1208,6 +1208,55 @@ public class ClientMetricsManagerTest {
     }
 
     @Test
+    public void testPushTelemetryExporterFailureIsIsolated() throws Exception {
+        // A failure inside a receiver/exporter is not a problem with the client's payload, hence the remaining
+        // receivers/exporters must still get the metrics and the client must not get INVALID_RECORD (which
+        // tells the client to stop pushing telemetry entirely).
+        ClientMetricsTestUtils.FailingClientMetricsReceiver failingReceiver = new ClientMetricsTestUtils.FailingClientMetricsReceiver();
+        ClientMetricsTestUtils.FailingClientTelemetryExporter failingExporter = new ClientMetricsTestUtils.FailingClientTelemetryExporter();
+        ClientMetricsTestUtils.TestClientTelemetryExporter healthyExporter = new ClientMetricsTestUtils.TestClientTelemetryExporter();
+        clientTelemetryExporterPlugin.add("failing-receiver", failingReceiver);
+        clientTelemetryExporterPlugin.add("failing-exporter", failingExporter);
+        clientTelemetryExporterPlugin.add("healthy-exporter", healthyExporter);
+
+        clientMetricsManager.updateSubscription("sub-1", ClientMetricsTestUtils.defaultTestProperties());
+        assertEquals(1, clientMetricsManager.subscriptions().size());
+
+        GetTelemetrySubscriptionsRequest subscriptionsRequest = new GetTelemetrySubscriptionsRequest.Builder(
+            new GetTelemetrySubscriptionsRequestData(), true).build((short) 0);
+
+        GetTelemetrySubscriptionsResponse subscriptionsResponse = clientMetricsManager.processGetTelemetrySubscriptionRequest(
+            subscriptionsRequest, ClientMetricsTestUtils.requestContext());
+
+        ClientMetricsInstance instance = clientMetricsManager.clientInstance(subscriptionsResponse.data().clientInstanceId());
+        assertNotNull(instance);
+
+        byte[] metrics = "test-data".getBytes(StandardCharsets.UTF_8);
+        PushTelemetryRequest request = new Builder(
+            new PushTelemetryRequestData()
+                .setClientInstanceId(subscriptionsResponse.data().clientInstanceId())
+                .setSubscriptionId(subscriptionsResponse.data().subscriptionId())
+                .setCompressionType(CompressionType.NONE.id)
+                .setMetrics(ByteBuffer.wrap(metrics)), true).build((short) 0);
+
+        PushTelemetryResponse response = clientMetricsManager.processPushTelemetryRequest(
+            request, ClientMetricsTestUtils.requestContext());
+
+        assertEquals(Errors.NONE, response.error());
+        assertEquals(Errors.NONE, instance.lastKnownError());
+        // Every receiver/exporter is invoked regardless of the failures of the others.
+        assertEquals(1, failingReceiver.exportMetricsInvokedCount);
+        assertEquals(1, failingExporter.exportMetricsInvokedCount);
+        assertEquals(1, healthyExporter.exportMetricsInvokedCount);
+        assertEquals(List.of(ByteBuffer.wrap(metrics)), healthyExporter.metricsData);
+        // The failure is still visible to the operator via the plugin error metric.
+        assertEquals((double) 0, getMetric(ClientMetricsManager.ClientMetricsStats.PLUGIN_EXPORT + "-count").metricValue());
+        assertEquals((double) 1, getMetric(ClientMetricsManager.ClientMetricsStats.PLUGIN_ERROR + "-count").metricValue());
+        assertTrue((double) getMetric(ClientMetricsManager.ClientMetricsStats.PLUGIN_ERROR + "-rate").metricValue() > 0);
+        assertEquals(Double.NaN, getMetric(ClientMetricsManager.ClientMetricsStats.PLUGIN_EXPORT_TIME + "-avg").metricValue());
+    }
+
+    @Test
     public void testPushTelemetryPluginTooLargeException() throws Exception {
         // An oversize decompressed payload must be reported as TELEMETRY_TOO_LARGE (retryable at the normal
         // interval), not INVALID_RECORD (which tells the client to stop pushing telemetry entirely).

@@ -142,4 +142,42 @@ public class ClientMetricsTelemetryPluginTest {
         assertEquals(pushIntervalMs, dualImpl.getExporter().pushIntervals.get(0));
         assertEquals(List.of(clientInstanceId), dualImpl.getExporter().clientInstanceIds);
     }
+
+    @Test
+    public void testExportMetricsIsolatesReceiverAndExporterFailures() throws UnknownHostException {
+        ClientMetricsTestUtils.FailingClientMetricsReceiver failingReceiver = new ClientMetricsTestUtils.FailingClientMetricsReceiver();
+        ClientMetricsTestUtils.FailingClientTelemetryExporter failingExporter = new ClientMetricsTestUtils.FailingClientTelemetryExporter();
+        clientTelemetryExporterPlugin.add("failing-receiver", failingReceiver);
+        clientTelemetryExporterPlugin.add("healthy-receiver", telemetryReceiver);
+        clientTelemetryExporterPlugin.add("failing-exporter", failingExporter);
+        clientTelemetryExporterPlugin.add("healthy-exporter", telemetryExporter);
+
+        byte[] metrics = "test-metrics-failure".getBytes(StandardCharsets.UTF_8);
+        int pushIntervalMs = 15000;
+        Uuid clientInstanceId = Uuid.randomUuid();
+        int failures = clientTelemetryExporterPlugin.exportMetrics(ClientMetricsTestUtils.requestContext(),
+            new PushTelemetryRequest.Builder(new PushTelemetryRequestData().setMetrics(ByteBuffer.wrap(metrics)), true).build(), clientInstanceId, pushIntervalMs, MetricConfigs.CLIENT_TELEMETRY_MAX_BYTES_DEFAULT);
+
+        // The failures are reported to the caller rather than thrown
+        assertEquals(2, failures);
+        assertEquals(1, failingReceiver.exportMetricsInvokedCount);
+        assertEquals(1, failingExporter.exportMetricsInvokedCount);
+
+        // The healthy receiver and exporter get the metrics regardless of the iteration order
+        assertEquals(1, telemetryReceiver.exportMetricsInvokedCount);
+        assertEquals(1, telemetryExporter.exportMetricsInvokedCount);
+        assertEquals(ByteBuffer.wrap(metrics), telemetryReceiver.metricsData.get(0));
+        assertEquals(ByteBuffer.wrap(metrics), telemetryExporter.metricsData.get(0));
+        assertEquals(pushIntervalMs, telemetryExporter.pushIntervals.get(0));
+    }
+
+    @Test
+    public void testExportMetricsReturnsZeroWithoutFailures() throws UnknownHostException {
+        clientTelemetryExporterPlugin.add("healthy-receiver", telemetryReceiver);
+        clientTelemetryExporterPlugin.add("healthy-exporter", telemetryExporter);
+
+        byte[] metrics = "test-metrics-no-failure".getBytes(StandardCharsets.UTF_8);
+        assertEquals(0, clientTelemetryExporterPlugin.exportMetrics(ClientMetricsTestUtils.requestContext(),
+            new PushTelemetryRequest.Builder(new PushTelemetryRequestData().setMetrics(ByteBuffer.wrap(metrics)), true).build(), Uuid.randomUuid(), 5000, MetricConfigs.CLIENT_TELEMETRY_MAX_BYTES_DEFAULT));
+    }
 }
