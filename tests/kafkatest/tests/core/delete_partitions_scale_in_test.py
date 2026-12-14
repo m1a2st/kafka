@@ -60,8 +60,10 @@ class DeletePartitionsScaleInTest(Test):
     the partitions cost:
 
     - what a broker holds for the topic while it is idle: memory maps of index files, open files and live heap
-    - how a keyed producer batches the same records, and how much broker CPU time the records take
-    - how many offset commit records idle consumer groups write
+    - how a keyed producer batches the same records, and how much broker CPU time the records take. The producer
+      runs once with its default configuration and once with a buffer that is large enough for every partition,
+      so that the limit of the default buffer is told apart from what the partitions cost on the brokers
+    - how many offset commit records idle consumer groups write, and how much CPU time the brokers use meanwhile
 
     The partitions that were added are then deleted. The test checks that the deletion completes while consumer
     groups are subscribed and that the brokers release what they held for the deleted partitions, and it runs
@@ -82,6 +84,9 @@ class DeletePartitionsScaleInTest(Test):
     RECORDS_PER_SEC = 40000
     COMPRESSION_TYPE = "zstd"
     KEY_RANGE = 1000000
+    # The default buffer.memory of 32 MB holds 2000 batches of the default batch.size, which is one batch for
+    # each partition at the largest partition count of the test.
+    LARGE_BUFFER_MEMORY = 512 * 1024 * 1024
 
     CONSUMERS_PER_GROUP = 2
     COMMIT_WINDOW_SEC = 20
@@ -141,6 +146,8 @@ class DeletePartitionsScaleInTest(Test):
             }
         })
         self._start_consumer_groups()
+        # The first records are handled by code that the JVMs of the brokers have not compiled yet.
+        self._produce("warm-up")
 
         stages = [self._measure("baseline", self.BASELINE_PARTITIONS)]
         for partitions in self.SCALED_OUT_PARTITIONS:
@@ -176,8 +183,11 @@ class DeletePartitionsScaleInTest(Test):
         time.sleep(15)
         stage = {"stage": name, "partitions": partitions}
         stage["broker"] = self._broker_footprint()
+        stage["index_mmaps_by_topic"] = self._index_mmaps_by_topic(self.kafka.nodes[0])
         stage["producer"] = self._produce("%s-%d" % (name, partitions))
-        stage["offset_commit_records_per_sec"] = self._offset_commit_rates()
+        stage["producer_large_buffer"] = self._produce("%s-%d-large-buffer" % (name, partitions),
+                                                       buffer_memory=self.LARGE_BUFFER_MEMORY)
+        stage["idle"] = self._idle_cost()
         self.logger.info("Stage %s with %d partitions: %s" % (name, partitions, json.dumps(stage, sort_keys=True)))
         return stage
 
@@ -258,6 +268,21 @@ class DeletePartitionsScaleInTest(Test):
         return dict((key, round(sum(sample[key] for sample in samples) / float(len(samples)), 1))
                     for key in samples[0] if all(key in sample for sample in samples))
 
+    def _index_mmaps_by_topic(self, node):
+        """The index files that a broker maps for each topic. The files of deleted logs are listed apart."""
+        pid = self.kafka.pids(node)[0]
+        counts = {}
+        cmd = "grep -E '/[0-9]{20}\\.(index|timeindex)' /proc/%s/maps" % pid
+        for line in node.account.ssh_capture(cmd, allow_fail=True):
+            mapped = re.search(r"/([^/]+)/\d{20}\.(?:index|timeindex)( \(deleted\))?\s*$", line)
+            if mapped is None:
+                continue
+            topic = re.sub(r"-\d+(\.[0-9a-f]+-(delete|stray))?$", "", mapped.group(1))
+            if mapped.group(2) or mapped.group(1).endswith("-delete"):
+                topic += " (deleted)"
+            counts[topic] = counts.get(topic, 0) + 1
+        return counts
+
     def _broker_cpu_seconds(self):
         """The CPU time that the broker processes have used so far, as the sum of the brokers."""
         ticks = 0
@@ -268,15 +293,19 @@ class DeletePartitionsScaleInTest(Test):
 
     # ---- producer
 
-    def _produce(self, name):
+    def _produce(self, name, buffer_memory=None):
         output = "%s/producer-%s.out" % (CommandLineHost.ROOT, name)
         cmd = "%s --topic %s --num-records %d --record-size %d --throughput %d" % \
               (self._script("kafka-producer-perf-test.sh"), self.TOPIC, self.NUM_RECORDS, self.RECORD_SIZE,
                self.RECORDS_PER_SEC)
+        if buffer_memory is not None:
+            cmd = "KAFKA_HEAP_OPTS=-Xmx2G " + cmd
         # Random keys spread the records over all partitions, as the keys of a large key space do.
         cmd += " --key-distribution random --record-key-range %d --print-metrics" % self.KEY_RANGE
         cmd += " --command-property bootstrap.servers=%s acks=all compression.type=%s client.id=producer-%s" % \
                (self.kafka.bootstrap_servers(), self.COMPRESSION_TYPE, name)
+        if buffer_memory is not None:
+            cmd += " buffer.memory=%d" % buffer_memory
         cmd += " > %s 2> %s.err" % (output, output)
 
         cpu_before = self._broker_cpu_seconds()
@@ -309,6 +338,7 @@ class DeletePartitionsScaleInTest(Test):
         result = {
             "records": records,
             "records_per_sec": round(float(summary.group(2)), 1),
+            "seconds": round(records / float(summary.group(2)), 1),
             "latency_avg_ms": float(summary.group(4)),
             "latency_p50_ms": int(summary.group(6)),
             "latency_p95_ms": int(summary.group(7)),
@@ -380,18 +410,21 @@ class DeletePartitionsScaleInTest(Test):
                 offsets[int(parts[1])] = int(parts[2])
         return offsets
 
-    def _offset_commit_rates(self):
+    def _idle_cost(self):
         """
-        The records that each group appends to the offsets topic every second while it reads nothing. A window
-        is repeated until two windows in a row agree, so that the records of a rebalance are not counted.
+        What the cluster does while nothing is produced or consumed: the records that each group appends to the
+        offsets topic every second, and the CPU time that the brokers use every second. A window is repeated
+        until two windows in a row agree, so that the records of a rebalance are not counted.
         """
         offsets_partitions = self.kafka.num_nodes
         previous_rates = None
         rates = {}
-        start_offsets, start = self._offsets_log_end(), time.time()
+        cpu_cores = 0.0
+        start_offsets, start_cpu, start = self._offsets_log_end(), self._broker_cpu_seconds(), time.time()
         for _ in range(self.MAX_COMMIT_WINDOWS):
             time.sleep(self.COMMIT_WINDOW_SEC)
-            end_offsets, end = self._offsets_log_end(), time.time()
+            end_offsets, end_cpu, end = self._offsets_log_end(), self._broker_cpu_seconds(), time.time()
+            cpu_cores = round((end_cpu - start_cpu) / (end - start), 2)
             rates = {}
             for group, protocol in self.groups.items():
                 partition = self._offsets_partition(group, offsets_partitions)
@@ -402,8 +435,8 @@ class DeletePartitionsScaleInTest(Test):
                     for protocol in rates):
                 break
             previous_rates = rates
-            start_offsets, start = end_offsets, end
-        return rates
+            start_offsets, start_cpu, start = end_offsets, end_cpu, end
+        return {"offset_commit_records_per_sec": rates, "broker_cpu_cores": cpu_cores}
 
     # ---- report
 
@@ -416,11 +449,15 @@ class DeletePartitionsScaleInTest(Test):
             ("live heap MB", lambda stage: stage["broker"].get("live_heap_mb")),
             ("batch bytes", lambda stage: stage["producer"].get("batch-size-avg")),
             ("bytes/record", lambda stage: stage["producer"].get("bytes_per_record")),
-            ("records/request", lambda stage: stage["producer"].get("records-per-request-avg")),
-            ("p99 ms", lambda stage: stage["producer"].get("latency_p99_ms")),
-            ("broker CPU s/M records", lambda stage: stage["producer"].get("broker_cpu_sec_per_million_records")),
-            ("commits/s classic", lambda stage: stage["offset_commit_records_per_sec"].get("classic")),
-            ("commits/s consumer", lambda stage: stage["offset_commit_records_per_sec"].get("consumer")),
+            ("records/s", lambda stage: stage["producer"].get("records_per_sec")),
+            ("records/s large buffer", lambda stage: stage["producer_large_buffer"].get("records_per_sec")),
+            ("request ms large buffer", lambda stage: stage["producer_large_buffer"].get("request-latency-avg")),
+            ("p99 ms large buffer", lambda stage: stage["producer_large_buffer"].get("latency_p99_ms")),
+            ("broker CPU s/M records large buffer",
+             lambda stage: stage["producer_large_buffer"].get("broker_cpu_sec_per_million_records")),
+            ("idle broker cores", lambda stage: stage["idle"].get("broker_cpu_cores")),
+            ("idle commits/s classic", lambda stage: stage["idle"]["offset_commit_records_per_sec"].get("classic")),
+            ("idle commits/s consumer", lambda stage: stage["idle"]["offset_commit_records_per_sec"].get("consumer")),
         ]
         lines = [" | ".join(name for name, _ in columns)]
         for stage in stages:
