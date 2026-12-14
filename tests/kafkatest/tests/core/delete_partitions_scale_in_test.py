@@ -46,12 +46,16 @@ class CommandLineHost(Service):
         node.account.ssh("mkdir -p %s" % CommandLineHost.ROOT, allow_fail=False)
 
     def stop_node(self, node):
-        for java_class in ("ConsoleConsumer", "ProducerPerformance"):
+        for java_class in ("ConsoleConsumer", "VerifiableConsumer", "ProducerPerformance"):
             node.account.kill_java_processes(java_class, clean_shutdown=False, allow_fail=True)
 
     def clean_node(self, node):
         self.stop_node(node)
         node.account.ssh("rm -rf %s" % CommandLineHost.ROOT, allow_fail=True)
+
+
+class RebalanceTimeout(Exception):
+    pass
 
 
 class DeletePartitionsScaleInTest(Test):
@@ -64,6 +68,7 @@ class DeletePartitionsScaleInTest(Test):
       runs once with its default configuration and once with a buffer that is large enough for every partition,
       so that the limit of the default buffer is told apart from what the partitions cost on the brokers
     - how many offset commit records idle consumer groups write, and how much CPU time the brokers use meanwhile
+    - how long a consumer group takes to rebalance when a member joins it and when that member leaves it
 
     The partitions that were added are then deleted. The test checks that the deletion completes while consumer
     groups are subscribed and that the brokers release what they held for the deleted partitions, and it runs
@@ -91,6 +96,11 @@ class DeletePartitionsScaleInTest(Test):
     CONSUMERS_PER_GROUP = 2
     COMMIT_WINDOW_SEC = 20
     MAX_COMMIT_WINDOWS = 6
+
+    REBALANCE_MEMBERS = 3
+    # A group counts as rebalanced once its members own every partition and have printed nothing for this long.
+    REBALANCE_QUIET_SEC = 3
+    REBALANCE_TIMEOUT_SEC = 120
 
     PRODUCER_METRICS = [
         "batch-size-avg",
@@ -188,6 +198,7 @@ class DeletePartitionsScaleInTest(Test):
         stage["producer_large_buffer"] = self._produce("%s-%d-large-buffer" % (name, partitions),
                                                        buffer_memory=self.LARGE_BUFFER_MEMORY)
         stage["idle"] = self._idle_cost()
+        stage["rebalance"] = self._rebalance_times(name, partitions)
         self.logger.info("Stage %s with %d partitions: %s" % (name, partitions, json.dumps(stage, sort_keys=True)))
         return stage
 
@@ -438,6 +449,130 @@ class DeletePartitionsScaleInTest(Test):
             start_offsets, start_cpu, start = end_offsets, end_cpu, end
         return {"offset_commit_records_per_sec": rates, "broker_cpu_cores": cpu_cores}
 
+    # ---- rebalance
+
+    def _rebalance_times(self, name, partitions):
+        """
+        How long a group that reads nothing takes to rebalance when a member joins it and when that member leaves
+        it again, for each group protocol. The consumers print an event with a timestamp whenever partitions
+        are revoked from them or assigned to them, and the times are taken from those events.
+        """
+        result = {}
+        for protocol in ("classic", "consumer"):
+            group = "rebalance-%s-%s-%d" % (protocol, name, partitions)
+            members = []
+            try:
+                for index in range(self.REBALANCE_MEMBERS):
+                    members.append(self._start_member(group, protocol, index))
+                self._wait_until_rebalanced(members, partitions, self.REBALANCE_MEMBERS)
+
+                joiner = self._start_member(group, protocol, self.REBALANCE_MEMBERS)
+                members.append(joiner)
+                events = self._wait_until_rebalanced(members, partitions, self.REBALANCE_MEMBERS + 1)
+                join = self._rebalance_time(events, joiner, "startup_complete")
+
+                self._signal_member(joiner, "TERM")
+                events = self._wait_until_rebalanced(members, partitions, self.REBALANCE_MEMBERS)
+                leave = self._rebalance_time(events, joiner, "shutdown_requested")
+                result[protocol] = {"join": join, "leave": leave}
+            except RebalanceTimeout as e:
+                self.logger.warn("Group %s: %s" % (group, e))
+                result[protocol] = {"error": str(e)}
+            finally:
+                for member in members:
+                    self._signal_member(member, "TERM")
+        return result
+
+    def _start_member(self, group, protocol, index):
+        node = self.client.nodes[0]
+        events = "%s/%s-%d.events" % (CommandLineHost.ROOT, group, index)
+        # The group reads from the end of the topic, so that it consumes nothing while it is measured.
+        cmd = "nohup %s --bootstrap-server %s --topic %s --group-id %s --group-protocol %s --reset-policy latest" % \
+              (self._script("kafka-verifiable-consumer.sh"), self.kafka.bootstrap_servers(), self.TOPIC, group,
+               protocol)
+        cmd += " > %s 2> %s.err < /dev/null & echo $!" % (events, events)
+        pid = "".join(node.account.ssh_capture(cmd, allow_fail=False)).split()[-1]
+        return {"events": events, "pid": int(pid)}
+
+    def _signal_member(self, member, signal_name):
+        self.client.nodes[0].account.ssh("kill -%s %d" % (signal_name, member["pid"]), allow_fail=True)
+
+    def _member_events(self, members):
+        """The events that each member has printed so far, by the file that the member writes them to."""
+        files = " ".join(member["events"] for member in members)
+        output = self._run("for f in %s; do echo \"#file $f\"; cat $f 2>/dev/null; done" % files)
+        events = {}
+        current = None
+        for line in output.splitlines():
+            if line.startswith("#file "):
+                current = line[len("#file "):].strip()
+                events[current] = []
+            elif current is not None and line.startswith("{"):
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if "name" in event and "timestamp" in event:
+                    events[current].append(event)
+        return events
+
+    @staticmethod
+    def _event_partitions(event):
+        return set(partition["partition"] for partition in event.get("partitions") or [])
+
+    @staticmethod
+    def _owned_partitions(events):
+        """The partitions that a member owns after the events that it has printed."""
+        owned = set()
+        for event in events:
+            if event["name"] == "partitions_assigned":
+                owned |= DeletePartitionsScaleInTest._event_partitions(event)
+            elif event["name"] == "partitions_revoked":
+                owned -= DeletePartitionsScaleInTest._event_partitions(event)
+            elif event["name"] == "shutdown_complete":
+                owned = set()
+        return owned
+
+    def _wait_until_rebalanced(self, members, partitions, live_members):
+        """
+        Wait until the given number of members are running, they own every partition exactly once and none of
+        them has printed an event for a while. Returns the events of the members.
+        """
+        deadline = time.time() + self.REBALANCE_TIMEOUT_SEC
+        state = "no events"
+        while time.time() < deadline:
+            events = self._member_events(members)
+            names = dict((path, set(event["name"] for event in printed)) for path, printed in events.items())
+            live = [path for path in events
+                    if "startup_complete" in names[path] and "shutdown_complete" not in names[path]]
+            owned = [self._owned_partitions(events[path]) for path in live]
+            timestamps = [event["timestamp"] for printed in events.values() for event in printed]
+            state = "%d members are running and own %s partitions" % (len(live), [len(o) for o in owned])
+            if len(live) == live_members and sum(len(o) for o in owned) == partitions and \
+                    len(set().union(*owned)) == partitions and \
+                    time.time() * 1000 - max(timestamps) >= self.REBALANCE_QUIET_SEC * 1000:
+                return events
+            time.sleep(1)
+        raise RebalanceTimeout("%d members did not own the %d partitions within %d seconds: %s" %
+                               (live_members, partitions, self.REBALANCE_TIMEOUT_SEC, state))
+
+    def _rebalance_time(self, events, member, trigger):
+        """
+        The times of the rebalance that the given event of the given member started: how long the group took
+        until the last partition was assigned, and for how long partitions were revoked and not yet assigned.
+        """
+        started = max(event["timestamp"] for event in events[member["events"]] if event["name"] == trigger)
+        later = [event for printed in events.values() for event in printed
+                 if event["timestamp"] >= started and self._event_partitions(event)]
+        assigned = [event["timestamp"] for event in later if event["name"] == "partitions_assigned"]
+        revoked = [event["timestamp"] for event in later if event["name"] == "partitions_revoked"]
+        return {
+            "seconds_until_assigned": round((max(assigned) - started) / 1000.0, 2) if assigned else None,
+            "seconds_unassigned": round((max(assigned) - min(revoked)) / 1000.0, 2) if assigned and revoked else None,
+            "partitions_revoked": sum(len(self._event_partitions(event)) for event in later
+                                      if event["name"] == "partitions_revoked"),
+        }
+
     # ---- report
 
     def _summary(self, stages, deletion):
@@ -458,6 +593,14 @@ class DeletePartitionsScaleInTest(Test):
             ("idle broker cores", lambda stage: stage["idle"].get("broker_cpu_cores")),
             ("idle commits/s classic", lambda stage: stage["idle"]["offset_commit_records_per_sec"].get("classic")),
             ("idle commits/s consumer", lambda stage: stage["idle"]["offset_commit_records_per_sec"].get("consumer")),
+            ("join s unassigned classic",
+             lambda stage: stage["rebalance"]["classic"].get("join", {}).get("seconds_unassigned")),
+            ("join s unassigned consumer",
+             lambda stage: stage["rebalance"]["consumer"].get("join", {}).get("seconds_unassigned")),
+            ("leave s unassigned classic",
+             lambda stage: stage["rebalance"]["classic"].get("leave", {}).get("seconds_unassigned")),
+            ("leave s unassigned consumer",
+             lambda stage: stage["rebalance"]["consumer"].get("leave", {}).get("seconds_unassigned")),
         ]
         lines = [" | ".join(name for name, _ in columns)]
         for stage in stages:
