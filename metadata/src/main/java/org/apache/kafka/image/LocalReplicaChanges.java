@@ -66,6 +66,8 @@ public final class LocalReplicaChanges {
     private final Map<String, Uuid> topicIds;
     // partitions for which directory id changes or newly added to the broker
     private final Map<TopicIdPartition, Uuid> directoryIds;
+    // topic id -> mirror map
+    private final Map<Uuid, TopicImage.Mirror> mirrorTopicStates;
     // local replicas whose write fence or seal may have changed, with the state that they have now
     private final Map<TopicPartition, WriteState> writeStates;
 
@@ -77,7 +79,7 @@ public final class LocalReplicaChanges {
         Map<String, Uuid> topicIds,
         Map<TopicIdPartition, Uuid> directoryIds
     ) {
-        this(deletes, electedLeaders, leaders, followers, topicIds, directoryIds, Map.of());
+        this(deletes, electedLeaders, leaders, followers, topicIds, directoryIds, Map.of(), Map.of());
     }
 
     LocalReplicaChanges(
@@ -87,6 +89,7 @@ public final class LocalReplicaChanges {
         Map<TopicPartition, PartitionInfo> followers,
         Map<String, Uuid> topicIds,
         Map<TopicIdPartition, Uuid> directoryIds,
+        Map<Uuid, TopicImage.Mirror> mirrorTopicStates,
         Map<TopicPartition, WriteState> writeStates
     ) {
         this.deletes = deletes;
@@ -95,6 +98,7 @@ public final class LocalReplicaChanges {
         this.followers = followers;
         this.topicIds = topicIds;
         this.directoryIds = directoryIds;
+        this.mirrorTopicStates = mirrorTopicStates;
         this.writeStates = writeStates;
     }
 
@@ -122,6 +126,10 @@ public final class LocalReplicaChanges {
         return directoryIds;
     }
 
+    public Map<Uuid, TopicImage.Mirror> mirrorTopicStates() {
+        return mirrorTopicStates;
+    }
+
     public Map<TopicPartition, WriteState> writeStates() {
         return writeStates;
     }
@@ -129,13 +137,14 @@ public final class LocalReplicaChanges {
     @Override
     public String toString() {
         return String.format(
-            "LocalReplicaChanges(deletes = %s, newly elected leaders = %s, leaders = %s, followers = %s, topicIds = %s, directoryIds = %s, writeStates = %s)",
+            "LocalReplicaChanges(deletes = %s, newly elected leaders = %s, leaders = %s, followers = %s, topicIds = %s, directoryIds = %s, mirrorTopicStates = %s, writeStates = %s)",
             deletes,
             electedLeaders,
             leaders,
             followers,
             topicIds,
             directoryIds,
+            mirrorTopicStates,
             writeStates
         );
     }

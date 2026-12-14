@@ -134,6 +134,9 @@ public class SimpleHeterogeneousAssignmentBuilder {
     }
 
     /**
+     * First, the topics which no member subscribes to anymore are revoked from the existing assignment, since
+     * the assignment process does not visit them.
+     * <p>
      * Here's the step-by-step breakdown of the assignment process, performed for each subscribed topic in turn:
      * <ol>
      *   <li>Revoke partitions from the existing assignment that are no longer part of each member's subscriptions.</li>
@@ -146,6 +149,8 @@ public class SimpleHeterogeneousAssignmentBuilder {
         if (subscribedTopicIds.isEmpty()) {
             return new GroupAssignment(Map.of());
         }
+
+        revokeUnsubscribedTopics();
 
         // Compute the partition assignments for each topic separately.
         subscribedTopicIds.forEach(topicId -> {
@@ -166,6 +171,20 @@ public class SimpleHeterogeneousAssignmentBuilder {
         }
 
         return new GroupAssignment(targetAssignment);
+    }
+
+    /**
+     * Revoke the topics in the existing assignment which no member subscribes to anymore.
+     */
+    private void revokeUnsubscribedTopics() {
+        oldGroupAssignment.forEach((memberIndex, oldMemberAssignment) -> {
+            if (!subscribedTopicIds.containsAll(oldMemberAssignment.keySet())) {
+                // We create a deep copy of the original assignment so we can alter it.
+                Map<Uuid, Set<Integer>> newMemberAssignment = AssignorHelpers.deepCopyAssignment(oldMemberAssignment);
+                newMemberAssignment.keySet().retainAll(subscribedTopicIds);
+                newGroupAssignment.put(memberIndex, newMemberAssignment);
+            }
+        });
     }
 
     /**
@@ -331,32 +350,24 @@ public class SimpleHeterogeneousAssignmentBuilder {
                     continue;
                 }
 
+                // The topics which no member subscribes to were already revoked by revokeUnsubscribedTopics.
                 Set<Integer> assignedPartitions = oldMemberAssignment.get(topicId);
                 if (assignedPartitions != null) {
-                    if (subscribedTopicIds.contains(topicId)) {
-                        for (int partition : assignedPartitions) {
-                            if (partition < 0 || partition >= partitionCount || !groupSpec.isPartitionAssignable(topicId, partition)) {
-                                if (newMemberAssignment == null) {
-                                    newMemberAssignment = AssignorHelpers.deepCopyAssignment(oldMemberAssignment);
-                                }
-                                Set<Integer> partitions = newMemberAssignment.get(topicId);
-                                partitions.remove(partition);
-                                if (partitions.isEmpty()) {
-                                    newMemberAssignment.remove(topicId);
-                                }
-                                continue;
+                    for (int partition : assignedPartitions) {
+                        if (partition < 0 || partition >= partitionCount || !groupSpec.isPartitionAssignable(topicId, partition)) {
+                            // We create a deep copy of the original assignment so we can alter it.
+                            if (newMemberAssignment == null) {
+                                newMemberAssignment = AssignorHelpers.deepCopyAssignment(oldMemberAssignment);
                             }
-                            finalAssignmentByPartition.computeIfAbsent(partition, k -> new HashSet<>()).add(memberIndex);
-                            finalAssignmentByMember.computeIfAbsent(memberIndex, k -> new HashSet<>()).add(partition);
+                            Set<Integer> partitions = newMemberAssignment.get(topicId);
+                            partitions.remove(partition);
+                            if (partitions.isEmpty()) {
+                                newMemberAssignment.remove(topicId);
+                            }
+                            continue;
                         }
-                    } else {
-                        // We create a deep copy of the original assignment so we can alter it.
-                        if (newMemberAssignment == null) {
-                            newMemberAssignment = AssignorHelpers.deepCopyAssignment(oldMemberAssignment);
-                        }
-
-                        // Remove the entire topic.
-                        newMemberAssignment.remove(topicId);
+                        finalAssignmentByPartition.computeIfAbsent(partition, k -> new HashSet<>()).add(memberIndex);
+                        finalAssignmentByMember.computeIfAbsent(memberIndex, k -> new HashSet<>()).add(partition);
                     }
 
                     if (newMemberAssignment != null) {

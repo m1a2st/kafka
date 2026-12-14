@@ -20,6 +20,7 @@ package org.apache.kafka.image;
 import org.apache.kafka.common.TopicIdPartition;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.Uuid;
+import org.apache.kafka.common.metadata.MirrorTopicStateChangeRecord;
 import org.apache.kafka.common.metadata.PartitionChangeRecord;
 import org.apache.kafka.common.metadata.PartitionDrainingRecord;
 import org.apache.kafka.common.metadata.PartitionRecord;
@@ -29,12 +30,14 @@ import org.apache.kafka.metadata.PartitionDrain;
 import org.apache.kafka.metadata.PartitionRegistration;
 import org.apache.kafka.metadata.RemovedPartition;
 import org.apache.kafka.metadata.Replicas;
+import org.apache.kafka.server.mirror.MirrorPartitionState;
 
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -61,20 +64,42 @@ public final class TopicDelta {
     private final Map<Integer, Integer> partitionToUncleanLeaderElectionCount = new HashMap<>();
     private final Map<Integer, Integer> partitionToElrElectionCount = new HashMap<>();
 
+    private boolean mirrorRecordReplayed;
+    private TopicImage.Mirror mirror;
+
+    /**
+     * The topic image in the parent {@code TopicsImage} before this delta is applied. Used to detect mirror
+     * association changes; see {@link #localChanges(int)}.
+     *
+     * <p>This is usually the same as {@code image}. It differs when a TopicRecord is replayed into a
+     * {@code TopicsDelta}, for example when replaying a snapshot: the delta is created around a fresh, unmirrored
+     * image, while the topic may have been associated with a mirror in the parent image.</p>
+     */
+    private final TopicImage prevImage;
+
     public TopicDelta(TopicImage image) {
+        this(image, image);
+    }
+
+    public TopicDelta(TopicImage image, TopicImage prevImage) {
         this.image = image;
+        this.prevImage = prevImage;
         this.removedPartitionEntries = new HashMap<>(image.removedPartitions());
     }
 
     /**
      * The delta for a topic that a TopicRecord creates, or that a snapshot describes from scratch.
+     *
+     * @param prevImage The image of the topic in the parent {@code TopicsImage}, or null if it has none.
      */
-    static TopicDelta fromRecord(TopicRecord record) {
+    static TopicDelta fromRecord(TopicRecord record, TopicImage prevImage) {
         Map<Integer, RemovedPartition> removed = new HashMap<>();
         for (TopicRecord.RemovedPartition entry : record.removedPartitions()) {
             removed.put(entry.partitionId(), new RemovedPartition(entry.finalOffset(), entry.finalLeaderEpoch()));
         }
-        return new TopicDelta(new TopicImage(record.name(), record.topicId(), Map.of(), Map.of(), removed));
+        return new TopicDelta(
+            new TopicImage(record.name(), record.topicId(), Map.of(), Map.of(), removed),
+            prevImage);
     }
 
     public TopicImage image() {
@@ -249,6 +274,42 @@ public final class TopicDelta {
         partitionChanges.put(record.partitionId(), prevPartition.merge(record));
     }
 
+    public void replay(MirrorTopicStateChangeRecord record) {
+        if (record.mirrorName() == null && record.desiredState() != MirrorPartitionState.UNKNOWN.value()) {
+            throw new IllegalArgumentException("desiredState must be UNKNOWN when mirrorName is null, got " + MirrorPartitionState.nameOf(record.desiredState()));
+        }
+        mirrorRecordReplayed = true;
+        mirror = record.mirrorName() == null ?
+            new TopicImage.UnboundMirror() :
+            new TopicImage.BoundMirror(record.mirrorName(), MirrorPartitionState.fromValue(record.desiredState()));
+    }
+
+    /**
+     * Returns the mirror state after this delta is applied, or {@link TopicImage.UnboundMirror} if the topic is not mirrored.
+     */
+    public TopicImage.Mirror mirror() {
+        return mirrorRecordReplayed ? mirror : image.mirror();
+    }
+
+    /**
+     * Returns the mirror topic state after this delta is applied if a mirror topic state change record was replayed,
+     * or if the state differs from the state in the given image. Returns empty otherwise. A null image is treated as a
+     * topic that is not associated with a mirror.
+     *
+     * <p>
+     * A replayed record is reported even if it doesn't change the state, because the controller re-writes the current
+     * state to make brokers re-process the mirror partitions (e.g. when recovering failed partitions).
+     * </p>
+     */
+    public Optional<TopicImage.Mirror> mirrorTopicStateChange() {
+        TopicImage.Mirror prevMirror = prevImage == null ? new TopicImage.UnboundMirror() : prevImage.mirror();
+        TopicImage.Mirror newMirror = mirror();
+        if (!mirrorRecordReplayed && prevMirror.equals(newMirror)) {
+            return Optional.empty();
+        }
+        return Optional.of(newMirror);
+    }
+
     private void updateElectionStats(int partitionId, PartitionRegistration prevPartition, int newLeader, byte newLeaderRecoveryState) {
         if (PartitionRegistration.electionWasUnclean(newLeaderRecoveryState)) {
             partitionToUncleanLeaderElectionCount.put(partitionId, partitionToUncleanLeaderElectionCount.getOrDefault(partitionId, 0) + 1);
@@ -318,7 +379,7 @@ public final class TopicDelta {
         newDrains.putAll(drainChanges);
         newDrains.keySet().removeAll(resumedPartitions);
         newDrains.keySet().removeAll(removedPartitions);
-        return new TopicImage(image.name(), image.id(), newPartitions, newDrains, removedPartitionEntries);
+        return new TopicImage(image.name(), image.id(), mirror(), newPartitions, newDrains, removedPartitionEntries);
     }
 
     /**
@@ -332,6 +393,7 @@ public final class TopicDelta {
      *   <li>followers: partitions for which the broker is now a follower or follower with isr or replica updates (partition epoch bump on follower)</li>
      *   <li>topicIds: a map of topic names to topic IDs in leaders and followers changes</li>
      *   <li>directoryIds: partitions for which directory id changes or newly added to the broker</li>
+     *   <li>mirrorTopicStates: topics for which a mirror topic state change record was replayed, or the mirror name or desired mirror state changed</li>
      *   <li>writeStates: local replicas whose write fence or seal may have changed</li>
      * </ul>
      * <p>
@@ -348,6 +410,14 @@ public final class TopicDelta {
         Map<TopicPartition, LocalReplicaChanges.PartitionInfo> followers = new HashMap<>();
         Map<String, Uuid> topicIds = new HashMap<>();
         Map<TopicIdPartition, Uuid> directoryIds = new HashMap<>();
+        Map<Uuid, TopicImage.Mirror> mirrorTopicChanges = new HashMap<>();
+
+        // Compare against the topic image in the parent TopicsImage rather than this delta's own image.
+        // When a broker loads a snapshot after being offline, its local metadata log may contain a stale
+        // mirror association that was removed while it was offline. Comparing against the parent image
+        // ensures that this removal is detected.
+        // Example: local log (mirror-A, MIRRORING) --> fetched snapshot or incremental update (null, UNKNOWN).
+        mirrorTopicStateChange().ifPresent(mirror -> mirrorTopicChanges.put(id(), mirror));
 
         Set<Integer> discardedPartitions = new HashSet<>(removedPartitions);
         // A recreated ID continues after data that has been deleted: delete the replica that holds the removed
@@ -428,7 +498,8 @@ public final class TopicDelta {
             }
         }
 
-        return new LocalReplicaChanges(deletes, electedLeaders, leaders, followers, topicIds, directoryIds, writeStates);
+        return new LocalReplicaChanges(deletes, electedLeaders, leaders, followers, topicIds, directoryIds,
+            mirrorTopicChanges, writeStates);
     }
 
     /**
@@ -442,7 +513,8 @@ public final class TopicDelta {
     @Override
     public String toString() {
         return "TopicDelta(" +
-            "partitionChanges=" + partitionChanges +
-            ')';
+                "partitionChanges=" + partitionChanges +
+                (mirrorRecordReplayed ? ", mirror=" + mirror : "") +
+                ')';
     }
 }

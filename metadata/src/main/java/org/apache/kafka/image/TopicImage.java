@@ -18,6 +18,8 @@
 package org.apache.kafka.image;
 
 import org.apache.kafka.common.Uuid;
+import org.apache.kafka.common.errors.InvalidMirrorException;
+import org.apache.kafka.common.metadata.MirrorTopicStateChangeRecord;
 import org.apache.kafka.common.metadata.TopicRecord;
 import org.apache.kafka.image.node.TopicImageNode;
 import org.apache.kafka.image.writer.ImageWriter;
@@ -25,11 +27,15 @@ import org.apache.kafka.image.writer.ImageWriterOptions;
 import org.apache.kafka.metadata.PartitionDrain;
 import org.apache.kafka.metadata.PartitionRegistration;
 import org.apache.kafka.metadata.RemovedPartition;
+import org.apache.kafka.server.mirror.MirrorPartition;
+import org.apache.kafka.server.mirror.MirrorPartitionState;
 
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
 
@@ -41,24 +47,86 @@ import java.util.TreeMap;
  *
  * @param name              The topic name.
  * @param id                The topic ID.
+ * @param mirror            The mirror state. Must not be null; use {@link UnboundMirror} if the topic is not
+ *                          associated with a mirror.
  * @param partitions        The retained partitions of the topic, active and draining.
  * @param drains            The drain state of each draining partition.
  * @param removedPartitions Where each partition ID ended that was removed from the topic and has not been
  *                          created again.
  */
-public record TopicImage(String name, Uuid id, Map<Integer, PartitionRegistration> partitions,
+public record TopicImage(String name, Uuid id, Mirror mirror, Map<Integer, PartitionRegistration> partitions,
                          Map<Integer, PartitionDrain> drains,
                          Map<Integer, RemovedPartition> removedPartitions) {
-    public TopicImage(String name, Uuid id, Map<Integer, PartitionRegistration> partitions) {
-        this(name, id, partitions, Map.of(), Map.of());
+
+    public sealed interface Mirror permits BoundMirror, UnboundMirror {
+
     }
 
+    /**
+     * The mirror state of a mirrored topic.
+     *
+     * @param name         The name of the mirror. Never null.
+     * @param desiredState The desired mirror partition state.
+     */
+    public record BoundMirror(String name, MirrorPartitionState desiredState) implements Mirror {
+        private static final EnumSet<MirrorPartitionState> ALLOWED_DESIRED_STATES = EnumSet.of(
+                MirrorPartitionState.MIRRORING,
+                MirrorPartitionState.PAUSED,
+                MirrorPartitionState.STOPPED);
+
+        public BoundMirror {
+            Objects.requireNonNull(name, "mirror name must not be null");
+            Objects.requireNonNull(desiredState, "desiredState must not be null");
+            try {
+                MirrorPartition.validateMirrorName(name);
+            } catch (InvalidMirrorException e) {
+                throw new IllegalArgumentException("invalid bound mirror: name=" + name + ", desiredState=" + desiredState, e);
+            }
+            if (!ALLOWED_DESIRED_STATES.contains(desiredState)) {
+                throw new IllegalArgumentException("invalid bound mirror: name=" + name + ", desiredState=" + desiredState);
+            }
+        }
+    }
+
+    /**
+     * The mirror state when no mirror is associated with the topic.
+     */
+    public record UnboundMirror() implements Mirror {
+    }
+
+    /**
+     * Creates an image of a topic which is not associated with a mirror.
+     */
+    public TopicImage(String name, Uuid id, Map<Integer, PartitionRegistration> partitions) {
+        this(name, id, new UnboundMirror(), partitions);
+    }
+
+    /**
+     * Creates an image of a topic that has no draining and no removed partitions.
+     */
+    public TopicImage(String name, Uuid id, Mirror mirror, Map<Integer, PartitionRegistration> partitions) {
+        this(name, id, mirror, partitions, Map.of(), Map.of());
+    }
+
+    /**
+     * Creates an image of a topic which is not associated with a mirror and has no removed partitions.
+     */
     public TopicImage(String name, Uuid id, Map<Integer, PartitionRegistration> partitions,
                       Map<Integer, PartitionDrain> drains) {
         this(name, id, partitions, drains, Map.of());
     }
 
+    /**
+     * Creates an image of a topic which is not associated with a mirror.
+     */
+    public TopicImage(String name, Uuid id, Map<Integer, PartitionRegistration> partitions,
+                      Map<Integer, PartitionDrain> drains,
+                      Map<Integer, RemovedPartition> removedPartitions) {
+        this(name, id, new UnboundMirror(), partitions, drains, removedPartitions);
+    }
+
     public TopicImage {
+        Objects.requireNonNull(mirror);
         partitions = Collections.unmodifiableMap(partitions);
         // Only a retained partition can be draining, and only an absent ID can be listed as removed.
         Map<Integer, PartitionDrain> retainedDrains = new HashMap<>(drains);
@@ -126,6 +194,16 @@ public record TopicImage(String name, Uuid id, Map<Integer, PartitionRegistratio
             }
         }
         writer.write(topicRecordVersion, topicRecord);
+        if (mirror instanceof BoundMirror boundMirror) {
+            if (!options.metadataVersion().isClusterMirroringSupported()) {
+                options.handleLoss("cluster mirror topic state change");
+            } else {
+                writer.write(0, new MirrorTopicStateChangeRecord().
+                        setTopicName(name).
+                        setMirrorName(boundMirror.name()).
+                        setDesiredState(boundMirror.desiredState().value()));
+            }
+        }
         for (Entry<Integer, PartitionRegistration> entry : partitions.entrySet()) {
             int partitionId = entry.getKey();
             PartitionRegistration partition = entry.getValue();

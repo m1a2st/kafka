@@ -21,6 +21,7 @@ import org.apache.kafka.common.TopicIdPartition;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.Uuid;
 import org.apache.kafka.common.metadata.ClearElrRecord;
+import org.apache.kafka.common.metadata.MirrorTopicStateChangeRecord;
 import org.apache.kafka.common.metadata.PartitionChangeRecord;
 import org.apache.kafka.common.metadata.PartitionDrainingRecord;
 import org.apache.kafka.common.metadata.PartitionRecord;
@@ -83,7 +84,7 @@ public final class TopicsDelta {
     }
 
     public void replay(TopicRecord record) {
-        TopicDelta delta = TopicDelta.fromRecord(record);
+        TopicDelta delta = TopicDelta.fromRecord(record, image.getTopic(record.topicId()));
         changedTopics.put(record.topicId(), delta);
         createdTopics.put(record.name(), record.topicId());
     }
@@ -120,6 +121,26 @@ public final class TopicsDelta {
         topicDelta.replay(record);
         if (wasPresent) {
             numPartitionRemovals++;
+        }
+    }
+
+    public void replay(MirrorTopicStateChangeRecord record) {
+        // CreatedTopics contains the latest topic IDs. It should be checked first in case the topic is deleted and
+        // created in the same batch.
+        Uuid topicId = createdTopics.get(record.topicName());
+        if (topicId == null) {
+            TopicImage topicImage = image.getTopic(record.topicName());
+            // Ignore the image's topic if it was deleted in this delta, otherwise we would resurrect it.
+            if (topicImage != null && !deletedTopicIds.contains(topicImage.id())) {
+                topicId = topicImage.id();
+            }
+        }
+        if (topicId != null) {
+            TopicDelta topicDelta = getOrCreateTopicDelta(topicId);
+            topicDelta.replay(record);
+        } else {
+            throw new RuntimeException("Unable to process mirror topic state change for mirror " + record.mirrorName()
+                    + " with topic name " + record.topicName() + ": no such topic found.");
         }
     }
 
@@ -256,6 +277,8 @@ public final class TopicsDelta {
      *   <li>followers: partitions for which the broker is now a follower or follower with isr or replica updates (partition epoch bump on follower)</li>
      *   <li>topicIds: a map of topic names to topic IDs in leaders and followers changes</li>
      *   <li>directoryIds: partitions for which directory id changes or newly added to the broker</li>
+     *   <li>mirrorTopicStates: topics for which a mirror topic state change record was replayed, or the mirror name or desired mirror state changed</li>
+     *   <li>writeStates: local replicas whose write fence or seal may have changed</li>
      * </ul>
      * <p>
      * Leader epoch bumps are a strict subset of all partition epoch bumps, so all partitions in electedLeaders will be in leaders.
@@ -270,6 +293,7 @@ public final class TopicsDelta {
         Map<TopicPartition, LocalReplicaChanges.PartitionInfo> followers = new HashMap<>();
         Map<String, Uuid> topicIds = new HashMap<>();
         Map<TopicIdPartition, Uuid> directoryIds = new HashMap<>();
+        Map<Uuid, TopicImage.Mirror> mirrorTopicChanges = new HashMap<>();
         Map<TopicPartition, LocalReplicaChanges.WriteState> writeStates = new HashMap<>();
 
         for (TopicDelta delta : changedTopics.values()) {
@@ -293,6 +317,7 @@ public final class TopicsDelta {
             followers.putAll(changes.followers());
             topicIds.putAll(changes.topicIds());
             directoryIds.putAll(changes.directoryIds());
+            mirrorTopicChanges.putAll(changes.mirrorTopicStates());
             writeStates.putAll(changes.writeStates());
         }
 
@@ -306,7 +331,8 @@ public final class TopicsDelta {
             });
         });
 
-        return new LocalReplicaChanges(deletes, electedLeaders, leaders, followers, topicIds, directoryIds, writeStates);
+        return new LocalReplicaChanges(deletes, electedLeaders, leaders, followers, topicIds, directoryIds,
+            mirrorTopicChanges, writeStates);
     }
 
     @Override

@@ -51,8 +51,8 @@ class StreamsChangelogPartitionDeletionReviewTest {
             addTopic(admin, "first-changelog", 4, Map.of(TopicConfig.CLEANUP_POLICY_CONFIG, "compact"));
             addTopic(admin, "second-changelog", 3, Map.of(TopicConfig.CLEANUP_POLICY_CONFIG, "compact"));
             final InternalTopicManager manager = manager(admin);
-            final Subtopology first = new Subtopology(0, null);
-            final Subtopology second = new Subtopology(1, null);
+            final Subtopology first = new Subtopology(0);
+            final Subtopology second = new Subtopology(1);
             final Map<Subtopology, TopicsInfo> groups = Map.of(
                 first, topicsInfo("first-source", "first-changelog"),
                 second, topicsInfo("second-source", "second-changelog"));

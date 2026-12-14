@@ -232,10 +232,10 @@ class MetadataRecordSerdeTest {
 
     @Test
     public void testPartitionDeletionRecordTypes() {
-        assertEquals(MetadataRecordType.PARTITION_DRAINING_RECORD, MetadataRecordType.fromId((short) 30));
-        assertEquals(MetadataRecordType.REMOVE_PARTITION_RECORD, MetadataRecordType.fromId((short) 31));
-        assertEquals(30, new PartitionDrainingRecord().apiKey());
-        assertEquals(31, new RemovePartitionRecord().apiKey());
+        assertEquals(MetadataRecordType.PARTITION_DRAINING_RECORD, MetadataRecordType.fromId((short) 31));
+        assertEquals(MetadataRecordType.REMOVE_PARTITION_RECORD, MetadataRecordType.fromId((short) 32));
+        assertEquals(31, new PartitionDrainingRecord().apiKey());
+        assertEquals(32, new RemovePartitionRecord().apiKey());
         assertEquals(0, MetadataRecordType.PARTITION_DRAINING_RECORD.highestSupportedVersion());
         assertEquals(0, MetadataRecordType.REMOVE_PARTITION_RECORD.highestSupportedVersion());
         assertEquals(1, MetadataRecordType.TOPIC_RECORD.highestSupportedVersion());

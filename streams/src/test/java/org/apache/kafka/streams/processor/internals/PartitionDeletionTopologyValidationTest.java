@@ -240,7 +240,7 @@ public class PartitionDeletionTopologyValidationTest {
         repartitionTopics.setup();
         final Cluster fullMetadata = metadata.withPartitions(repartitionTopics.topicPartitionsInfo());
 
-        final Map<Subtopology, TopicsInfo> topicGroups = application.subtopologyTopicsInfoMapExcluding(Collections.emptySet());
+        final Map<Subtopology, TopicsInfo> topicGroups = application.subtopologyTopicsInfoMap();
         final Map<Subtopology, Set<String>> sourceTopicsByGroup = new HashMap<>();
         for (final Map.Entry<Subtopology, TopicsInfo> entry : topicGroups.entrySet()) {
             sourceTopicsByGroup.put(entry.getKey(), entry.getValue().sourceTopics);
@@ -249,7 +249,7 @@ public class PartitionDeletionTopologyValidationTest {
 
         final Map<Subtopology, Set<TaskId>> tasksForTopicGroup = new HashMap<>();
         for (final TaskId task : partitionsForTask.keySet()) {
-            tasksForTopicGroup.computeIfAbsent(new Subtopology(task.subtopology(), task.topologyName()), subtopology -> new HashSet<>()).add(task);
+            tasksForTopicGroup.computeIfAbsent(new Subtopology(task.subtopology()), subtopology -> new HashSet<>()).add(task);
         }
         final ChangelogTopics changelogTopics = new ChangelogTopics(internalTopicManager, topicGroups, tasksForTopicGroup, LOG_PREFIX);
         changelogTopics.setup();

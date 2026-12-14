@@ -14,7 +14,7 @@
 // limitations under the License.
 
 {
-  "apiKey": 30,
+  "apiKey": 31,
   "type": "metadata",
   "name": "PartitionDrainingRecord",
   "validVersions": "0",

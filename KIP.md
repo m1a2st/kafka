@@ -1659,8 +1659,8 @@ AlterClientQuotas and DescribeClientQuotas interfaces; no new quota key is intro
 |--------|--------:|----------------|-------------------|---------------|
 | TopicRecord | 2 | `0` → `0-1` | `0+` | Version 1 adds the list of removed partitions as tag 0. |
 | PartitionRecord | 3 | `0-2` → `0-3` | `0+` | Version 3 adds the start leader epoch as tag 3 and the start offset as tag 4. |
-| PartitionDrainingRecord | 29 | New `0` | `0+` | Persist the drain of one partition: deadline or cancellation, write fence, leader confirmation, seal and final offset. |
-| RemovePartitionRecord | 30 | New `0` | `0+` | Permanently remove one partition and record its final offset. |
+| PartitionDrainingRecord | 31 | New `0` | `0+` | Persist the drain of one partition: deadline or cancellation, write fence, leader confirmation, seal and final offset. |
+| RemovePartitionRecord | 32 | New `0` | `0+` | Permanently remove one partition and record its final offset. |
 
 The controller writes `TopicRecord` version 1 and `PartitionRecord` version 3 when the metadata version
 supports partition deletion, and the earlier versions otherwise, as it already selects the `PartitionRecord`
@@ -1759,7 +1759,7 @@ empty log for the partition starts the log there. `PartitionChangeRecord` change
 ]
 ```
 
-#### PartitionDrainingRecord (Record ID 30)
+#### PartitionDrainingRecord (Record ID 31)
 
 Holds the complete drain state of one partition. The controller writes it when `DeletePartitionsRequest` is
 accepted and again each time the drain advances: when it fences the partition's writes, records a leader
@@ -1769,7 +1769,7 @@ reopens the partition before removal; the cancellation is replayed and snapshott
 
 ```json
 {
-  "apiKey": 30,
+  "apiKey": 31,
   "type": "metadata",
   "name": "PartitionDrainingRecord",
   "validVersions": "0",
@@ -1829,7 +1829,7 @@ reopens the partition before removal; the cancellation is replayed and snapshott
 }
 ```
 
-#### RemovePartitionRecord (Record ID 31)
+#### RemovePartitionRecord (Record ID 32)
 
 Written by the controller for a sealed partition whose final offset is recorded, once every higher retained
 ID of the topic has been removed. It permanently removes the partition from all metadata images. Replay adds
@@ -1838,7 +1838,7 @@ that the partition registration had when it was removed.
 
 ```json
 {
-  "apiKey": 31,
+  "apiKey": 32,
   "type": "metadata",
   "name": "RemovePartitionRecord",
   "validVersions": "0",

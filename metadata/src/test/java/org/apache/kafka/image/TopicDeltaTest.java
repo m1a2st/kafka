@@ -642,7 +642,7 @@ public class TopicDeltaTest {
         TopicRecord record = new TopicRecord().setName(TOPIC_NAME).setTopicId(TOPIC_ID);
         record.removedPartitions().add(new TopicRecord.RemovedPartition().setPartitionId(3).setFinalOffset(30L).setFinalLeaderEpoch(4));
         record.removedPartitions().add(new TopicRecord.RemovedPartition().setPartitionId(2).setFinalOffset(20L).setFinalLeaderEpoch(1));
-        TopicDelta delta = TopicDelta.fromRecord(record);
+        TopicDelta delta = TopicDelta.fromRecord(record, null);
         assertEquals(TOPIC_NAME, delta.name());
         assertEquals(TOPIC_ID, delta.id());
         delta.replay(recreated(0, 0, 0L, 0, 1).setPartitionEpoch(0));
@@ -653,7 +653,7 @@ public class TopicDeltaTest {
 
     @Test
     public void testTopicRecordWithoutRemovedPartitions() {
-        TopicDelta delta = TopicDelta.fromRecord(new TopicRecord().setName(TOPIC_NAME).setTopicId(TOPIC_ID));
+        TopicDelta delta = TopicDelta.fromRecord(new TopicRecord().setName(TOPIC_NAME).setTopicId(TOPIC_ID), null);
         assertTrue(delta.apply().removedPartitions().isEmpty());
         assertTrue(delta.apply().partitions().isEmpty());
     }
