@@ -1,0 +1,429 @@
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#    http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import json
+import re
+import time
+
+from ducktape.mark import matrix
+from ducktape.mark.resource import cluster
+from ducktape.services.service import Service
+from ducktape.tests.test import Test
+from ducktape.utils.util import wait_until
+
+from kafkatest.services.kafka import KafkaService, quorum
+from kafkatest.version import DEV_BRANCH
+
+
+class CommandLineHost(Service):
+    """A node on which the test runs the command line clients."""
+
+    ROOT = "/mnt/delete_partitions_scale_in"
+
+    logs = {
+        "command_line_output": {
+            "path": ROOT,
+            "collect_default": True}
+    }
+
+    def __init__(self, context):
+        super(CommandLineHost, self).__init__(context, num_nodes=1)
+
+    def start_node(self, node):
+        node.version = DEV_BRANCH
+        node.account.ssh("mkdir -p %s" % CommandLineHost.ROOT, allow_fail=False)
+
+    def stop_node(self, node):
+        for java_class in ("ConsoleConsumer", "ProducerPerformance"):
+            node.account.kill_java_processes(java_class, clean_shutdown=False, allow_fail=True)
+
+    def clean_node(self, node):
+        self.stop_node(node)
+        node.account.ssh("rm -rf %s" % CommandLineHost.ROOT, allow_fail=True)
+
+
+class DeletePartitionsScaleInTest(Test):
+    """
+    Scales a topic out and back in while its traffic stays the same, and measures at each partition count what
+    the partitions cost:
+
+    - what a broker holds for the topic while it is idle: memory maps of index files, open files and live heap
+    - how a keyed producer batches the same records, and how much broker CPU time the records take
+    - how many offset commit records idle consumer groups write
+
+    The partitions that were added are then deleted. The test checks that the deletion completes while consumer
+    groups are subscribed and that the brokers release what they held for the deleted partitions, and it runs
+    the same measurements once more.
+    """
+
+    TOPIC = "orders"
+    BASELINE_PARTITIONS = 20
+    SCALED_OUT_PARTITIONS = [200, 2000]
+    REPLICATION_FACTOR = 3
+    # The first metadata version that supports the deletion of partitions. It is not a production version yet.
+    METADATA_VERSION = "4.5-IV2"
+    WRITE_GRACE_MS = 5000
+    DRAIN_TIMEOUT_MS = 10000
+
+    NUM_RECORDS = 1200000
+    RECORD_SIZE = 200
+    RECORDS_PER_SEC = 40000
+    COMPRESSION_TYPE = "zstd"
+    KEY_RANGE = 1000000
+
+    CONSUMERS_PER_GROUP = 2
+    COMMIT_WINDOW_SEC = 20
+    MAX_COMMIT_WINDOWS = 6
+
+    PRODUCER_METRICS = [
+        "batch-size-avg",
+        "records-per-request-avg",
+        "compression-rate-avg",
+        "request-rate",
+        "request-size-avg",
+        "record-queue-time-avg",
+        "request-latency-avg",
+        "bufferpool-wait-ratio",
+    ]
+
+    def __init__(self, test_context):
+        super(DeletePartitionsScaleInTest, self).__init__(test_context=test_context)
+        self.kafka = KafkaService(
+            test_context, num_nodes=3, zk=None, controller_num_nodes_override=1,
+            server_prop_overrides=[
+                ["unstable.feature.versions.enable", "true"],
+                # Let the controller advance a deletion every second, and let the brokers delete the files of a
+                # removed partition without the usual delay.
+                ["partition.drain.check.interval.ms", "1000"],
+                ["log.segment.delete.delay.ms", "1000"],
+            ])
+        # Debug logging would dominate the CPU time of the brokers.
+        self.kafka.log_level = "INFO"
+        self.client = CommandLineHost(test_context)
+        # group id -> group protocol
+        self.groups = {}
+
+    def setUp(self):
+        self.kafka.start()
+        self.kafka.upgrade_metadata_version(self.METADATA_VERSION)
+        self.client.start()
+
+    def teardown(self):
+        # A clean shutdown takes long with this many partitions and adds nothing to the test.
+        self.client.stop()
+        for node in self.kafka.nodes:
+            self.kafka.stop_node(node, clean_shutdown=False, timeout_sec=60)
+        self.kafka.stop()
+
+    @cluster(num_nodes=5)
+    @matrix(metadata_quorum=[quorum.isolated_kraft])
+    def test_scale_out_then_scale_in(self, metadata_quorum):
+        self.kafka.create_topic({
+            "topic": self.TOPIC,
+            "partitions": self.BASELINE_PARTITIONS,
+            "replication-factor": self.REPLICATION_FACTOR,
+            "configs": {
+                "min.insync.replicas": 2,
+                "partition.drain.write.grace.ms": self.WRITE_GRACE_MS,
+                "partition.drain.timeout.ms": self.DRAIN_TIMEOUT_MS,
+            }
+        })
+        self._start_consumer_groups()
+
+        stages = [self._measure("baseline", self.BASELINE_PARTITIONS)]
+        for partitions in self.SCALED_OUT_PARTITIONS:
+            self._topics("--alter --topic %s --partitions %d" % (self.TOPIC, partitions))
+            self._wait_for_partition_count(partitions, timeout_sec=120)
+            stages.append(self._measure("scaled-out", partitions))
+
+        deletion = self._delete_partitions(self.BASELINE_PARTITIONS)
+        stages.append(self._measure("scaled-in", self.BASELINE_PARTITIONS))
+
+        results = {"stages": stages, "deletion": deletion}
+        self.logger.info("Results:\n%s" % json.dumps(results, indent=2, sort_keys=True))
+        self.logger.info("Summary:\n%s" % self._summary(stages, deletion))
+
+        baseline, widest, scaled_in = stages[0], stages[-2], stages[-1]
+        assert scaled_in["producer"]["records"] == self.NUM_RECORDS, \
+            "The producer sent %s of %d records after the partitions were deleted" % \
+            (scaled_in["producer"]["records"], self.NUM_RECORDS)
+        # The index files of the deleted partitions must not stay mapped. The slack covers the segments that
+        # the kept partitions and the internal topics may have rolled in the meantime.
+        allowed = baseline["broker"]["index_mmaps"] * 1.2 + 20
+        assert scaled_in["broker"]["index_mmaps"] <= allowed, \
+            "A broker maps %.0f index files after the deletion, compared with %.0f before the topic was scaled out " \
+            "and %.0f at %d partitions" % (scaled_in["broker"]["index_mmaps"], baseline["broker"]["index_mmaps"],
+                                           widest["broker"]["index_mmaps"], widest["partitions"])
+        return results
+
+    # ---- stages
+
+    def _measure(self, name, partitions):
+        self.logger.info("Measuring stage %s with %d partitions" % (name, partitions))
+        # Let the brokers finish the leader elections and the consumer groups their rebalance.
+        time.sleep(15)
+        stage = {"stage": name, "partitions": partitions}
+        stage["broker"] = self._broker_footprint()
+        stage["producer"] = self._produce("%s-%d" % (name, partitions))
+        stage["offset_commit_records_per_sec"] = self._offset_commit_rates()
+        self.logger.info("Stage %s with %d partitions: %s" % (name, partitions, json.dumps(stage, sort_keys=True)))
+        return stage
+
+    def _delete_partitions(self, partitions):
+        started = time.time()
+        self._topics("--alter --topic %s --decrease-partitions-to %d" % (self.TOPIC, partitions))
+        self._wait_for_partition_count(partitions, timeout_sec=600)
+        removed = time.time()
+        for node in self.kafka.nodes:
+            wait_until(lambda: self._topic_directories(node) == partitions, timeout_sec=300, backoff_sec=2,
+                       err_msg="Broker %s did not delete the directories of the removed partitions of %s" %
+                               (node.account.hostname, self.TOPIC))
+        return {
+            "seconds_until_removed": round(removed - started, 1),
+            "seconds_until_files_deleted": round(time.time() - started, 1),
+            "write_grace_ms": self.WRITE_GRACE_MS,
+            "drain_timeout_ms": self.DRAIN_TIMEOUT_MS,
+        }
+
+    # ---- topic
+
+    def _script(self, name):
+        return self.kafka.path.script(name, self.kafka.nodes[0])
+
+    def _run(self, cmd):
+        node = self.client.nodes[0]
+        self.logger.debug("Running %s" % cmd)
+        return "".join(node.account.ssh_capture(cmd, allow_fail=False))
+
+    def _topics(self, arguments):
+        return self._run("%s --bootstrap-server %s %s" %
+                         (self._script("kafka-topics.sh"), self.kafka.bootstrap_servers(), arguments))
+
+    def _partition_counts(self):
+        """The partitions that the topic has, and how many of them are being deleted."""
+        description = self._topics("--describe --topic %s" % self.TOPIC)
+        total = re.search(r"PartitionCount:\s*(\d+)", description)
+        draining = re.search(r"DrainingPartitionCount:\s*(\d+)", description)
+        if total is None:
+            raise Exception("Cannot read the partition count of %s from: %s" % (self.TOPIC, description[:500]))
+        return int(total.group(1)), int(draining.group(1)) if draining else 0
+
+    def _wait_for_partition_count(self, partitions, timeout_sec):
+        wait_until(lambda: self._partition_counts() == (partitions, 0), timeout_sec=timeout_sec, backoff_sec=2,
+                   err_msg="%s did not reach %d partitions with none of them being deleted" % (self.TOPIC, partitions))
+
+    # ---- brokers
+
+    def _int(self, node, cmd):
+        """The number that a command prints last, or 0 if it prints none."""
+        output = "".join(node.account.ssh_capture(cmd, allow_fail=True)).split()
+        try:
+            return int(output[-1])
+        except (IndexError, ValueError):
+            self.logger.warn("No number in the output of %s: %s" % (cmd, " ".join(output)[-500:]))
+            return 0
+
+    def _topic_directories(self, node):
+        return self._int(node, "find %s-* -maxdepth 1 -type d -name '%s-*' 2>/dev/null | wc -l" %
+                         (KafkaService.DATA_LOG_DIR_PREFIX, self.TOPIC))
+
+    def _broker_footprint(self):
+        """What the broker processes hold, as the average of the brokers."""
+        samples = []
+        for node in self.kafka.nodes:
+            pid = self.kafka.pids(node)[0]
+            sample = {
+                "index_mmaps": self._int(node, "grep -cE '/[0-9]{20}\\.(index|timeindex)' /proc/%s/maps" % pid),
+                "mmaps": self._int(node, "wc -l < /proc/%s/maps" % pid),
+                "open_files": self._int(node, "ls /proc/%s/fd | wc -l" % pid),
+                "topic_directories": self._topic_directories(node),
+            }
+            # The histogram of live objects runs a full collection, so its total is the live heap.
+            live_bytes = self._int(node, "jmap -histo:live %s | tail -n 1" % pid)
+            if live_bytes > 0:
+                sample["live_heap_mb"] = live_bytes / (1024.0 * 1024.0)
+            samples.append(sample)
+        return dict((key, round(sum(sample[key] for sample in samples) / float(len(samples)), 1))
+                    for key in samples[0] if all(key in sample for sample in samples))
+
+    def _broker_cpu_seconds(self):
+        """The CPU time that the broker processes have used so far, as the sum of the brokers."""
+        ticks = 0
+        for node in self.kafka.nodes:
+            pid = self.kafka.pids(node)[0]
+            ticks += self._int(node, "awk '{print $14 + $15}' /proc/%s/stat" % pid)
+        return ticks / 100.0
+
+    # ---- producer
+
+    def _produce(self, name):
+        output = "%s/producer-%s.out" % (CommandLineHost.ROOT, name)
+        cmd = "%s --topic %s --num-records %d --record-size %d --throughput %d" % \
+              (self._script("kafka-producer-perf-test.sh"), self.TOPIC, self.NUM_RECORDS, self.RECORD_SIZE,
+               self.RECORDS_PER_SEC)
+        # Random keys spread the records over all partitions, as the keys of a large key space do.
+        cmd += " --key-distribution random --record-key-range %d --print-metrics" % self.KEY_RANGE
+        cmd += " --command-property bootstrap.servers=%s acks=all compression.type=%s client.id=producer-%s" % \
+               (self.kafka.bootstrap_servers(), self.COMPRESSION_TYPE, name)
+        cmd += " > %s 2> %s.err" % (output, output)
+
+        cpu_before = self._broker_cpu_seconds()
+        self._run(cmd)
+        cpu_seconds = self._broker_cpu_seconds() - cpu_before
+        return self._parse_producer_output(self._run("cat %s" % output), cpu_seconds)
+
+    def _parse_producer_output(self, output, broker_cpu_seconds):
+        summary = None
+        metrics = {}
+        for line in output.splitlines():
+            total = re.search(r"(\d+)\D*? records sent, ([\d.]+) records/sec \(([\d.]+) MB/sec\), "
+                              r"([\d.]+) ms avg latency, ([\d.]+) ms max latency, "
+                              r"(\d+) ms 50th, (\d+) ms 95th, (\d+) ms 99th, (\d+) ms 99.9th", line)
+            if total:
+                summary = total
+                continue
+            metric = re.match(r"^(\S+?):(\S+?):\{(.*?)\}\s+:\s+(\S+)\s*$", line)
+            if metric and metric.group(1) in ("producer-metrics", "producer-topic-metrics"):
+                try:
+                    value = float(metric.group(4))
+                except ValueError:
+                    continue
+                if value == value:  # not NaN
+                    metrics[(metric.group(1), metric.group(2))] = value
+        if summary is None:
+            raise Exception("The producer did not print its totals: %s" % output[-2000:])
+
+        records = int(summary.group(1))
+        result = {
+            "records": records,
+            "records_per_sec": round(float(summary.group(2)), 1),
+            "latency_avg_ms": float(summary.group(4)),
+            "latency_p50_ms": int(summary.group(6)),
+            "latency_p95_ms": int(summary.group(7)),
+            "latency_p99_ms": int(summary.group(8)),
+            "latency_p999_ms": int(summary.group(9)),
+            "broker_cpu_sec_per_million_records": round(broker_cpu_seconds * 1000000.0 / records, 1),
+        }
+        for name in self.PRODUCER_METRICS:
+            if ("producer-metrics", name) in metrics:
+                result[name] = round(metrics[("producer-metrics", name)], 3)
+        sent_bytes = metrics.get(("producer-topic-metrics", "byte-total"))
+        sent_records = metrics.get(("producer-topic-metrics", "record-send-total"))
+        if sent_bytes and sent_records:
+            result["bytes_per_record"] = round(sent_bytes / sent_records, 1)
+        return result
+
+    # ---- consumer groups
+
+    def _start_consumer_groups(self):
+        """
+        Start one consumer group for each group protocol. The groups get IDs that the group coordinator stores
+        in different partitions of the offsets topic, so that the records of each group can be counted.
+        """
+        offsets_partitions = self.kafka.num_nodes  # offsets.topic.num.partitions of the system tests
+        taken = set()
+        for protocol in ("classic", "consumer"):
+            suffix = 0
+            while True:
+                group = "scale-in-%s-%d" % (protocol, suffix)
+                if self._offsets_partition(group, offsets_partitions) not in taken:
+                    break
+                suffix += 1
+            taken.add(self._offsets_partition(group, offsets_partitions))
+            self.groups[group] = protocol
+
+        node = self.client.nodes[0]
+        for group, protocol in self.groups.items():
+            for index in range(self.CONSUMERS_PER_GROUP):
+                # A short metadata age lets the classic group notice a change of the partition count quickly.
+                cmd = "nohup %s --bootstrap-server %s --topic %s --group %s" % \
+                      (self._script("kafka-console-consumer.sh"), self.kafka.bootstrap_servers(), self.TOPIC, group)
+                cmd += " --command-property group.protocol=%s --command-property metadata.max.age.ms=5000" % protocol
+                cmd += " --command-property client.id=%s-%d" % (group, index)
+                cmd += " > /dev/null 2>> %s/consumer-%s-%d.err < /dev/null &" % (CommandLineHost.ROOT, group, index)
+                node.account.ssh(cmd, allow_fail=False)
+        wait_until(lambda: len(self._offsets_log_end()) == offsets_partitions, timeout_sec=120, backoff_sec=2,
+                   err_msg="The offsets topic was not created")
+
+    @staticmethod
+    def _offsets_partition(group, offsets_partitions):
+        """The partition of the offsets topic that holds a group: abs(groupId.hashCode()) % partitions."""
+        hash_code = 0
+        for character in group:
+            hash_code = (31 * hash_code + ord(character)) & 0xFFFFFFFF
+        if hash_code & 0x80000000:
+            hash_code -= 1 << 32
+        if hash_code == -(1 << 31):
+            return 0
+        return abs(hash_code) % offsets_partitions
+
+    def _offsets_log_end(self):
+        """The log end offset of each partition of the offsets topic."""
+        output = self._run("%s --bootstrap-server %s --topic __consumer_offsets 2>/dev/null || true" %
+                           (self._script("kafka-get-offsets.sh"), self.kafka.bootstrap_servers()))
+        offsets = {}
+        for line in output.splitlines():
+            parts = line.strip().split(":")
+            if len(parts) == 3 and parts[0] == "__consumer_offsets" and parts[2].isdigit():
+                offsets[int(parts[1])] = int(parts[2])
+        return offsets
+
+    def _offset_commit_rates(self):
+        """
+        The records that each group appends to the offsets topic every second while it reads nothing. A window
+        is repeated until two windows in a row agree, so that the records of a rebalance are not counted.
+        """
+        offsets_partitions = self.kafka.num_nodes
+        previous_rates = None
+        rates = {}
+        start_offsets, start = self._offsets_log_end(), time.time()
+        for _ in range(self.MAX_COMMIT_WINDOWS):
+            time.sleep(self.COMMIT_WINDOW_SEC)
+            end_offsets, end = self._offsets_log_end(), time.time()
+            rates = {}
+            for group, protocol in self.groups.items():
+                partition = self._offsets_partition(group, offsets_partitions)
+                appended = end_offsets.get(partition, 0) - start_offsets.get(partition, 0)
+                rates[protocol] = round(appended / (end - start), 1)
+            if previous_rates is not None and all(
+                    abs(rates[protocol] - previous_rates[protocol]) <= max(0.3 * max(rates[protocol], previous_rates[protocol]), 2.0)
+                    for protocol in rates):
+                break
+            previous_rates = rates
+            start_offsets, start = end_offsets, end
+        return rates
+
+    # ---- report
+
+    def _summary(self, stages, deletion):
+        columns = [
+            ("stage", lambda stage: stage["stage"]),
+            ("partitions", lambda stage: stage["partitions"]),
+            ("index mmaps", lambda stage: stage["broker"].get("index_mmaps")),
+            ("open files", lambda stage: stage["broker"].get("open_files")),
+            ("live heap MB", lambda stage: stage["broker"].get("live_heap_mb")),
+            ("batch bytes", lambda stage: stage["producer"].get("batch-size-avg")),
+            ("bytes/record", lambda stage: stage["producer"].get("bytes_per_record")),
+            ("records/request", lambda stage: stage["producer"].get("records-per-request-avg")),
+            ("p99 ms", lambda stage: stage["producer"].get("latency_p99_ms")),
+            ("broker CPU s/M records", lambda stage: stage["producer"].get("broker_cpu_sec_per_million_records")),
+            ("commits/s classic", lambda stage: stage["offset_commit_records_per_sec"].get("classic")),
+            ("commits/s consumer", lambda stage: stage["offset_commit_records_per_sec"].get("consumer")),
+        ]
+        lines = [" | ".join(name for name, _ in columns)]
+        for stage in stages:
+            lines.append(" | ".join(str(value(stage)) for _, value in columns))
+        lines.append("deletion: %s" % json.dumps(deletion, sort_keys=True))
+        return "\n".join(lines)
