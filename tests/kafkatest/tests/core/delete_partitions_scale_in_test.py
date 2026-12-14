@@ -535,8 +535,11 @@ class DeletePartitionsScaleInTest(Test):
 
     def _wait_until_rebalanced(self, members, partitions, live_members):
         """
-        Wait until the given number of members are running, they own every partition exactly once and none of
-        them has printed an event for a while. Returns the events of the members.
+        Wait until the given number of members are running, they own every partition exactly once and in equal
+        shares, and none of them has printed an event for a while. Returns the events of the members.
+
+        The shares have to be equal because a member that starts first owns every partition before the others
+        have joined: at that point each partition has an owner, but the group is still going to move them.
         """
         deadline = time.time() + self.REBALANCE_TIMEOUT_SEC
         state = "no events"
@@ -550,6 +553,7 @@ class DeletePartitionsScaleInTest(Test):
             state = "%d members are running and own %s partitions" % (len(live), [len(o) for o in owned])
             if len(live) == live_members and sum(len(o) for o in owned) == partitions and \
                     len(set().union(*owned)) == partitions and \
+                    max(len(o) for o in owned) - min(len(o) for o in owned) <= 1 and \
                     time.time() * 1000 - max(timestamps) >= self.REBALANCE_QUIET_SEC * 1000:
                 return events
             time.sleep(1)
