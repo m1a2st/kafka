@@ -102,6 +102,10 @@ class DeletePartitionsScaleInTest(Test):
     REBALANCE_QUIET_SEC = 3
     REBALANCE_TIMEOUT_SEC = 120
 
+    # The tuning that test_tuning_at_each_partition_count tries. The first value of each list is the default.
+    TUNED_LINGER_MS = [5, 50, 500]
+    TUNED_REPLICA_FETCHERS = [1, 4]
+
     PRODUCER_METRICS = [
         "batch-size-avg",
         "records-per-request-avg",
@@ -183,6 +187,57 @@ class DeletePartitionsScaleInTest(Test):
             "A broker maps %.0f index files after the deletion, compared with %.0f before the topic was scaled out " \
             "and %.0f at %d partitions" % (scaled_in["broker"]["index_mmaps"], baseline["broker"]["index_mmaps"],
                                            widest["broker"]["index_mmaps"], widest["partitions"])
+        return results
+
+    @cluster(num_nodes=5)
+    @matrix(metadata_quorum=[quorum.isolated_kraft])
+    def test_tuning_at_each_partition_count(self, metadata_quorum):
+        """
+        Sends the same traffic at each partition count with every combination of a longer linger time of the
+        producer and more replica fetcher threads of the brokers, to tell how much of the cost of the partitions
+        such tuning takes away. The producer has the large buffer in every run, and the consumer groups of the
+        other test read the records meanwhile.
+        """
+        self.kafka.create_topic({
+            "topic": self.TOPIC,
+            "partitions": self.BASELINE_PARTITIONS,
+            "replication-factor": self.REPLICATION_FACTOR,
+            "configs": {"min.insync.replicas": 2}
+        })
+        self._start_consumer_groups()
+        self._produce("warm-up")
+
+        stages = []
+        for partitions in [self.BASELINE_PARTITIONS] + self.SCALED_OUT_PARTITIONS:
+            if partitions != self.BASELINE_PARTITIONS:
+                self._topics("--alter --topic %s --partitions %d" % (self.TOPIC, partitions))
+                self._wait_for_partition_count(partitions, timeout_sec=120)
+            for node in self.kafka.nodes:
+                wait_until(lambda: self._topic_directories(node) == partitions, timeout_sec=300, backoff_sec=2,
+                           err_msg="Broker %s did not create the directories of the %d partitions of %s" %
+                                   (node.account.hostname, partitions, self.TOPIC))
+            # Let the brokers finish the leader elections and the consumer groups their rebalance.
+            time.sleep(15)
+
+            runs = []
+            fetchers = self.TUNED_REPLICA_FETCHERS[0]
+            for target in self.TUNED_REPLICA_FETCHERS:
+                threads = self._set_replica_fetchers(fetchers, target)
+                fetchers = target
+                for linger_ms in self.TUNED_LINGER_MS:
+                    run = self._produce("tuning-%d-fetchers-%d-linger-%d" % (partitions, fetchers, linger_ms),
+                                        buffer_memory=self.LARGE_BUFFER_MEMORY, properties={"linger.ms": linger_ms})
+                    run["replica_fetchers"] = fetchers
+                    run["replica_fetcher_threads"] = threads
+                    run["linger_ms"] = linger_ms
+                    # Each run is logged when it ends, so that the runs of a test that fails later are not lost.
+                    self.logger.info("Tuning run with %d partitions: %s" % (partitions, json.dumps(run, sort_keys=True)))
+                    runs.append(run)
+            self._set_replica_fetchers(fetchers, self.TUNED_REPLICA_FETCHERS[0])
+            stages.append({"partitions": partitions, "runs": runs})
+
+        results = {"stages": stages}
+        self.logger.info("Results:\n%s" % json.dumps(results, indent=2, sort_keys=True))
         return results
 
     # ---- stages
@@ -302,9 +357,37 @@ class DeletePartitionsScaleInTest(Test):
             ticks += self._int(node, "awk '{print $14 + $15}' /proc/%s/stat" % pid)
         return ticks / 100.0
 
+    def _replica_fetcher_threads(self, node):
+        return self._int(node, "jstack %s | grep -c '^\"ReplicaFetcherThread-'" % self.kafka.pids(node)[0])
+
+    def _set_replica_fetchers(self, current, target):
+        """
+        Change num.replica.fetchers of all brokers from the current value to the target while the brokers run.
+        A broker accepts at most twice and at least half of the value that it has, so the value is changed in
+        steps. Returns the replica fetcher threads that a broker runs afterwards, as the average of the brokers.
+        """
+        # A broker fetches from each of the other brokers with as many threads as have partitions to fetch.
+        leaders = self.kafka.num_nodes - 1
+        while current != target:
+            current = min(target, current * 2) if target > current else max(target, (current + 1) // 2)
+            self._run("%s --bootstrap-server %s --entity-type brokers --entity-default --alter "
+                      "--add-config num.replica.fetchers=%d" %
+                      (self._script("kafka-configs.sh"), self.kafka.bootstrap_servers(), current))
+            wait_until(lambda: all(leaders * (current // 2) < self._replica_fetcher_threads(node) <= leaders * current
+                                   for node in self.kafka.nodes),
+                       timeout_sec=90, backoff_sec=2,
+                       err_msg="The brokers did not change to %d replica fetchers for each leader" % current)
+            wait_until(lambda: re.search(r"\bPartition: \d+", self._topics("--describe --under-replicated-partitions")) is None,
+                       timeout_sec=120, backoff_sec=2,
+                       err_msg="Partitions stayed under-replicated after the change to %d replica fetchers" % current)
+        # Let the fetchers that were restarted catch up before the next run.
+        time.sleep(5)
+        threads = [self._replica_fetcher_threads(node) for node in self.kafka.nodes]
+        return round(sum(threads) / float(len(threads)), 1)
+
     # ---- producer
 
-    def _produce(self, name, buffer_memory=None):
+    def _produce(self, name, buffer_memory=None, properties=None):
         output = "%s/producer-%s.out" % (CommandLineHost.ROOT, name)
         cmd = "%s --topic %s --num-records %d --record-size %d --throughput %d" % \
               (self._script("kafka-producer-perf-test.sh"), self.TOPIC, self.NUM_RECORDS, self.RECORD_SIZE,
@@ -317,6 +400,8 @@ class DeletePartitionsScaleInTest(Test):
                (self.kafka.bootstrap_servers(), self.COMPRESSION_TYPE, name)
         if buffer_memory is not None:
             cmd += " buffer.memory=%d" % buffer_memory
+        for key, value in sorted((properties or {}).items()):
+            cmd += " %s=%s" % (key, value)
         cmd += " > %s 2> %s.err" % (output, output)
 
         cpu_before = self._broker_cpu_seconds()
