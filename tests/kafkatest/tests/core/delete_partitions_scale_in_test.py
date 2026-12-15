@@ -58,6 +58,45 @@ class RebalanceTimeout(Exception):
     pass
 
 
+# Reads the lines that a console consumer prints for its records, "CreateTime:<milliseconds>", and counts for each
+# second in which records were created how many of them arrived after how many milliseconds. The counts are
+# appended to a file every second as lines of "<second of creation> <milliseconds> <records>". The milliseconds
+# are exact below 100 and are rounded down to two digits above.
+LATENCY_RECORDER = """
+import collections, sys, threading, time
+
+counts = collections.Counter()
+lock = threading.Lock()
+
+def write():
+    out = open(sys.argv[1], "a")
+    while True:
+        time.sleep(1)
+        with lock:
+            lines = ["%d %d %d" % (second, ms, records) for (second, ms), records in counts.items()]
+            counts.clear()
+        if lines:
+            out.write("\\n".join(lines) + "\\n")
+            out.flush()
+
+threading.Thread(target=write, daemon=True).start()
+for line in sys.stdin:
+    if not line.startswith("CreateTime:"):
+        continue
+    try:
+        created = int(line[11:])
+    except ValueError:
+        continue
+    ms = max(0, int(time.time() * 1000) - created)
+    digits = len(str(ms))
+    if digits > 2:
+        ms -= ms % 10 ** (digits - 2)
+    with lock:
+        counts[(created // 1000, ms)] += 1
+time.sleep(2)
+"""
+
+
 class DeletePartitionsScaleInTest(Test):
     """
     Scales a topic out and back in while its traffic stays the same, and measures at each partition count what
@@ -329,6 +368,78 @@ class DeletePartitionsScaleInTest(Test):
                                           buffer_memory=self.LARGE_BUFFER_MEMORY))
 
         results = {"steps": steps}
+        self.logger.info("Results:\n%s" % json.dumps(results, indent=2, sort_keys=True))
+        return results
+
+    @cluster(num_nodes=5)
+    @matrix(metadata_quorum=[quorum.isolated_kraft])
+    def test_latency_of_producer_and_consumers(self, metadata_quorum):
+        """
+        Scales the topic out and back in as test_scale_out_then_scale_in does, and measures at each partition
+        count the latency on both sides: how long the producer waits for the acknowledgement of a record, and how
+        long after its creation a record arrives at the consumers of each group protocol. It also measures the
+        CPU time of the consumers. The producer runs with its default configuration and with the large buffer.
+
+        The first producer that writes to new partitions is slow for some seconds, so after each expansion a
+        short run writes to the new partitions before the runs that are measured.
+        """
+        self.kafka.create_topic({
+            "topic": self.TOPIC,
+            "partitions": self.BASELINE_PARTITIONS,
+            "replication-factor": self.REPLICATION_FACTOR,
+            "configs": {
+                "min.insync.replicas": 2,
+                "partition.drain.write.grace.ms": self.WRITE_GRACE_MS,
+                "partition.drain.timeout.ms": self.DRAIN_TIMEOUT_MS,
+            }
+        })
+        self._start_consumer_groups(record_latency=True)
+        self._produce("warm-up")
+
+        runs = []
+
+        def produce(stage, partitions, producer, **arguments):
+            run = {"stage": stage, "partitions": partitions, "producer": producer}
+            consumer_cpu = self._consumer_cpu_seconds()
+            run["created_from"] = time.time()
+            run.update(self._produce("latency-%s-%d-%s" % (stage, partitions, producer.replace(" ", "-")), **arguments))
+            run["created_until"] = time.time()
+            # Let the consumers read the last records before their CPU time is taken.
+            time.sleep(3)
+            run["consumer_cpu_sec_per_million_records"] = round(
+                (self._consumer_cpu_seconds() - consumer_cpu) * 1000000.0 / run["records"], 1)
+            self.logger.info("Latency run: %s" % json.dumps(run, sort_keys=True))
+            runs.append(run)
+
+        def stage(name, partitions, new_partitions):
+            # Let the brokers finish the leader elections and the consumer groups their rebalance.
+            time.sleep(15)
+            self._broker_footprint()
+            if new_partitions:
+                produce(name, partitions, "first write", num_records=self.NUM_RECORDS // 6)
+            produce(name, partitions, "default")
+            produce(name, partitions, "large buffer", buffer_memory=self.LARGE_BUFFER_MEMORY)
+
+        stage("baseline", self.BASELINE_PARTITIONS, False)
+        for partitions in self.SCALED_OUT_PARTITIONS:
+            self._topics("--alter --topic %s --partitions %d" % (self.TOPIC, partitions))
+            self._wait_for_partition_count(partitions, timeout_sec=120)
+            for node in self.kafka.nodes:
+                wait_until(lambda: self._topic_directories(node) == partitions, timeout_sec=300, backoff_sec=2,
+                           err_msg="Broker %s did not create the directories of the %d partitions of %s" %
+                                   (node.account.hostname, partitions, self.TOPIC))
+            stage("scaled-out", partitions, True)
+        deletion = self._delete_partitions(self.BASELINE_PARTITIONS)
+        stage("scaled-in", self.BASELINE_PARTITIONS, False)
+
+        # The recorders write every second.
+        time.sleep(5)
+        recorded = self._recorded_latency()
+        for run in runs:
+            run["consumers"] = dict(
+                (protocol, self._latency_between(seconds, run["created_from"], run["created_until"]))
+                for protocol, seconds in recorded.items())
+        results = {"runs": runs, "deletion": deletion}
         self.logger.info("Results:\n%s" % json.dumps(results, indent=2, sort_keys=True))
         return results
 
@@ -609,10 +720,13 @@ class DeletePartitionsScaleInTest(Test):
 
     # ---- consumer groups
 
-    def _start_consumer_groups(self):
+    def _start_consumer_groups(self, record_latency=False):
         """
         Start one consumer group for each group protocol. The groups get IDs that the group coordinator stores
         in different partitions of the offsets topic, so that the records of each group can be counted.
+
+        With record_latency, each consumer prints the timestamp of each record instead of its value, and a
+        recorder counts how long after their creation the records arrive.
         """
         offsets_partitions = self.kafka.num_nodes  # offsets.topic.num.partitions of the system tests
         taken = set()
@@ -627,17 +741,79 @@ class DeletePartitionsScaleInTest(Test):
             self.groups[group] = protocol
 
         node = self.client.nodes[0]
+        recorder = "%s/latency_recorder.py" % CommandLineHost.ROOT
+        if record_latency:
+            node.account.create_file(recorder, LATENCY_RECORDER)
         for group, protocol in self.groups.items():
             for index in range(self.CONSUMERS_PER_GROUP):
                 # A short metadata age lets the classic group notice a change of the partition count quickly.
-                cmd = "nohup %s --bootstrap-server %s --topic %s --group %s" % \
+                cmd = "%s --bootstrap-server %s --topic %s --group %s" % \
                       (self._script("kafka-console-consumer.sh"), self.kafka.bootstrap_servers(), self.TOPIC, group)
                 cmd += " --command-property group.protocol=%s --command-property metadata.max.age.ms=5000" % protocol
                 cmd += " --command-property client.id=%s-%d" % (group, index)
-                cmd += " > /dev/null 2>> %s/consumer-%s-%d.err < /dev/null &" % (CommandLineHost.ROOT, group, index)
+                errors = "%s/consumer-%s-%d.err" % (CommandLineHost.ROOT, group, index)
+                if record_latency:
+                    cmd += " --formatter-property print.timestamp=true --formatter-property print.value=false"
+                    cmd = "nohup sh -c '%s 2>> %s | python3 -u %s %s/latency-%s-%d.txt' > /dev/null 2>&1 < /dev/null &" % \
+                          (cmd, errors, recorder, CommandLineHost.ROOT, protocol, index)
+                else:
+                    cmd = "nohup %s > /dev/null 2>> %s < /dev/null &" % (cmd, errors)
                 node.account.ssh(cmd, allow_fail=False)
         wait_until(lambda: len(self._offsets_log_end()) == offsets_partitions, timeout_sec=120, backoff_sec=2,
                    err_msg="The offsets topic was not created")
+
+    def _consumer_cpu_seconds(self):
+        """The CPU time that the console consumers have used so far, as the sum of the consumers."""
+        node = self.client.nodes[0]
+        ticks = 0
+        for pid in node.account.ssh_capture("jcmd | awk '/ConsoleConsumer/ { print $1 }'", allow_fail=True):
+            if pid.strip().isdigit():
+                ticks += self._int(node, "awk '{print $14 + $15}' /proc/%s/stat" % pid.strip())
+        return ticks / 100.0
+
+    def _recorded_latency(self):
+        """What the latency recorders have written: group protocol -> second of creation -> milliseconds -> records."""
+        output = self._run("for f in %s/latency-*.txt; do echo \"#file $f\"; cat $f 2>/dev/null; done" %
+                           CommandLineHost.ROOT)
+        recorded = {}
+        seconds = None
+        for line in output.splitlines():
+            if line.startswith("#file "):
+                protocol = re.search(r"latency-([a-z]+)-\d+\.txt", line)
+                seconds = recorded.setdefault(protocol.group(1), {}) if protocol else None
+                continue
+            parts = line.split()
+            if seconds is None or len(parts) != 3:
+                continue
+            try:
+                second, ms, records = int(parts[0]), int(parts[1]), int(parts[2])
+            except ValueError:
+                continue
+            latencies = seconds.setdefault(second, {})
+            latencies[ms] = latencies.get(ms, 0) + records
+        return recorded
+
+    @staticmethod
+    def _latency_between(seconds, start, end):
+        """The latency of the records that were created from start to end, out of what one group has recorded."""
+        merged = {}
+        for second in range(int(start), int(end) + 1):
+            for ms, records in seconds.get(second, {}).items():
+                merged[ms] = merged.get(ms, 0) + records
+        total = sum(merged.values())
+        if total == 0:
+            return {"records": 0}
+        result = {"records": total,
+                  "avg_ms": round(sum(ms * records for ms, records in merged.items()) / float(total), 1),
+                  "max_ms": max(merged)}
+        for name, fraction in (("p50_ms", 0.5), ("p95_ms", 0.95), ("p99_ms", 0.99)):
+            seen = 0
+            for ms in sorted(merged):
+                seen += merged[ms]
+                if seen >= fraction * total:
+                    result[name] = ms
+                    break
+        return result
 
     @staticmethod
     def _offsets_partition(group, offsets_partitions):
