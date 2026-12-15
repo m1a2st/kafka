@@ -19,13 +19,65 @@ StackOverflow question "[How to decrease number partitions Kafka
 topic?](https://stackoverflow.com/questions/45497878/how-to-decrease-number-partitions-kafka-topic)" has
 accumulated 37 votes and over 50,000 views, indicating sustained real-world demand.
 
-The only workaround today is to delete and recreate the topic, which causes:
+Increasing the partition count is therefore a decision that cannot be taken back. A topic that was expanded
+for a traffic peak, for consumer parallelism, or by mistake keeps its partitions after the reason is gone.
+An operator has three options today:
 
-- Complete data loss of all unconsumed messages across all partitions (not just the ones being removed)
-- Consumer group offset reset across all consumer groups
-- Hard failures in downstream systems (Kafka Streams, Connect, MirrorMaker)
-- Loss of ACLs, configs, and quotas that must be manually re-applied
-- Operational disruption requiring coordinated downtime
+| Option | Who has to act | What it costs |
+|--------|----------------|---------------|
+| Keep the partition count and tune the clients | The owner of every producing and consuming application | Every application is reconfigured and restarted. Larger batches are paid for with latency. The partition count, and every limit and charge tied to it, stays as it is. |
+| Create a topic with fewer partitions and migrate to it | The cluster operator and the owner of every producing and consuming application | Every client changes its topic name, and the switch is coordinated between them. Committed offsets do not carry over. Topic configurations, and ACLs that name the topic, are created again. Both topics hold data until the old one is deleted. |
+| Delete the topic and create it again | The cluster operator | The unconsumed records of all partitions are lost, not only those of the partitions to be removed. The committed offsets of every consumer group are deleted. Topic configurations are created again. Downstream systems (Kafka Streams, Connect, MirrorMaker) fail, and the change requires coordinated downtime. |
+
+None of these reduces the partition count of the topic in place. The first leaves it as it is. The other
+two replace the whole topic, including the partitions and the data that a reduction would not touch. The
+first two are discussed further under Rejected Alternatives.
+
+### What an Over-Partitioned Topic Costs
+
+A system test of this proposal measures one topic with 20 partitions, after it is expanded to 200 and then
+to 2,000 partitions, and after the 1,980 added partitions are deleted again.
+
+The fixed cost of a partition is small. An idle partition replica added two memory-mapped index files, one
+open file and about 30 KB of heap to its broker, and the 1,980 added partitions raised the idle CPU usage of
+the three brokers together from 0.1 to 0.2 cores. What does grow with the partition count without any
+traffic is group state: a consumer that commits automatically writes one offset for every assigned
+partition every `auto.commit.interval.ms`, whether or not its position moved. An idle group wrote 4 offset
+commits per second with 20 partitions, 44 with 200 and about 400 with 2,000.
+
+The larger cost comes with traffic. A producer fills one batch per partition and sends it after
+`linger.ms`, so the same traffic spread over ten times the partitions arrives in batches that hold a
+fraction of the records. Every batch carries a fixed header and is compressed on its own, the leader
+appends and replicates each batch separately, and a consumer fetches and decompresses each one. The same
+records then take more bytes, more CPU time on brokers and consumers, and longer to arrive. The table shows
+the same traffic on the same topic at three of the stages, as the range of three runs:
+
+| Same traffic, same topic                           | 20 partitions | 200 partitions | Back to 20 partitions |
+|----------------------------------------------------|---------------|----------------|-----------------------|
+| Records per batch                                  | 13            | 2.2–2.3        | 13                    |
+| Bytes sent per record                              | 145           | 184–185        | 145                   |
+| Broker CPU seconds per million records             | 62–64         | 152–156        | 55–62                 |
+| Consumer CPU seconds per million records           | 29            | 51–54          | 27–31                 |
+| Median latency from send to acknowledgement        | 6 ms          | 45–46 ms       | 5–6 ms                |
+| Median latency from record creation to consumption | 6 ms          | 45–46 ms       | 6 ms                  |
+
+With ten times the partitions the same traffic takes about 27% more bytes, 2.4 times the broker CPU time,
+1.8 times the consumer CPU time and 7.5 times the median latency, for producers and consumers alike.
+Deleting the added partitions returns the same topic to its original values while its consumer groups stay
+subscribed, and no record is lost.
+
+The partition count also meets the memory limit of the producer. Each batch in progress holds a buffer of
+`batch.size`, 16 KB by default, so the batches for 2,000 partitions can hold 31 MB of the default 32 MB
+`buffer.memory`. With 2,000 partitions the default producer spent 94% of the time waiting for buffer space
+and delivered between 3,700 and 5,100 of the 40,000 records per second.
+
+The test sends 40,000 records of 200 bytes per second with uniformly distributed keys, zstd compression and
+`acks=all`, and otherwise the default producer configuration, to a topic with replication factor 3 on three
+brokers. Two consumer groups of two consumers each, one using the classic and one the consumer group
+protocol, read the topic throughout, and both received every record. Broker CPU time is the total of the
+three brokers and includes replication and serving the consumers; consumer CPU time includes printing a
+line for every record. Brokers and clients run as containers on one 16-core machine, so the absolute values
+belong to that environment. What the test shows is the difference between the stages.
 
 ### Why Kafka Has Never Supported This
 
@@ -84,20 +136,59 @@ rejected unless the caller explicitly allows it, as described under Log Compacti
 ### Use Cases
 
 1. **Capacity right-sizing** — A topic was provisioned with 256 partitions for anticipated load that never
-   materialized. Each idle partition still consumes resources on every broker that hosts a replica: open
-   file handles and memory-mapped indexes for its segments, replica fetching and ISR tracking. It also adds
-   to the controller's metadata and to every metadata response for the topic.
+   materialized. Its traffic is spread over more partitions than it needs, and it pays the costs described
+   under What an Over-Partitioned Topic Costs for as long as the topic exists.
 2. **Over-partition recovery** — An operator accidentally set partition count too high. Today the only fix
-   is to delete the entire topic and recreate it, disrupting all producers and consumers.
-3. **Cost reduction in cloud environments** — Partition count directly affects billing in managed Kafka
-   offerings. Reducing unused partitions saves cost without recreating the topic. Clients must meet the
-   requirements in the compatibility plan: a producer that is not drain-aware keeps selecting the draining
-   partitions and its writes to them fail once the write grace period ends, until it is upgraded or the
-   partitions are removed.
+   is to replace the topic, by migrating to a new one or by deleting and recreating it, which disrupts all
+   producers and consumers.
+3. **Cost and limits in managed services** — Some managed Kafka offerings charge for partitions: Amazon MSK
+   Serverless bills an hourly rate for each partition ([pricing](https://aws.amazon.com/msk/pricing/)), and
+   Confluent Cloud charges per partition-hour on Basic and Standard clusters of organizations created
+   before April 16, 2024
+   ([billing reference](https://docs.confluent.io/cloud/current/billing/legacy-billing.html)). Others limit
+   them: Amazon MSK publishes a recommended and a maximum number of partition replicas for each broker
+   size, and a cluster above the maximum can be prevented from updating its configuration
+   ([best practices](https://docs.aws.amazon.com/msk/latest/developerguide/bestpractices.html)). Partitions
+   that a topic no longer needs count towards both.
 4. **Post-peak scale-down** — A topic was scaled up for a seasonal traffic peak and should be scaled back
-   down afterward, mirroring how brokers and consumer instances are scaled down.
+   down afterward, mirroring how brokers and consumer instances are scaled down. Until then its normal
+   traffic runs in the middle column of the table under What an Over-Partitioned Topic Costs. A topic that
+   was reduced can be expanded again for the next peak, as described under Partition ID Reuse.
 5. **Multi-tenant platform management** — Platform operators need to reclaim resources from tenants whose
    usage has decreased, without forcing a destructive topic recreation.
+
+In every case the clients must meet the requirements in the compatibility plan: a producer that is not
+drain-aware keeps selecting the draining partitions and its writes to them fail once the write grace period
+ends, until it is upgraded or the partitions are removed.
+
+### Related Work
+
+[KIP-694: Support Reducing Partitions for Topics](https://cwiki.apache.org/confluence/display/KAFKA/KIP-694%3A+Support+Reducing+Partitions+for+Topics)
+proposed partition removal in 2020 and is still under discussion. Its outline is the one this proposal
+follows: a `DeletePartitions` RPC, partitions that become read-only before they are deleted, and a
+per-partition field in the Metadata response from which clients learn which partitions to avoid. It
+describes its use case as clusters close to their partition limit, whose topics mostly carry records without
+keys and have short retention. This proposal specifies the cases that it leaves open:
+
+|                                                      | KIP-694 | This proposal |
+|------------------------------------------------------|---------|---------------|
+| Partitions that are removed                          | Not specified | The tail: the highest partition IDs of the topic |
+| Writes in flight when a removal starts               | Not described | Accepted during a write grace period, ten minutes by default, before writes are fenced |
+| Deletion of the data                                 | After a delay passed with the request; immediate by default | After a drain interval configured on the topic, one hour by default, and once the leader has confirmed transaction safety |
+| Transactions, compacted topics, committed offsets, group assignment, tiered storage | Not described | Specified under Clients and Interaction With Other Features |
+| Adding partitions after a removal                    | Not described | Supported, as described under Partition ID Reuse |
+
+The [review of KIP-694](https://mail-archive.com/dev@kafka.apache.org/msg116837.html) on the dev list asked
+what clients that do not know the new field would see, who removes a read-only partition and when, and how
+removal interacts with adding partitions. This proposal answers them under Compatibility Matrix, Partition
+Lifecycle and Partition ID Reuse.
+
+The order of the steps, stop writes, keep serving reads, then remove, is also how Amazon Kinesis Data
+Streams reduces the capacity of a stream.
+[MergeShards](https://docs.aws.amazon.com/kinesis/latest/APIReference/API_MergeShards.html) closes two
+shards to writes and replaces them with one. The closed shards stay readable until their records expire,
+and consumers are expected to read them to the end before they read the new shard
+([resharding](https://docs.aws.amazon.com/streams/latest/dev/kinesis-using-sdk-java-after-resharding.html)).
 
 ## Proposed Changes
 
@@ -2618,12 +2709,46 @@ The system test plan covers long-running and mixed-version operation:
 - Exercise operator tools with cached topology, explicit partition IDs, and stale reset or reassignment
   plans; include surviving-partition reads and writes, and detect removed IDs without partial tool side
   effects.
+- Send the same keyed traffic to a topic before an expansion, after it, and after the added partitions are
+  deleted while consumer groups of both group protocols stay subscribed. Check that every record is
+  consumed, and report batch size, bytes per record, broker and consumer CPU time, and producer and
+  end-to-end latency for each stage. The table under What an Over-Partitioned Topic Costs comes from this
+  test.
 
 ## Rejected Alternatives
 
+### Alternatives to Partition Removal
+
+#### 1. Create a New Topic and Migrate
+
+Create a topic with the smaller partition count, switch producers and consumers to it, and delete the old
+topic. This is what operators do today.
+
+**Rejected**: Every producer and consumer has to be reconfigured for the new topic name, and the switch has
+to be coordinated between them. Committed offsets do not carry over, topic configurations and the ACLs that
+name the topic have to be created again, and both topics hold data until the old one is deleted. It also
+replaces every partition, including those that the reduction would have left untouched. DeletePartitions
+keeps the topic, its name and UUID, and the data, offsets and ordering of the partitions that remain.
+
+#### 2. Keep the Partition Count and Tune the Clients
+
+Leave the topic as it is and compensate in the clients: a longer `linger.ms` on every producer to restore
+the batch size, a larger `buffer.memory` where the producer runs out of buffers, and a larger
+`fetch.min.bytes` or a longer commit interval on every consumer to reduce the number of requests.
+
+**Rejected**: These are client configurations, and a running client does not pick up a new value. The
+operator of the topic cannot apply them: the owner of every producing and consuming application has to
+change its configuration and restart it, and has to do so again when the traffic or the partition count
+changes, because the suitable value depends on the traffic of each partition. The change also trades
+latency for batch size instead of removing the cause. In one run of the system test described under
+Motivation, `linger.ms=50` brought the 200-partition topic back to 148 bytes per record and below the broker
+CPU time of the 20-partition topic, but the median producer latency stayed at 41 ms, against 5 ms with 20
+partitions. The partition count itself, and the limits and charges that managed services tie to it, do not
+change either. Client configuration can accompany a reduction, but it does not replace one.
+
 ### API and Tooling
 
-#### 1. Extend CreatePartitions to Support Decrease
+#### 3. Extend CreatePartitions to Support Decrease
 
 Allow `CreatePartitions` with a target count lower than the active count. Reopening retained draining
 partitions may already use a target lower than the physical retained count; it increases the active count.
@@ -2631,14 +2756,14 @@ partitions may already use a target lower than the physical retained count; it i
 **Rejected**: Violates API semantic contract ("create" implies adding). Introduces deferred behavior into a
 synchronous API. Confusing UX.
 
-#### 2. Config-Driven Deletion (target.partition.count)
+#### 4. Config-Driven Deletion (target.partition.count)
 
 Set a topic config and let the controller converge.
 
 **Rejected**: Configs should be declarative state, not imperative triggers. Hard to observe progress. No
 clear error path. Violates principle that config changes are reversible.
 
-#### 3. Let `--partitions` Reduce the Partition Count
+#### 5. Let `--partitions` Reduce the Partition Count
 
 Let `kafka-topics.sh --alter --partitions` accept a target below the active count and start a drain, so that
 one option sets the partition count in either direction.
@@ -2652,7 +2777,7 @@ tool would have to read the partition count and subtract, and a change of the pa
 read and the request would make it delete a different number of partitions than intended. A target count is
 what the Admin API and the request take, and repeating it has no further effect.
 
-#### 4. Pass the Intervals in the Request
+#### 6. Pass the Intervals in the Request
 
 Carry the write grace period and the drain interval in `DeletePartitionsRequest` instead of reading them
 from topic configurations.
@@ -2668,7 +2793,7 @@ every record has passed its retention time, but the default reduction would then
 default would be undefined for a topic with unlimited retention. An operator who wants that guarantee sets
 `partition.drain.timeout.ms` to the topic's retention time.
 
-#### 5. Remove Partitions With a Second Command
+#### 7. Remove Partitions With a Second Command
 
 Let DeletePartitions only start the drain, and remove the partitions when the operator sends a second
 request, for example after checking consumer lag. No deadline and no periodic check would be needed.
@@ -2680,7 +2805,7 @@ design. The decision stays reversible in this proposal until removal: an operato
 interval that consumers need more time reopens the partitions. An explicit removal request can be added
 later for a drain whose interval is set very long.
 
-#### 6. Report Reopened and Created Partitions in the CreatePartitions Response
+#### 8. Report Reopened and Created Partitions in the CreatePartitions Response
 
 Add fields to `CreatePartitionsResponse`, and accessors to `CreatePartitionsResult`, that tell the caller
 which partitions were reopened with their data and which were created empty.
@@ -2691,18 +2816,7 @@ require that nothing is created, with the existing request and error code.
 
 ### Which Partitions Are Removed and What Happens to Their Data
 
-#### 7. Create a New Topic and Migrate
-
-Create a topic with the smaller partition count, switch producers and consumers to it, and delete the old
-topic. This is what operators do today.
-
-**Rejected**: Every producer and consumer has to be reconfigured for the new topic name, and the switch has
-to be coordinated between them. Committed offsets do not carry over, ACLs, configurations and quotas have to
-be created again, and both topics hold data until the old one is deleted. It also replaces every partition,
-including those that the reduction would have left untouched. DeletePartitions keeps the topic, its name and
-UUID, and the data, offsets and ordering of the partitions that remain.
-
-#### 8. Redistribute Data to Remaining Partitions
+#### 9. Redistribute Data to Remaining Partitions
 
 Move messages from deleted partitions into surviving partitions.
 
@@ -2710,7 +2824,7 @@ Move messages from deleted partitions into surviving partitions.
 partition N into partition M breaks the total order of M. This is not an implementation difficulty — it is a
 semantic impossibility given Kafka's ordering contract.
 
-#### 9. Allow Deleting Arbitrary (Non-Tail) Partitions
+#### 10. Allow Deleting Arbitrary (Non-Tail) Partitions
 
 Specify exact partition IDs to delete (e.g., delete partition 3 and 7).
 
@@ -2719,7 +2833,7 @@ changing the partitioner contract for all producers. Can be added in a future KI
 
 ### Draining
 
-#### 10. No Drain Interval (Immediate Deletion Only)
+#### 11. No Drain Interval (Immediate Deletion Only)
 
 Delete partitions immediately without a draining phase.
 
@@ -2727,7 +2841,7 @@ Delete partitions immediately without a draining phase.
 transaction resolution. However, a drain interval of zero is supported with `partition.drain.timeout.ms=0`;
 the transaction-safety confirmation still applies.
 
-#### 11. Drain Until Consumer Lag = 0
+#### 12. Drain Until Consumer Lag = 0
 
 Monitor consumer group lag and delete when all consumers have caught up.
 
@@ -2735,7 +2849,7 @@ Monitor consumer group lag and delete when all consumers have caught up.
 consumers" is impossible. A stuck consumer would block deletion indefinitely. A fixed drain interval is
 predictable. Can be added as future enhancement.
 
-#### 12. Fence Writes As Soon As the Drain Is Accepted
+#### 13. Fence Writes As Soon As the Drain Is Accepted
 
 Reject writes from the moment the drain record is applied, and let the resulting `NOT_LEADER_OR_FOLLOWER`
 errors trigger the metadata refresh that reroutes producers.
@@ -2754,7 +2868,7 @@ the wait, but a repartitioned batch can arrive after newer records of the same k
 to the new partition, it cannot apply to records with an explicitly chosen partition, and every client
 library would have to implement it.
 
-#### 13. Block Reassignment of Draining Partitions
+#### 14. Block Reassignment of Draining Partitions
 
 Reject `AlterPartitionReassignments` for a draining partition, including cancellation, and reject
 `DeletePartitions` for a partition that is being reassigned.
@@ -2767,7 +2881,7 @@ whole-topic deletion already removes partitions that are being reassigned.
 
 ### Removal Safety
 
-#### 14. Report Transaction Safety in BrokerHeartbeat
+#### 15. Report Transaction Safety in BrokerHeartbeat
 
 Add a tagged array to `BrokerHeartbeatRequest` in which each leader reports, on every heartbeat, whether
 each draining partition it leads is safe to remove. The controller keeps the latest report in memory.
@@ -2781,7 +2895,7 @@ result is written to the metadata log (`AlterPartition`, `AssignReplicasToDirs`)
 carries broker-level state. `ConfirmPartitionDrain` follows that precedent: one request when a partition
 becomes safe, recorded durably, and evaluated off the heartbeat path.
 
-#### 15. Force Removal Without Transaction Safety
+#### 16. Force Removal Without Transaction Safety
 
 Let a request option remove a partition after its deadline without the leader's confirmation, for a
 partition with an open transaction or without a leader.
@@ -2801,7 +2915,7 @@ recreation.
 
 ### Authorization and Topic Policy
 
-#### 16. Authorize DeletePartitions With Topic ALTER
+#### 17. Authorize DeletePartitions With Topic ALTER
 
 Require `ALTER` on the topic, as `CreatePartitions` does, on the grounds that both change the partition
 count.
@@ -2813,7 +2927,7 @@ already delete everything this API can. Requiring both `ALTER` and `DELETE` was 
 rejected: a principal with `DELETE` can already delete the whole topic, so the additional `ALTER` check
 protects nothing and only adds an ACL to manage.
 
-#### 17. Treat Compacted Topics Like Any Other Topic
+#### 18. Treat Compacted Topics Like Any Other Topic
 
 Accept DeletePartitions for a compacted topic without any additional acknowledgement and document the
 consequence.
@@ -2826,7 +2940,7 @@ the shrink or the topic can be rebuilt, and those callers would have no alternat
 
 ### Recreating Removed Partition IDs
 
-#### 18. Never Create a Removed ID Again
+#### 19. Never Create a Removed ID Again
 
 Reject `CreatePartitions` when it would create an ID that was removed, so that a topic UUID and a partition
 number never identify two sets of data.
@@ -2842,7 +2956,7 @@ every request, record and storage key that identifies a partition by topic and n
 Produce, Fetch, offset commits, remote log metadata and the keys of external systems, and existing clients
 would not send it.
 
-#### 19. Start a Recreated Partition at Offset Zero
+#### 20. Start a Recreated Partition at Offset Zero
 
 Create a removed ID again as an unrelated, empty partition that starts at offset 0, and tell the old and the
 new data apart by leader epoch alone: the recreated partition starts at a leader epoch above every leader
@@ -2865,7 +2979,7 @@ are sealed together and removed from the highest ID down, so one sealed partitio
 keep every other sealed partition of its topic from being removed, and every transaction that includes one
 of them from completing.
 
-#### 20. Reject Recreation for Topics With Remote Storage
+#### 21. Reject Recreation for Topics With Remote Storage
 
 Fail `CreatePartitions` with `INVALID_PARTITIONS` when it would create a removed ID again for a topic with
 `remote.storage.enable=true`, so that remote deletion never has to tell removed data from new data.
@@ -2880,7 +2994,7 @@ takes instead of one round trip.
 
 ### Metadata Model
 
-#### 21. Store the Drain State in the Partition Registration
+#### 22. Store the Drain State in the Partition Registration
 
 Add the drain fields to `PartitionRecord` and change them with `PartitionChangeRecord`, as the ISR, the
 leader, the eligible leader replicas, the directories and the reassignment state are.
