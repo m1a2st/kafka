@@ -106,6 +106,21 @@ class DeletePartitionsScaleInTest(Test):
     TUNED_LINGER_MS = [5, 50, 500]
     TUNED_REPLICA_FETCHERS = [1, 4]
 
+    # What test_producer_startup_at_the_largest_partition_count saves about a producer that it observes.
+    OBSERVE_AT_SEC = [3, 7, 12]
+    # The test method has to end before the test runner gives up on it after 30 minutes.
+    TEST_BUDGET_MINUTES = 27
+    JMX_OBJECT_NAMES = [
+        "kafka.network:type=RequestMetrics,name=*,request=Produce",
+        "kafka.network:type=RequestMetrics,name=*,request=FetchFollower",
+        "kafka.network:type=RequestMetrics,name=*,request=FetchConsumer",
+        "kafka.network:type=RequestChannel,name=*",
+        "kafka.network:type=SocketServer,name=*",
+        "kafka.server:type=KafkaRequestHandlerPool,name=*",
+        "kafka.server:type=DelayedOperationPurgatory,name=*,delayedOperation=*",
+        "kafka.server:type=ReplicaManager,name=*",
+    ]
+
     PRODUCER_METRICS = [
         "batch-size-avg",
         "records-per-request-avg",
@@ -237,6 +252,83 @@ class DeletePartitionsScaleInTest(Test):
             stages.append({"partitions": partitions, "runs": runs})
 
         results = {"stages": stages}
+        self.logger.info("Results:\n%s" % json.dumps(results, indent=2, sort_keys=True))
+        return results
+
+    @cluster(num_nodes=5)
+    @matrix(metadata_quorum=[quorum.isolated_kraft])
+    def test_producer_startup_at_the_largest_partition_count(self, metadata_quorum):
+        """
+        Looks into why the producer with the large buffer keeps up with its rate at the largest partition count
+        in test_scale_out_then_scale_in, and falls behind from its first seconds on in
+        test_tuning_at_each_partition_count. The test repeats what test_scale_out_then_scale_in does up to that
+        run, without the idle cost and the rebalances, and then runs the same producer again after each of the
+        things that differ between the two tests. It asserts nothing: it returns the runs, and saves thread dumps
+        and metrics of the producer and of the brokers with the logs.
+        """
+        started = time.time()
+        self.kafka.create_topic({
+            "topic": self.TOPIC,
+            "partitions": self.BASELINE_PARTITIONS,
+            "replication-factor": self.REPLICATION_FACTOR,
+            "configs": {
+                "min.insync.replicas": 2,
+                "partition.drain.write.grace.ms": self.WRITE_GRACE_MS,
+                "partition.drain.timeout.ms": self.DRAIN_TIMEOUT_MS,
+            }
+        })
+        self._start_consumer_groups()
+        self._produce("warm-up")
+
+        steps = []
+
+        def record(step, run):
+            run["step"] = step
+            run["minutes_into_test"] = round((time.time() - started) / 60.0, 1)
+            # Each run is logged when it ends, so that the runs of a test that fails later are not lost.
+            self.logger.info("Startup run %s: %s" % (step, json.dumps(run, sort_keys=True)))
+            steps.append(run)
+
+        def minutes_left():
+            return self.TEST_BUDGET_MINUTES - (time.time() - started) / 60.0
+
+        counts = [self.BASELINE_PARTITIONS] + self.SCALED_OUT_PARTITIONS
+        for partitions in counts:
+            if partitions != self.BASELINE_PARTITIONS:
+                self._topics("--alter --topic %s --partitions %d" % (self.TOPIC, partitions))
+                self._wait_for_partition_count(partitions, timeout_sec=120)
+            time.sleep(15)
+            self._broker_footprint()
+            self._index_mmaps_by_topic(self.kafka.nodes[0])
+            record("%d partitions, default buffer" % partitions, self._produce("startup-%d-default" % partitions))
+            record("%d partitions, large buffer after default buffer" % partitions,
+                   self._produce("startup-%d-large" % partitions, buffer_memory=self.LARGE_BUFFER_MEMORY))
+
+        partitions = counts[-1]
+        record("large buffer after large buffer",
+               self._produce("startup-%d-large-again" % partitions, buffer_memory=self.LARGE_BUFFER_MEMORY))
+        record("large buffer, observed",
+               self._produce_observed("startup-%d-large-observed" % partitions, buffer_memory=self.LARGE_BUFFER_MEMORY))
+        if minutes_left() >= 3.5:
+            time.sleep(60)
+            record("large buffer after 60 idle seconds",
+                   self._produce_observed("startup-%d-large-after-idle" % partitions,
+                                          buffer_memory=self.LARGE_BUFFER_MEMORY))
+        if minutes_left() >= 3.5:
+            self._set_replica_fetchers(1, 2)
+            self._set_replica_fetchers(2, 1)
+            record("large buffer after the replica fetchers were changed and changed back",
+                   self._produce_observed("startup-%d-large-after-fetchers" % partitions,
+                                          buffer_memory=self.LARGE_BUFFER_MEMORY))
+        if minutes_left() >= 5:
+            record("default buffer, a quarter of the records, observed",
+                   self._produce_observed("startup-%d-default-observed" % partitions,
+                                          num_records=self.NUM_RECORDS // 4))
+            record("large buffer after default buffer, observed",
+                   self._produce_observed("startup-%d-large-after-default" % partitions,
+                                          buffer_memory=self.LARGE_BUFFER_MEMORY))
+
+        results = {"steps": steps}
         self.logger.info("Results:\n%s" % json.dumps(results, indent=2, sort_keys=True))
         return results
 
@@ -387,13 +479,10 @@ class DeletePartitionsScaleInTest(Test):
 
     # ---- producer
 
-    def _produce(self, name, buffer_memory=None, properties=None):
-        output = "%s/producer-%s.out" % (CommandLineHost.ROOT, name)
+    def _producer_command(self, name, buffer_memory=None, properties=None, num_records=None):
         cmd = "%s --topic %s --num-records %d --record-size %d --throughput %d" % \
-              (self._script("kafka-producer-perf-test.sh"), self.TOPIC, self.NUM_RECORDS, self.RECORD_SIZE,
-               self.RECORDS_PER_SEC)
-        if buffer_memory is not None:
-            cmd = "KAFKA_HEAP_OPTS=-Xmx2G " + cmd
+              (self._script("kafka-producer-perf-test.sh"), self.TOPIC, num_records or self.NUM_RECORDS,
+               self.RECORD_SIZE, self.RECORDS_PER_SEC)
         # Random keys spread the records over all partitions, as the keys of a large key space do.
         cmd += " --key-distribution random --record-key-range %d --print-metrics" % self.KEY_RANGE
         cmd += " --command-property bootstrap.servers=%s acks=all compression.type=%s client.id=producer-%s" % \
@@ -402,6 +491,13 @@ class DeletePartitionsScaleInTest(Test):
             cmd += " buffer.memory=%d" % buffer_memory
         for key, value in sorted((properties or {}).items()):
             cmd += " %s=%s" % (key, value)
+        return cmd
+
+    def _produce(self, name, buffer_memory=None, properties=None, num_records=None):
+        output = "%s/producer-%s.out" % (CommandLineHost.ROOT, name)
+        cmd = self._producer_command(name, buffer_memory, properties, num_records)
+        if buffer_memory is not None:
+            cmd = "KAFKA_HEAP_OPTS=-Xmx2G " + cmd
         cmd += " > %s 2> %s.err" % (output, output)
 
         cpu_before = self._broker_cpu_seconds()
@@ -409,15 +505,74 @@ class DeletePartitionsScaleInTest(Test):
         cpu_seconds = self._broker_cpu_seconds() - cpu_before
         return self._parse_producer_output(self._run("cat %s" % output), cpu_seconds)
 
+    def _produce_observed(self, name, buffer_memory=None, properties=None, num_records=None):
+        """
+        Runs the producer as _produce does, and saves what the producer and the brokers do meanwhile: thread
+        dumps and the memory of the producer and thread dumps of the first broker a few seconds after the
+        producer has started, the garbage collection log of the producer, and a snapshot of the brokers before
+        and after the run. The files are collected with the logs, and nothing in them is checked.
+        """
+        node = self.client.nodes[0]
+        broker = self.kafka.nodes[0]
+        output = "%s/producer-%s.out" % (CommandLineHost.ROOT, name)
+        environment = "KAFKA_OPTS=-Xlog:gc:file=%s.gc.log" % output
+        if buffer_memory is not None:
+            environment += " KAFKA_HEAP_OPTS=-Xmx2G"
+        cmd = "%s nohup %s > %s 2> %s.err < /dev/null & echo $!" % \
+              (environment, self._producer_command(name, buffer_memory, properties, num_records), output, output)
+
+        self._broker_snapshot("%s-before" % name)
+        cpu_before = self._broker_cpu_seconds()
+        pid = int("".join(node.account.ssh_capture(cmd, allow_fail=False)).split()[-1])
+        started = time.time()
+        for seconds in self.OBSERVE_AT_SEC:
+            time.sleep(max(0, started + seconds - time.time()))
+            prefix = "%s/producer-%s-at-%ds" % (CommandLineHost.ROOT, name, seconds)
+            node.account.ssh(
+                "jstack %d > %s.stacks 2>&1; (grep -E 'VmRSS|VmSize|Threads' /proc/%d/status; "
+                "for f in memory.current memory.max memory.events memory.pressure; do echo $f; "
+                "cat /sys/fs/cgroup/$f; done) > %s.memory 2>&1" % (pid, prefix, pid, prefix), allow_fail=True)
+            broker.account.ssh("jstack %s > %s/diag-%s-at-%ds.stacks 2>&1" %
+                               (self.kafka.pids(broker)[0], KafkaService.OPERATIONAL_LOG_INFO_DIR, name, seconds),
+                               allow_fail=True)
+        wait_until(lambda: self._int(node, "kill -0 %d 2> /dev/null; echo $?" % pid) != 0,
+                   timeout_sec=600, backoff_sec=2, err_msg="The producer %s did not end" % name)
+        cpu_seconds = self._broker_cpu_seconds() - cpu_before
+        self._broker_snapshot("%s-after" % name)
+        return self._parse_producer_output(self._run("cat %s" % output), cpu_seconds)
+
+    def _broker_snapshot(self, label):
+        """
+        Saves for each broker the CPU time that each of its threads has used, the totals of its garbage collector
+        and its request metrics. The files are collected with the logs of the brokers, and nothing in them is
+        checked.
+        """
+        for node in self.kafka.nodes:
+            pid = self.kafka.pids(node)[0]
+            prefix = "%s/diag-%s" % (KafkaService.OPERATIONAL_LOG_INFO_DIR, label)
+            cmd = "date +%%s.%%N > %s.time; jstack %s | grep '^\"' > %s.threads 2>&1; jstat -gc %s > %s.gc 2>&1; " % \
+                  (prefix, pid, prefix, pid, prefix)
+            cmd += "%s org.apache.kafka.tools.JmxTool --jmx-url service:jmx:rmi:///jndi/rmi://127.0.0.1:%d/jmxrmi " \
+                   "--one-time true --report-format properties --attributes Count,Mean,Value %s > %s.jmx 2>&1" % \
+                   (self._script("kafka-run-class.sh"), self.kafka.jmx_port,
+                    " ".join("--object-name '%s'" % name for name in self.JMX_OBJECT_NAMES), prefix)
+            node.account.ssh(cmd, allow_fail=True)
+
     def _parse_producer_output(self, output, broker_cpu_seconds):
         summary = None
         metrics = {}
+        windows = []
         for line in output.splitlines():
             total = re.search(r"(\d+)\D*? records sent, ([\d.]+) records/sec \(([\d.]+) MB/sec\), "
                               r"([\d.]+) ms avg latency, ([\d.]+) ms max latency, "
                               r"(\d+) ms 50th, (\d+) ms 95th, (\d+) ms 99th, (\d+) ms 99.9th", line)
             if total:
                 summary = total
+                continue
+            # The producer prints its progress every five seconds: records, records per second, average latency.
+            window = re.search(r"^(\d+) records sent, ([\d.]+) records/sec .*?, ([\d.]+) ms avg latency", line)
+            if window:
+                windows.append([int(window.group(1)), float(window.group(2)), float(window.group(3))])
                 continue
             metric = re.match(r"^(\S+?):(\S+?):\{(.*?)\}\s+:\s+(\S+)\s*$", line)
             if metric and metric.group(1) in ("producer-metrics", "producer-topic-metrics"):
@@ -441,6 +596,7 @@ class DeletePartitionsScaleInTest(Test):
             "latency_p99_ms": int(summary.group(8)),
             "latency_p999_ms": int(summary.group(9)),
             "broker_cpu_sec_per_million_records": round(broker_cpu_seconds * 1000000.0 / records, 1),
+            "first_windows": windows[:6],
         }
         for name in self.PRODUCER_METRICS:
             if ("producer-metrics", name) in metrics:
