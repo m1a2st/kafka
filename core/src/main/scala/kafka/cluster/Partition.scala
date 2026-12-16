@@ -53,7 +53,7 @@ import org.apache.kafka.storage.internals.checkpoint.OffsetCheckpoints
 import org.slf4j.event.Level
 
 import java.util
-import scala.collection.Seq
+import scala.collection.{Seq, mutable}
 import scala.jdk.CollectionConverters._
 import scala.jdk.OptionConverters.{RichOption, RichOptional}
 import scala.jdk.javaapi.OptionConverters
@@ -774,6 +774,27 @@ class Partition(val topicPartition: TopicPartition,
     leaderEndOffset: Long,
     brokerEpoch: Long
   ): Unit = {
+    // some delayed operations may be unblocked after HW or LW changed
+    if (recordFollowerFetchState(replica, followerFetchOffsetMetadata, followerStartOffset, followerFetchTimeMs,
+      leaderEndOffset, brokerEpoch))
+      tryCompleteDelayedRequests()
+  }
+
+  /**
+   * Does what [[updateFollowerFetchState]] does, except that it leaves it to the caller to complete the
+   * delayed operations.
+   *
+   * @return true if the HW or the LW of the partition has incremented. Some delayed operations may then be
+   *         unblocked, and the caller must make sure that [[tryCompleteDelayedRequests]] or an equivalent runs.
+   */
+  private def recordFollowerFetchState(
+    replica: Replica,
+    followerFetchOffsetMetadata: LogOffsetMetadata,
+    followerStartOffset: Long,
+    followerFetchTimeMs: Long,
+    leaderEndOffset: Long,
+    brokerEpoch: Long
+  ): Boolean = {
     // No need to calculate low watermark if there is no delayed DeleteRecordsRequest
     val oldLeaderLW = if (delayedOperations.numDelayedDelete > 0) lowWatermarkIfLeader else -1L
     val prevFollowerEndOffset = replica.stateSnapshot.logEndOffset
@@ -810,12 +831,10 @@ class Partition(val topicPartition: TopicPartition,
       false
     }
 
-    // some delayed operations may be unblocked after HW or LW changed
-    if (leaderLWIncremented || leaderHWIncremented)
-      tryCompleteDelayedRequests()
-
     debug(s"Recorded replica ${replica.brokerId} log end offset (LEO) position " +
       s"${followerFetchOffsetMetadata.messageOffset} and log start offset $followerStartOffset.")
+
+    leaderLWIncremented || leaderHWIncremented
   }
 
   /**
@@ -1286,6 +1305,29 @@ class Partition(val topicPartition: TopicPartition,
     minOneMessage: Boolean,
     updateFetchState: Boolean
   ): LogReadInfo = {
+    fetchRecords(fetchParams, fetchPartitionData, fetchTimeMs, maxBytes, minOneMessage, updateFetchState, None)
+  }
+
+  /**
+   * Fetch records from the partition and let the caller complete the delayed requests that the fetch may
+   * have unblocked. See the other `fetchRecords` for the parameters and the exceptions.
+   *
+   * @param deferredCompletion if defined and the fetch has moved the high watermark or the low watermark of the
+   *                           partition (only applies to follower fetches), the partition does not try to complete
+   *                           its delayed requests. It adds itself to this buffer, and the caller must complete the
+   *                           delayed requests of the partitions in the buffer. A caller that reads many partitions
+   *                           for one fetch request can then check a delayed request that waits on several of them
+   *                           once instead of once per partition.
+   */
+  def fetchRecords(
+    fetchParams: FetchParams,
+    fetchPartitionData: FetchRequest.PartitionData,
+    fetchTimeMs: Long,
+    maxBytes: Int,
+    minOneMessage: Boolean,
+    updateFetchState: Boolean,
+    deferredCompletion: Option[mutable.Buffer[Partition]]
+  ): LogReadInfo = {
     def readFromLocalLog(log: UnifiedLog): LogReadInfo = {
       readRecords(
         log,
@@ -1314,7 +1356,7 @@ class Partition(val topicPartition: TopicPartition,
       })
 
       if (updateFetchState && !logReadInfo.divergingEpoch.isPresent) {
-        updateFollowerFetchState(
+        val delayedRequestsUnblocked = recordFollowerFetchState(
           replica,
           followerFetchOffsetMetadata = logReadInfo.fetchedData.fetchOffsetMetadata,
           followerStartOffset = fetchPartitionData.logStartOffset,
@@ -1322,6 +1364,13 @@ class Partition(val topicPartition: TopicPartition,
           leaderEndOffset = logReadInfo.logEndOffset,
           fetchParams.replicaEpoch
         )
+        // some delayed operations may be unblocked after HW or LW changed
+        if (delayedRequestsUnblocked) {
+          deferredCompletion match {
+            case Some(partitions) => partitions += this
+            case None => tryCompleteDelayedRequests()
+          }
+        }
       }
 
       logReadInfo
