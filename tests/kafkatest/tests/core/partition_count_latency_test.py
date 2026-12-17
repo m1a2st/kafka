@@ -141,12 +141,10 @@ import java.util.concurrent.locks.LockSupport;
  * shows without a broker. The partitions take turns, so each one is written again after partitions divided by
  * appendsPerSecond seconds.
  *
- * usage: java IndexWriteProbe.java directory partitions seconds appendsPerSecond batchBytes
+ * usage: java IndexWriteProbe.java directory partitions seconds appendsPerSecond batchBytes indexBytes
  */
 public class IndexWriteProbe {
 
-    private static final int OFFSET_INDEX_BYTES = 10 * 1024 * 1024;
-    private static final int TIME_INDEX_BYTES = 12 * (10 * 1024 * 1024 / 12);
     private static final String[] WRITES = {"log write", "offset index entry", "time index entry"};
     private static final long BUCKET_NANOS = 5_000_000_000L;
     private static final long SLOW_NANOS = 1_000_000L;
@@ -157,6 +155,8 @@ public class IndexWriteProbe {
         int seconds = Integer.parseInt(args[2]);
         int appendsPerSecond = Integer.parseInt(args[3]);
         int batchBytes = Integer.parseInt(args[4]);
+        // What segment.index.bytes is for a broker: the length that an index file gets when it is created.
+        int indexBytes = Integer.parseInt(args[5]);
 
         long setupStart = System.nanoTime();
         FileChannel[] logs = new FileChannel[partitions];
@@ -166,8 +166,8 @@ public class IndexWriteProbe {
             Path partition = Files.createDirectories(directory.resolve("orders-" + i));
             logs[i] = FileChannel.open(partition.resolve("00000000000000000000.log"),
                 StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE);
-            offsetIndexes[i] = map(partition.resolve("00000000000000000000.index").toFile(), OFFSET_INDEX_BYTES);
-            timeIndexes[i] = map(partition.resolve("00000000000000000000.timeindex").toFile(), TIME_INDEX_BYTES);
+            offsetIndexes[i] = map(partition.resolve("00000000000000000000.index").toFile(), 8 * (indexBytes / 8));
+            timeIndexes[i] = map(partition.resolve("00000000000000000000.timeindex").toFile(), 12 * (indexBytes / 12));
         }
         double setupMs = (System.nanoTime() - setupStart) / 1e6;
 
@@ -243,6 +243,7 @@ public class IndexWriteProbe {
         json.append("\"appends\": ").append(appends).append(", ");
         json.append("\"appends_per_sec\": ").append(appendsPerSecond).append(", ");
         json.append("\"batch_bytes\": ").append(batchBytes).append(", ");
+        json.append("\"index_bytes\": ").append(indexBytes).append(", ");
         json.append("\"seconds\": ").append(round(elapsedSec)).append(", ");
         json.append("\"setup_ms\": ").append(round(setupMs)).append(", ");
         long[] first = bucketCounters[0];
@@ -342,6 +343,44 @@ public class IndexWriteProbe {
 }
 """
 
+# A program that counts how many pages of the index files of the probe the kernel keeps in memory.
+RESIDENT_PAGES = r"""import ctypes, glob, json, mmap, os, sys
+
+# How many pages of each index file under a directory are in the page cache. The files are mapped but not read,
+# so asking does not bring a page in.
+libc = ctypes.CDLL(None, use_errno=True)
+libc.mmap.restype = ctypes.c_void_p
+libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
+libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
+libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+
+resident = []
+for path in glob.glob(os.path.join(sys.argv[1], "*", "*index")):
+    size = os.path.getsize(path)
+    if size == 0:
+        continue
+    fd = os.open(path, os.O_RDONLY)
+    address = libc.mmap(None, size, mmap.PROT_READ, mmap.MAP_SHARED, fd, 0)
+    os.close(fd)
+    if address is None or address == ctypes.c_void_p(-1).value:
+        continue
+    pages = (size + mmap.PAGESIZE - 1) // mmap.PAGESIZE
+    vector = (ctypes.c_ubyte * pages)()
+    if libc.mincore(address, size, vector) == 0:
+        resident.append(sum(1 for byte in vector if byte & 1))
+    libc.munmap(address, size)
+
+cached = sorted(pages for pages in resident if pages > 0)
+print(json.dumps({
+    "page_bytes": mmap.PAGESIZE,
+    "index_files": len(resident),
+    "index_files_in_page_cache": len(cached),
+    "pages_in_page_cache": sum(cached),
+    "pages_of_a_cached_file_p50": cached[len(cached) // 2] if cached else 0,
+    "pages_of_a_cached_file_max": cached[-1] if cached else 0,
+}))
+"""
+
 
 class PartitionCountLatencyTest(Test):
     """
@@ -355,16 +394,23 @@ class PartitionCountLatencyTest(Test):
     the queueing on the connection of the producer, the wait for the followers, and the work that the brokers do
     for the consumers.
 
-    With 2000 partitions the brokers of the earlier runs spent their time on the entries of the memory mapped
-    indexes. To tell what an entry costs and why, the test also saves for every broker what its container runs
-    on, the page faults and the CPU time in user and kernel mode of each thread, and the counters of its cgroup,
-    and at the end a probe makes the same writes without a broker on three file systems of the first broker.
+    With 2000 partitions the brokers of the earlier runs spent their time in the kernel, on page faults of the
+    entries that they wrote to the memory mapped indexes: a write to an index that is not in memory brought
+    about 7 MB of the 10 MB of the index file into the page cache, and the page cache of the host did not hold
+    the index files of 2000 partitions. To tell whether the length of the index files is the cause, the test
+    ends with the same traffic to a second topic of 2000 partitions whose index files are 64 KB long, and with
+    a probe that makes the writes of a broker without a broker to index files of 10 MB, 1 MB and 64 KB. The test
+    also saves for every broker what its container runs on, the page faults and the CPU time in user and kernel
+    mode of each thread, and the counters of its cgroup.
 
     The test returns what the producers, the consumers and the probe measured. The files of the brokers are
     collected with their logs and are analysed afterwards.
     """
 
     TOPIC = "orders"
+    # A topic that gets 2000 partitions when it is created, with index files of 64 KB instead of 10 MB.
+    SMALL_INDEX_TOPIC = "payments"
+    SMALL_INDEX_BYTES = 64 * 1024
     BASELINE_PARTITIONS = 20
     REPLICATION_FACTOR = 3
 
@@ -419,21 +465,17 @@ class PartitionCountLatencyTest(Test):
     PROBE_PARTITIONS = 2000
     # How long a run of the probe may take longer than its appends, for the creation of its files.
     PROBE_SETUP_TIMEOUT_SEC = 90
-    # The runs of the probe: name, directory, seconds, appends per second, bytes of a batch.
+    # The file system of the container, which also holds the data of the brokers.
+    PROBE_DIRECTORY = "/mnt/index-write-probe"
+    # The runs of the probe: name, seconds, appends per second, bytes of a batch, bytes of an index file.
     #
     # In the earlier runs with 2000 partitions a broker appended about 114 batches of 12 KB a second, 38 as the
-    # leader and 76 as a follower, so a partition was written every 17 seconds, and an append took 12 ms of CPU
-    # time. In the one run that kept up, a broker appended about 1700 batches of 3 KB a second, so a partition
-    # was written every second, and an append took 0.4 ms. The slow runs last for several rounds of the kernel
-    # that writes dirty pages back, which by default takes pages that have been dirty for 30 seconds.
+    # leader and 76 as a follower. An entry of an index then took 5 ms on the file system of the container and
+    # on a directory of the host, and 3 microseconds on a tmpfs.
     PROBES = [
-        # The file system of the container, which also holds the data of the brokers.
-        ("container", "/mnt/index-write-probe", 105, 114, 12288),
-        # A directory of the host that is mounted into the container.
-        ("host", "/opt/kafka-dev/build/index-write-probe", 105, 114, 12288),
-        # Memory only, which is never written back. The batches are left out because they do not fit.
-        ("tmpfs", "/dev/shm/index-write-probe", 60, 114, 0),
-        ("container-fast", "/mnt/index-write-probe", 40, 1700, 3300),
+        ("index-10MB", 60, 114, 12288, 10 * 1024 * 1024),
+        ("index-1MB", 60, 114, 12288, 1024 * 1024),
+        ("index-64KB", 60, 114, 12288, SMALL_INDEX_BYTES),
     ]
 
     JMX_OBJECT_NAMES = [
@@ -513,6 +555,19 @@ class PartitionCountLatencyTest(Test):
         self._produce("scaled-out", 2000, "large buffer", buffer_memory=self.LARGE_BUFFER_MEMORY, profile=True)
         self._wait_for_consumers()
 
+        # The same traffic to as many partitions whose index files are short. The first topic is deleted before,
+        # so that the brokers have 2000 partitions again.
+        self._stop_consumers()
+        self._delete_topic()
+        self._create_small_index_topic(2000)
+        self._start_consumer_groups(self.SMALL_INDEX_TOPIC)
+        time.sleep(self.SETTLE_SEC)
+        self._produce("small-index", 2000, "first write", topic=self.SMALL_INDEX_TOPIC,
+                      num_records=self.NUM_RECORDS // 6, buffer_memory=self.LARGE_BUFFER_MEMORY, observe=False)
+        self._produce("small-index", 2000, "large buffer", topic=self.SMALL_INDEX_TOPIC,
+                      buffer_memory=self.LARGE_BUFFER_MEMORY, profile=True)
+        self._wait_for_consumers()
+
         results = {"runs": self.runs, "index_write_probe": self._probe_index_writes()}
         self.logger.info("Results:\n%s" % json.dumps(results, indent=2, sort_keys=True))
         return results
@@ -547,6 +602,27 @@ class PartitionCountLatencyTest(Test):
                        err_msg="Broker %s did not create the directories of the added partitions of %s" %
                                (node.account.hostname, self.TOPIC))
 
+    def _delete_topic(self):
+        """Delete the first topic and wait until no broker has a partition of it left."""
+        self._topics("--delete --topic %s" % self.TOPIC)
+        for node in self.kafka.nodes:
+            # A broker renames the directory of a deleted partition at once and removes it a minute later.
+            wait_until(lambda: self._int(node, "find %s-* -maxdepth 1 -type d -name '%s-*' ! -name '*-delete' "
+                                               "2>/dev/null | wc -l" %
+                                         (KafkaService.DATA_LOG_DIR_PREFIX, self.TOPIC)) == 0,
+                       timeout_sec=300, backoff_sec=2,
+                       err_msg="Broker %s did not delete the partitions of %s" % (node.account.hostname, self.TOPIC))
+
+    def _create_small_index_topic(self, partitions):
+        self._topics("--create --topic %s --partitions %d --replication-factor %d "
+                     "--config min.insync.replicas=2 --config segment.index.bytes=%d" %
+                     (self.SMALL_INDEX_TOPIC, partitions, self.REPLICATION_FACTOR, self.SMALL_INDEX_BYTES))
+        for node in self.kafka.nodes:
+            wait_until(lambda: self._topic_directories(node, self.SMALL_INDEX_TOPIC) == partitions,
+                       timeout_sec=300, backoff_sec=2,
+                       err_msg="Broker %s did not create the directories of the partitions of %s" %
+                               (node.account.hostname, self.SMALL_INDEX_TOPIC))
+
     # ---- brokers
 
     def _int(self, node, cmd):
@@ -558,9 +634,9 @@ class PartitionCountLatencyTest(Test):
             self.logger.warn("No number in the output of %s: %s" % (cmd, " ".join(output)[-500:]))
             return 0
 
-    def _topic_directories(self, node):
+    def _topic_directories(self, node, topic=None):
         return self._int(node, "find %s-* -maxdepth 1 -type d -name '%s-*' 2>/dev/null | wc -l" %
-                         (KafkaService.DATA_LOG_DIR_PREFIX, self.TOPIC))
+                         (KafkaService.DATA_LOG_DIR_PREFIX, topic or self.TOPIC))
 
     def _broker_cpu_seconds(self):
         """The CPU time that the broker processes have used so far, as the sum of the brokers."""
@@ -607,6 +683,10 @@ class PartitionCountLatencyTest(Test):
                            "/sys/fs/cgroup/memory.swap.max /sys/fs/cgroup/cpu.max"),
                 ("dirty pages and huge pages", "grep -H . /proc/sys/vm/dirty_* "
                                                "/sys/kernel/mm/transparent_hugepage/enabled"),
+                # How much of a file the kernel reads around a page that a mapping misses.
+                ("read ahead", "grep -H . /sys/block/*/queue/read_ahead_kb /sys/block/*/queue/optimal_io_size "
+                               "/sys/block/*/queue/rotational /sys/class/bdi/*/read_ahead_kb; lsblk; "
+                               "grep -H MemTotal /proc/meminfo"),
                 ("broker", "tr '\\0' ' ' < /proc/%s/cmdline; echo; java -version" % self.kafka.pids(node)[0]),
             ]
             script = "; ".join("echo '# %s'; %s" % (title, command) for title, command in commands)
@@ -619,25 +699,39 @@ class PartitionCountLatencyTest(Test):
         """
         On the first broker, while the brokers are idle, append to the files of as many partitions as the topic
         has at the end, the way a broker appends a batch, once for each run of the probe. Returns what the
-        writes took in each run. A probe that fails is logged and does not fail the measurement.
+        writes took in each run and how many pages of the index files were in the page cache when it ended. The
+        counters of the container and of the host are saved before and after each run. A probe that fails is
+        logged and does not fail the measurement.
         """
         node = self.kafka.nodes[0]
         source = "%s/IndexWriteProbe.java" % KafkaService.OPERATIONAL_LOG_INFO_DIR
+        resident = "%s/resident_pages.py" % KafkaService.OPERATIONAL_LOG_INFO_DIR
+        directory = self.PROBE_DIRECTORY
         results = {}
         try:
             node.account.create_file(source, INDEX_WRITE_PROBE)
-            for name, directory, seconds, appends_per_sec, batch_bytes in self.PROBES:
+            node.account.create_file(resident, RESIDENT_PAGES)
+            for name, seconds, appends_per_sec, batch_bytes, index_bytes in self.PROBES:
                 output = "%s/index-write-probe-%s.json" % (KafkaService.OPERATIONAL_LOG_INFO_DIR, name)
-                cmd = "rm -rf %s; mkdir -p %s && timeout %d java -Xmx256m %s %s %d %d %d %d > %s 2> %s.err; " \
-                      "rm -rf %s; cat %s" % \
-                      (directory, directory, seconds + self.PROBE_SETUP_TIMEOUT_SEC, source, directory,
-                       self.PROBE_PARTITIONS, seconds, appends_per_sec, batch_bytes, output, output, directory, output)
+                counters = "for f in %s; do echo \"#file $f\"; cat $f; done" % " ".join(self.SYSTEM_FILES)
+                cmd = "rm -rf %s; mkdir -p %s && %s > %s.before.system 2>&1; " % (directory, directory, counters, output)
+                cmd += "timeout %d java -Xmx256m %s %s %d %d %d %d %d > %s 2> %s.err; " % \
+                       (seconds + self.PROBE_SETUP_TIMEOUT_SEC, source, directory, self.PROBE_PARTITIONS, seconds,
+                        appends_per_sec, batch_bytes, index_bytes, output, output)
+                cmd += "%s > %s.after.system 2>&1; timeout 120 python3 %s %s > %s.resident 2>&1; " % \
+                       (counters, output, resident, directory, output)
+                cmd += "rm -rf %s; cat %s" % (directory, output)
                 printed = "".join(node.account.ssh_capture(cmd, allow_fail=True)).strip()
                 try:
                     results[name] = json.loads(printed)
                 except ValueError:
                     error = "".join(node.account.ssh_capture("tail -c 1000 %s.err" % output, allow_fail=True))
                     results[name] = {"directory": directory, "error": (printed + " " + error).strip()[-1000:]}
+                page_cache = "".join(node.account.ssh_capture("cat %s.resident" % output, allow_fail=True)).strip()
+                try:
+                    results[name]["page_cache"] = json.loads(page_cache)
+                except ValueError:
+                    results[name]["page_cache"] = {"error": page_cache[-500:]}
                 self.logger.info("Index write probe, %s: %s" % (name, json.dumps(results[name], sort_keys=True)))
         except Exception as e:
             self.logger.warn("The index write probe failed: %s" % e)
@@ -655,7 +749,7 @@ class PartitionCountLatencyTest(Test):
     # ---- producer
 
     def _produce(self, stage, partitions, producer, buffer_memory=None, num_records=None, properties=None,
-                 observe=True, profile=False):
+                 observe=True, profile=False, topic=None):
         """
         Run a producer until it has sent its records, and keep what it measured together with the CPU time that
         the brokers and the consumers used for its records. With observe, the state of the brokers is saved before
@@ -674,7 +768,7 @@ class PartitionCountLatencyTest(Test):
             configs["buffer.memory"] = buffer_memory
         configs.update(properties or {})
         cmd = "%s --topic %s --num-records %d --record-size %d --throughput %d" % \
-              (self._script("kafka-producer-perf-test.sh"), self.TOPIC, num_records, self.RECORD_SIZE,
+              (self._script("kafka-producer-perf-test.sh"), topic or self.TOPIC, num_records, self.RECORD_SIZE,
                self.RECORDS_PER_SEC)
         # Random keys spread the records over all partitions, as the keys of a large key space do.
         cmd += " --key-distribution random --record-key-range %d --print-metrics" % self.KEY_RANGE
@@ -764,11 +858,12 @@ class PartitionCountLatencyTest(Test):
 
     # ---- consumer groups
 
-    def _start_consumer_groups(self):
+    def _start_consumer_groups(self, topic=None):
         """
         Start one consumer group for each group protocol. Each consumer prints the timestamp of each record
         instead of its value, and a recorder counts how long after their creation the records arrive.
         """
+        topic = topic or self.TOPIC
         node = self.client.nodes[0]
         recorder = "%s/latency_recorder.py" % CommandLineHost.ROOT
         node.account.create_file(recorder, LATENCY_RECORDER)
@@ -778,7 +873,7 @@ class PartitionCountLatencyTest(Test):
                 # A consumer that is assigned a partition without a committed offset reads it from the beginning,
                 # so that it misses no record of a partition that was added after it started.
                 cmd = "%s --bootstrap-server %s --topic %s --group %s --from-beginning" % \
-                      (self._script("kafka-console-consumer.sh"), self.kafka.bootstrap_servers(), self.TOPIC, group)
+                      (self._script("kafka-console-consumer.sh"), self.kafka.bootstrap_servers(), topic, group)
                 # A short metadata age lets the classic group notice a change of the partition count quickly.
                 cmd += " --command-property group.protocol=%s --command-property metadata.max.age.ms=5000" % protocol
                 cmd += " --command-property client.id=%s-%d" % (group, index)
