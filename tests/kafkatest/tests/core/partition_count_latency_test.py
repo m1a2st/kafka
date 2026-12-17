@@ -117,6 +117,192 @@ FLIGHT_RECORDER_SETTINGS = """<?xml version="1.0" encoding="UTF-8"?>
 </configuration>
 """
 
+# A program that writes to the files of many partitions the way a broker appends a batch, without a broker.
+INDEX_WRITE_PROBE = r"""import java.io.File;
+import java.io.RandomAccessFile;
+import java.nio.ByteBuffer;
+import java.nio.MappedByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.Random;
+import java.util.concurrent.locks.LockSupport;
+
+/**
+ * Writes to the files of many partitions the way a broker appends a batch to a log segment: the batch goes to
+ * the log file through its channel, then one entry goes to the memory mapped offset index and one to the memory
+ * mapped time index. Each of the three writes is timed, so that the cost of the file system under a directory
+ * shows without a broker.
+ *
+ * usage: java IndexWriteProbe.java directory partitions seconds appendsPerSecond batchBytes
+ */
+public class IndexWriteProbe {
+
+    private static final int OFFSET_INDEX_BYTES = 10 * 1024 * 1024;
+    private static final int TIME_INDEX_BYTES = 12 * (10 * 1024 * 1024 / 12);
+    private static final String[] WRITES = {"log write", "offset index entry", "time index entry"};
+
+    public static void main(String[] args) throws Exception {
+        Path directory = Paths.get(args[0]);
+        int partitions = Integer.parseInt(args[1]);
+        int seconds = Integer.parseInt(args[2]);
+        int appendsPerSecond = Integer.parseInt(args[3]);
+        int batchBytes = Integer.parseInt(args[4]);
+
+        long setupStart = System.nanoTime();
+        FileChannel[] logs = new FileChannel[partitions];
+        MappedByteBuffer[] offsetIndexes = new MappedByteBuffer[partitions];
+        MappedByteBuffer[] timeIndexes = new MappedByteBuffer[partitions];
+        for (int i = 0; i < partitions; i++) {
+            Path partition = Files.createDirectories(directory.resolve("orders-" + i));
+            logs[i] = FileChannel.open(partition.resolve("00000000000000000000.log"),
+                StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE);
+            offsetIndexes[i] = map(partition.resolve("00000000000000000000.index").toFile(), OFFSET_INDEX_BYTES);
+            timeIndexes[i] = map(partition.resolve("00000000000000000000.timeindex").toFile(), TIME_INDEX_BYTES);
+        }
+        double setupMs = (System.nanoTime() - setupStart) / 1e6;
+
+        byte[] batch = new byte[batchBytes];
+        new Random(1).nextBytes(batch);
+        ByteBuffer batchBuffer = ByteBuffer.wrap(batch);
+        List<Integer> order = new ArrayList<>();
+        for (int i = 0; i < partitions; i++)
+            order.add(i);
+        Collections.shuffle(order, new Random(2));
+
+        int capacity = Math.max(1, seconds * appendsPerSecond) + 1;
+        // nanos[write][0] holds the first append to each partition, nanos[write][1] the later ones.
+        long[][][] nanos = new long[WRITES.length][2][capacity];
+        int[] counts = new int[2];
+        long[] threadBefore = threadCounters();
+        long start = System.nanoTime();
+        long end = start + seconds * 1_000_000_000L;
+        long interval = 1_000_000_000L / appendsPerSecond;
+        int appends = 0;
+        while (appends < capacity - 1) {
+            long due = start + appends * interval;
+            if (due >= end)
+                break;
+            long wait = due - System.nanoTime();
+            if (wait > 0)
+                LockSupport.parkNanos(wait);
+            int partition = order.get(appends % partitions);
+            int entry = appends / partitions;
+            int phase = entry == 0 ? 0 : 1;
+            int n = counts[phase]++;
+
+            long t0 = System.nanoTime();
+            if (batchBytes > 0) {
+                batchBuffer.clear();
+                while (batchBuffer.hasRemaining())
+                    logs[partition].write(batchBuffer);
+            }
+            long t1 = System.nanoTime();
+            MappedByteBuffer offsetIndex = offsetIndexes[partition];
+            offsetIndex.putInt(entry * 100);
+            offsetIndex.putInt(entry * batchBytes);
+            long t2 = System.nanoTime();
+            MappedByteBuffer timeIndex = timeIndexes[partition];
+            timeIndex.putLong(System.currentTimeMillis());
+            timeIndex.putInt(entry * 100);
+            long t3 = System.nanoTime();
+
+            nanos[0][phase][n] = t1 - t0;
+            nanos[1][phase][n] = t2 - t1;
+            nanos[2][phase][n] = t3 - t2;
+            appends++;
+        }
+        double elapsedSec = (System.nanoTime() - start) / 1e9;
+        long[] threadAfter = threadCounters();
+
+        StringBuilder json = new StringBuilder("{");
+        json.append("\"directory\": \"").append(directory).append("\", ");
+        json.append("\"file_system\": \"").append(fileSystem(directory)).append("\", ");
+        json.append("\"partitions\": ").append(partitions).append(", ");
+        json.append("\"appends\": ").append(appends).append(", ");
+        json.append("\"appends_per_sec\": ").append(appendsPerSecond).append(", ");
+        json.append("\"batch_bytes\": ").append(batchBytes).append(", ");
+        json.append("\"seconds\": ").append(round(elapsedSec)).append(", ");
+        json.append("\"setup_ms\": ").append(round(setupMs)).append(", ");
+        if (threadBefore != null && threadAfter != null) {
+            // The counters of the thread that wrote: its page faults, and its CPU time in user and kernel mode
+            // in clock ticks of 10 ms.
+            json.append("\"minor_faults\": ").append(threadAfter[0] - threadBefore[0]).append(", ");
+            json.append("\"major_faults\": ").append(threadAfter[1] - threadBefore[1]).append(", ");
+            json.append("\"user_cpu_ms\": ").append(10 * (threadAfter[2] - threadBefore[2])).append(", ");
+            json.append("\"kernel_cpu_ms\": ").append(10 * (threadAfter[3] - threadBefore[3])).append(", ");
+        }
+        String[] phases = {"first append to a partition", "later appends"};
+        for (int phase = 0; phase < 2; phase++) {
+            json.append("\"").append(phases[phase]).append("\": {");
+            json.append("\"appends\": ").append(counts[phase]);
+            for (int write = 0; write < WRITES.length; write++) {
+                long[] sorted = Arrays.copyOf(nanos[write][phase], counts[phase]);
+                Arrays.sort(sorted);
+                long total = 0;
+                for (long value : sorted)
+                    total += value;
+                json.append(", \"").append(WRITES[write]).append("\": {");
+                json.append("\"total_ms\": ").append(round(total / 1e6)).append(", ");
+                json.append("\"avg_us\": ").append(round(sorted.length == 0 ? 0 : total / 1e3 / sorted.length)).append(", ");
+                json.append("\"p50_us\": ").append(round(percentile(sorted, 0.50) / 1e3)).append(", ");
+                json.append("\"p99_us\": ").append(round(percentile(sorted, 0.99) / 1e3)).append(", ");
+                json.append("\"max_us\": ").append(round(percentile(sorted, 1.0) / 1e3)).append("}");
+            }
+            json.append(phase == 0 ? "}, " : "}");
+        }
+        json.append("}");
+        System.out.println(json);
+    }
+
+    private static MappedByteBuffer map(File file, int length) throws Exception {
+        // The same calls as AbstractIndex: the file gets its full length before any entry is written.
+        try (RandomAccessFile raf = new RandomAccessFile(file, "rw")) {
+            raf.setLength(length);
+            return raf.getChannel().map(FileChannel.MapMode.READ_WRITE, 0, length);
+        }
+    }
+
+    private static String fileSystem(Path directory) {
+        try {
+            return Files.getFileStore(directory).type();
+        } catch (Exception e) {
+            return "unknown";
+        }
+    }
+
+    /** Minor faults, major faults, user ticks and kernel ticks of this thread, or null where /proc has none. */
+    private static long[] threadCounters() {
+        try {
+            String stat = new String(Files.readAllBytes(Paths.get("/proc/thread-self/stat")));
+            String[] fields = stat.substring(stat.lastIndexOf(')') + 2).trim().split("\\s+");
+            // After the name, the fields start at the state, which is field 3 of the file.
+            return new long[] {Long.parseLong(fields[7]), Long.parseLong(fields[9]),
+                Long.parseLong(fields[11]), Long.parseLong(fields[12])};
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static long percentile(long[] sorted, double fraction) {
+        if (sorted.length == 0)
+            return 0;
+        int index = (int) Math.ceil(fraction * sorted.length) - 1;
+        return sorted[Math.max(0, Math.min(sorted.length - 1, index))];
+    }
+
+    private static double round(double value) {
+        return Math.round(value * 100.0) / 100.0;
+    }
+}
+"""
+
 
 class PartitionCountLatencyTest(Test):
     """
@@ -130,8 +316,13 @@ class PartitionCountLatencyTest(Test):
     the queueing on the connection of the producer, the wait for the followers, and the work that the brokers do
     for the consumers.
 
-    The test returns what the producers and the consumers measured. The files of the brokers are collected with
-    their logs and are analysed afterwards.
+    With 2000 partitions the brokers of the earlier runs spent their time on the entries of the memory mapped
+    indexes. To tell what an entry costs and why, the test also saves for every broker what its container runs
+    on, the page faults and the CPU time in user and kernel mode of each thread, and the counters of its cgroup,
+    and at the end a probe makes the same writes without a broker on three file systems of the first broker.
+
+    The test returns what the producers, the consumers and the probe measured. The files of the brokers are
+    collected with their logs and are analysed afterwards.
     """
 
     TOPIC = "orders"
@@ -168,6 +359,41 @@ class PartitionCountLatencyTest(Test):
         "record-retry-rate",
     ]
 
+    # With these options the flight recorder names the line that a thread executes. Without them it names the next
+    # line at which the compiled code can stop the thread.
+    JVM_OPTIONS = "-XX:+UnlockDiagnosticVMOptions -XX:+DebugNonSafepoints"
+
+    # The memory, CPU and I/O counters of the container of a broker, and those of its host.
+    SYSTEM_FILES = [
+        "/sys/fs/cgroup/memory.current",
+        "/sys/fs/cgroup/memory.stat",
+        "/sys/fs/cgroup/memory.events",
+        "/sys/fs/cgroup/memory.pressure",
+        "/sys/fs/cgroup/cpu.stat",
+        "/sys/fs/cgroup/io.stat",
+        "/sys/fs/cgroup/io.pressure",
+        "/proc/vmstat",
+        "/proc/meminfo",
+        "/proc/loadavg",
+    ]
+
+    # The probe appends as often as one broker did with 2000 partitions in the earlier runs: about 38 batches a
+    # second as the leader and 76 as a follower, of about 12 KB each.
+    PROBE_PARTITIONS = 2000
+    PROBE_SECONDS = 50
+    PROBE_APPENDS_PER_SEC = 114
+    PROBE_BATCH_BYTES = 12288
+    # How long one run of the probe may take with the creation of its files.
+    PROBE_TIMEOUT_SEC = 180
+    PROBE_DIRECTORIES = [
+        # The file system of the container, which also holds the data of the brokers.
+        ("container", "/mnt/index-write-probe", PROBE_BATCH_BYTES),
+        # A directory of the host that is mounted into the container.
+        ("host", "/opt/kafka-dev/build/index-write-probe", PROBE_BATCH_BYTES),
+        # Memory only. The batches are left out because they do not fit.
+        ("tmpfs", "/dev/shm/index-write-probe", 0),
+    ]
+
     JMX_OBJECT_NAMES = [
         "kafka.network:type=RequestMetrics,name=*,request=Produce",
         "kafka.network:type=RequestMetrics,name=*,request=FetchFollower",
@@ -182,7 +408,8 @@ class PartitionCountLatencyTest(Test):
 
     def __init__(self, test_context):
         super(PartitionCountLatencyTest, self).__init__(test_context=test_context)
-        self.kafka = KafkaService(test_context, num_nodes=3, zk=None, controller_num_nodes_override=1)
+        self.kafka = KafkaService(test_context, num_nodes=3, zk=None, controller_num_nodes_override=1,
+                                  extra_kafka_opts=self.JVM_OPTIONS)
         # Debug logging would dominate the CPU time of the brokers.
         self.kafka.log_level = "INFO"
         self.client = CommandLineHost(test_context)
@@ -210,6 +437,7 @@ class PartitionCountLatencyTest(Test):
         })
         for node in self.kafka.nodes:
             node.account.create_file(self._flight_recorder_settings(), FLIGHT_RECORDER_SETTINGS)
+        self._save_environment()
         self._start_consumer_groups()
         # The first records are handled by code that the JVMs of the brokers have not compiled yet.
         self._produce("warm-up", self.BASELINE_PARTITIONS, "default", observe=False)
@@ -243,7 +471,7 @@ class PartitionCountLatencyTest(Test):
         self._produce("scaled-out", 2000, "large buffer", buffer_memory=self.LARGE_BUFFER_MEMORY, profile=True)
         self._wait_for_consumers()
 
-        results = {"runs": self.runs}
+        results = {"runs": self.runs, "index_write_probe": self._probe_index_writes()}
         self.logger.info("Results:\n%s" % json.dumps(results, indent=2, sort_keys=True))
         return results
 
@@ -303,18 +531,75 @@ class PartitionCountLatencyTest(Test):
     def _broker_snapshot(self, label):
         """
         Saves for each broker the CPU time that each of its threads has used, the totals of its garbage collector
-        and its request metrics. The files are collected with the logs of the brokers.
+        and its request metrics, and from the kernel the page faults and the CPU time in user and kernel mode of
+        each thread and the counters of the container. The files are collected with the logs of the brokers.
         """
         for node in self.kafka.nodes:
             pid = self.kafka.pids(node)[0]
             prefix = "%s/diag-%s" % (KafkaService.OPERATIONAL_LOG_INFO_DIR, label)
-            cmd = "date +%%s.%%N > %s.time; jstack %s | grep '^\"' > %s.threads 2>&1; jstat -gc %s > %s.gc 2>&1; " % \
-                  (prefix, pid, prefix, pid, prefix)
+            cmd = "date +%%s.%%N > %s.time; " % prefix
+            # One line for each thread, which starts with the id that jstack prints as nid.
+            cmd += "cat /proc/%s/task/*/stat > %s.taskstat 2>/dev/null; " % (pid, prefix)
+            cmd += "for f in %s /proc/%s/io; do echo \"#file $f\"; cat $f; done > %s.system 2>&1; " % \
+                   (" ".join(self.SYSTEM_FILES), pid, prefix)
+            cmd += "jstack %s | grep '^\"' > %s.threads 2>&1; jstat -gc %s > %s.gc 2>&1; " % (pid, prefix, pid, prefix)
             cmd += "%s org.apache.kafka.tools.JmxTool --jmx-url service:jmx:rmi:///jndi/rmi://127.0.0.1:%d/jmxrmi " \
                    "--one-time true --report-format properties --attributes Count,Mean,Value %s > %s.jmx 2>&1" % \
                    (self._script("kafka-run-class.sh"), self.kafka.jmx_port,
                     " ".join("--object-name '%s'" % name for name in self.JMX_OBJECT_NAMES), prefix)
             node.account.ssh(cmd, allow_fail=True)
+
+    def _save_environment(self):
+        """
+        Saves for each broker what its container runs on: the kernel, the file system that holds its data, the
+        limits of its cgroup and the settings of the kernel for dirty pages. The file is collected with its logs.
+        """
+        for node in self.kafka.nodes:
+            data = KafkaService.DATA_LOG_DIR_1
+            commands = [
+                ("kernel", "uname -a; nproc"),
+                ("file system of the data", "df -T %s; stat -f %s; findmnt -T %s" % (data, data, data)),
+                ("mounts", "cat /proc/mounts"),
+                ("user namespace", "cat /proc/self/uid_map"),
+                ("cgroup", "cat /proc/self/cgroup; grep -H . /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.high "
+                           "/sys/fs/cgroup/memory.swap.max /sys/fs/cgroup/cpu.max"),
+                ("dirty pages and huge pages", "grep -H . /proc/sys/vm/dirty_* "
+                                               "/sys/kernel/mm/transparent_hugepage/enabled"),
+                ("broker", "tr '\\0' ' ' < /proc/%s/cmdline; echo; java -version" % self.kafka.pids(node)[0]),
+            ]
+            script = "; ".join("echo '# %s'; %s" % (title, command) for title, command in commands)
+            node.account.ssh("{ %s; } > %s/environment.txt 2>&1" % (script, KafkaService.OPERATIONAL_LOG_INFO_DIR),
+                             allow_fail=True)
+            file_system = "".join(node.account.ssh_capture("df -T %s | tail -1" % data, allow_fail=True)).strip()
+            self.logger.info("The data of %s is on: %s" % (node.account.hostname, file_system))
+
+    def _probe_index_writes(self):
+        """
+        On the first broker, while the brokers are idle, append to the files of as many partitions as the topic
+        has at the end, the way a broker appends a batch, once in each directory of the probe. Returns what the
+        writes took in each directory. A probe that fails is logged and does not fail the measurement.
+        """
+        node = self.kafka.nodes[0]
+        source = "%s/IndexWriteProbe.java" % KafkaService.OPERATIONAL_LOG_INFO_DIR
+        results = {}
+        try:
+            node.account.create_file(source, INDEX_WRITE_PROBE)
+            for name, directory, batch_bytes in self.PROBE_DIRECTORIES:
+                output = "%s/index-write-probe-%s.json" % (KafkaService.OPERATIONAL_LOG_INFO_DIR, name)
+                cmd = "rm -rf %s; mkdir -p %s && timeout %d java -Xmx256m %s %s %d %d %d %d > %s 2> %s.err; " \
+                      "rm -rf %s; cat %s" % \
+                      (directory, directory, self.PROBE_TIMEOUT_SEC, source, directory, self.PROBE_PARTITIONS,
+                       self.PROBE_SECONDS, self.PROBE_APPENDS_PER_SEC, batch_bytes, output, output, directory, output)
+                printed = "".join(node.account.ssh_capture(cmd, allow_fail=True)).strip()
+                try:
+                    results[name] = json.loads(printed)
+                except ValueError:
+                    error = "".join(node.account.ssh_capture("tail -c 1000 %s.err" % output, allow_fail=True))
+                    results[name] = {"directory": directory, "error": (printed + " " + error).strip()[-1000:]}
+                self.logger.info("Index write probe, %s: %s" % (name, json.dumps(results[name], sort_keys=True)))
+        except Exception as e:
+            self.logger.warn("The index write probe failed: %s" % e)
+        return results
 
     def _flight_recorder_settings(self):
         return "%s/request-handling.jfc" % KafkaService.OPERATIONAL_LOG_INFO_DIR
