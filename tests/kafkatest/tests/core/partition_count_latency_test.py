@@ -138,7 +138,8 @@ import java.util.concurrent.locks.LockSupport;
  * Writes to the files of many partitions the way a broker appends a batch to a log segment: the batch goes to
  * the log file through its channel, then one entry goes to the memory mapped offset index and one to the memory
  * mapped time index. Each of the three writes is timed, so that the cost of the file system under a directory
- * shows without a broker.
+ * shows without a broker. The partitions take turns, so each one is written again after partitions divided by
+ * appendsPerSecond seconds.
  *
  * usage: java IndexWriteProbe.java directory partitions seconds appendsPerSecond batchBytes
  */
@@ -147,6 +148,8 @@ public class IndexWriteProbe {
     private static final int OFFSET_INDEX_BYTES = 10 * 1024 * 1024;
     private static final int TIME_INDEX_BYTES = 12 * (10 * 1024 * 1024 / 12);
     private static final String[] WRITES = {"log write", "offset index entry", "time index entry"};
+    private static final long BUCKET_NANOS = 5_000_000_000L;
+    private static final long SLOW_NANOS = 1_000_000L;
 
     public static void main(String[] args) throws Exception {
         Path directory = Paths.get(args[0]);
@@ -176,28 +179,34 @@ public class IndexWriteProbe {
             order.add(i);
         Collections.shuffle(order, new Random(2));
 
-        int capacity = Math.max(1, seconds * appendsPerSecond) + 1;
-        // nanos[write][0] holds the first append to each partition, nanos[write][1] the later ones.
-        long[][][] nanos = new long[WRITES.length][2][capacity];
-        int[] counts = new int[2];
-        long[] threadBefore = threadCounters();
+        int capacity = Math.max(1, seconds * appendsPerSecond);
+        long[][] nanos = new long[WRITES.length][capacity];
+        int buckets = (int) (seconds * 1_000_000_000L / BUCKET_NANOS) + 1;
+        int[] bucketAppends = new int[buckets];
+        long[][] bucketNanos = new long[WRITES.length][buckets];
+        int[][] bucketSlow = new int[WRITES.length][buckets];
+        // The counters of this thread at the start of each bucket, and at the end of the last one.
+        long[][] bucketCounters = new long[buckets + 1][];
+
         long start = System.nanoTime();
         long end = start + seconds * 1_000_000_000L;
         long interval = 1_000_000_000L / appendsPerSecond;
         int appends = 0;
-        while (appends < capacity - 1) {
-            long due = start + appends * interval;
-            if (due >= end)
-                break;
-            long wait = due - System.nanoTime();
+        int lastBucket = -1;
+        while (appends < capacity) {
+            long wait = start + appends * interval - System.nanoTime();
             if (wait > 0)
                 LockSupport.parkNanos(wait);
+            long t0 = System.nanoTime();
+            // A probe that cannot keep up with its rate ends on time with fewer appends.
+            if (t0 >= end)
+                break;
+            int bucket = (int) ((t0 - start) / BUCKET_NANOS);
+            while (lastBucket < bucket)
+                bucketCounters[++lastBucket] = threadCounters();
             int partition = order.get(appends % partitions);
             int entry = appends / partitions;
-            int phase = entry == 0 ? 0 : 1;
-            int n = counts[phase]++;
 
-            long t0 = System.nanoTime();
             if (batchBytes > 0) {
                 batchBuffer.clear();
                 while (batchBuffer.hasRemaining())
@@ -213,13 +222,19 @@ public class IndexWriteProbe {
             timeIndex.putInt(entry * 100);
             long t3 = System.nanoTime();
 
-            nanos[0][phase][n] = t1 - t0;
-            nanos[1][phase][n] = t2 - t1;
-            nanos[2][phase][n] = t3 - t2;
+            long[] took = {t1 - t0, t2 - t1, t3 - t2};
+            bucketAppends[bucket]++;
+            for (int write = 0; write < WRITES.length; write++) {
+                nanos[write][appends] = took[write];
+                bucketNanos[write][bucket] += took[write];
+                if (took[write] >= SLOW_NANOS)
+                    bucketSlow[write][bucket]++;
+            }
             appends++;
         }
         double elapsedSec = (System.nanoTime() - start) / 1e9;
-        long[] threadAfter = threadCounters();
+        int usedBuckets = lastBucket + 1;
+        bucketCounters[usedBuckets] = threadCounters();
 
         StringBuilder json = new StringBuilder("{");
         json.append("\"directory\": \"").append(directory).append("\", ");
@@ -230,34 +245,58 @@ public class IndexWriteProbe {
         json.append("\"batch_bytes\": ").append(batchBytes).append(", ");
         json.append("\"seconds\": ").append(round(elapsedSec)).append(", ");
         json.append("\"setup_ms\": ").append(round(setupMs)).append(", ");
-        if (threadBefore != null && threadAfter != null) {
-            // The counters of the thread that wrote: its page faults, and its CPU time in user and kernel mode
-            // in clock ticks of 10 ms.
-            json.append("\"minor_faults\": ").append(threadAfter[0] - threadBefore[0]).append(", ");
-            json.append("\"major_faults\": ").append(threadAfter[1] - threadBefore[1]).append(", ");
-            json.append("\"user_cpu_ms\": ").append(10 * (threadAfter[2] - threadBefore[2])).append(", ");
-            json.append("\"kernel_cpu_ms\": ").append(10 * (threadAfter[3] - threadBefore[3])).append(", ");
+        long[] first = bucketCounters[0];
+        long[] last = bucketCounters[usedBuckets];
+        if (first != null && last != null) {
+            // Of the thread that wrote: its page faults, and its CPU time in user and kernel mode. The kernel
+            // counts the CPU time in clock ticks of 10 ms.
+            json.append("\"minor_faults\": ").append(last[0] - first[0]).append(", ");
+            json.append("\"major_faults\": ").append(last[1] - first[1]).append(", ");
+            json.append("\"user_cpu_ms\": ").append(10 * (last[2] - first[2])).append(", ");
+            json.append("\"kernel_cpu_ms\": ").append(10 * (last[3] - first[3])).append(", ");
         }
-        String[] phases = {"first append to a partition", "later appends"};
-        for (int phase = 0; phase < 2; phase++) {
-            json.append("\"").append(phases[phase]).append("\": {");
-            json.append("\"appends\": ").append(counts[phase]);
-            for (int write = 0; write < WRITES.length; write++) {
-                long[] sorted = Arrays.copyOf(nanos[write][phase], counts[phase]);
-                Arrays.sort(sorted);
-                long total = 0;
-                for (long value : sorted)
-                    total += value;
-                json.append(", \"").append(WRITES[write]).append("\": {");
-                json.append("\"total_ms\": ").append(round(total / 1e6)).append(", ");
-                json.append("\"avg_us\": ").append(round(sorted.length == 0 ? 0 : total / 1e3 / sorted.length)).append(", ");
-                json.append("\"p50_us\": ").append(round(percentile(sorted, 0.50) / 1e3)).append(", ");
-                json.append("\"p99_us\": ").append(round(percentile(sorted, 0.99) / 1e3)).append(", ");
-                json.append("\"max_us\": ").append(round(percentile(sorted, 1.0) / 1e3)).append("}");
+        json.append("\"writes\": {");
+        for (int write = 0; write < WRITES.length; write++) {
+            long[] sorted = Arrays.copyOf(nanos[write], appends);
+            Arrays.sort(sorted);
+            long total = 0;
+            int slow = 0;
+            for (long value : sorted) {
+                total += value;
+                if (value >= SLOW_NANOS)
+                    slow++;
             }
-            json.append(phase == 0 ? "}, " : "}");
+            json.append(write == 0 ? "\"" : ", \"").append(WRITES[write]).append("\": {");
+            json.append("\"total_ms\": ").append(round(total / 1e6)).append(", ");
+            json.append("\"avg_us\": ").append(round(appends == 0 ? 0 : total / 1e3 / appends)).append(", ");
+            json.append("\"p50_us\": ").append(round(percentile(sorted, 0.50) / 1e3)).append(", ");
+            json.append("\"p99_us\": ").append(round(percentile(sorted, 0.99) / 1e3)).append(", ");
+            json.append("\"max_us\": ").append(round(percentile(sorted, 1.0) / 1e3)).append(", ");
+            json.append("\"1_ms_or_longer\": ").append(slow).append("}");
         }
-        json.append("}");
+        // For each 5 seconds of the run: the appends, the faults and the kernel CPU time of the thread, and for
+        // each kind of write its average and how many took 1 ms or longer.
+        json.append("}, \"bucket_seconds\": ").append(BUCKET_NANOS / 1_000_000_000L).append(", \"buckets\": {");
+        json.append("\"appends\": ").append(Arrays.toString(Arrays.copyOf(bucketAppends, usedBuckets)));
+        if (first != null && last != null) {
+            long[] faults = new long[usedBuckets];
+            long[] kernelMs = new long[usedBuckets];
+            for (int bucket = 0; bucket < usedBuckets; bucket++) {
+                faults[bucket] = bucketCounters[bucket + 1][0] - bucketCounters[bucket][0];
+                kernelMs[bucket] = 10 * (bucketCounters[bucket + 1][3] - bucketCounters[bucket][3]);
+            }
+            json.append(", \"minor_faults\": ").append(Arrays.toString(faults));
+            json.append(", \"kernel_cpu_ms\": ").append(Arrays.toString(kernelMs));
+        }
+        for (int write = 0; write < WRITES.length; write++) {
+            double[] average = new double[usedBuckets];
+            for (int bucket = 0; bucket < usedBuckets; bucket++)
+                average[bucket] = round(bucketAppends[bucket] == 0 ? 0 : bucketNanos[write][bucket] / 1e3 / bucketAppends[bucket]);
+            json.append(", \"").append(WRITES[write]).append(" avg_us\": ").append(Arrays.toString(average));
+            json.append(", \"").append(WRITES[write]).append(" 1_ms_or_longer\": ")
+                .append(Arrays.toString(Arrays.copyOf(bucketSlow[write], usedBuckets)));
+        }
+        json.append("}}");
         System.out.println(json);
     }
 
@@ -377,21 +416,24 @@ class PartitionCountLatencyTest(Test):
         "/proc/loadavg",
     ]
 
-    # The probe appends as often as one broker did with 2000 partitions in the earlier runs: about 38 batches a
-    # second as the leader and 76 as a follower, of about 12 KB each.
     PROBE_PARTITIONS = 2000
-    PROBE_SECONDS = 50
-    PROBE_APPENDS_PER_SEC = 114
-    PROBE_BATCH_BYTES = 12288
-    # How long one run of the probe may take with the creation of its files.
-    PROBE_TIMEOUT_SEC = 180
-    PROBE_DIRECTORIES = [
+    # How long a run of the probe may take longer than its appends, for the creation of its files.
+    PROBE_SETUP_TIMEOUT_SEC = 90
+    # The runs of the probe: name, directory, seconds, appends per second, bytes of a batch.
+    #
+    # In the earlier runs with 2000 partitions a broker appended about 114 batches of 12 KB a second, 38 as the
+    # leader and 76 as a follower, so a partition was written every 17 seconds, and an append took 12 ms of CPU
+    # time. In the one run that kept up, a broker appended about 1700 batches of 3 KB a second, so a partition
+    # was written every second, and an append took 0.4 ms. The slow runs last for several rounds of the kernel
+    # that writes dirty pages back, which by default takes pages that have been dirty for 30 seconds.
+    PROBES = [
         # The file system of the container, which also holds the data of the brokers.
-        ("container", "/mnt/index-write-probe", PROBE_BATCH_BYTES),
+        ("container", "/mnt/index-write-probe", 105, 114, 12288),
         # A directory of the host that is mounted into the container.
-        ("host", "/opt/kafka-dev/build/index-write-probe", PROBE_BATCH_BYTES),
-        # Memory only. The batches are left out because they do not fit.
-        ("tmpfs", "/dev/shm/index-write-probe", 0),
+        ("host", "/opt/kafka-dev/build/index-write-probe", 105, 114, 12288),
+        # Memory only, which is never written back. The batches are left out because they do not fit.
+        ("tmpfs", "/dev/shm/index-write-probe", 60, 114, 0),
+        ("container-fast", "/mnt/index-write-probe", 40, 1700, 3300),
     ]
 
     JMX_OBJECT_NAMES = [
@@ -576,20 +618,20 @@ class PartitionCountLatencyTest(Test):
     def _probe_index_writes(self):
         """
         On the first broker, while the brokers are idle, append to the files of as many partitions as the topic
-        has at the end, the way a broker appends a batch, once in each directory of the probe. Returns what the
-        writes took in each directory. A probe that fails is logged and does not fail the measurement.
+        has at the end, the way a broker appends a batch, once for each run of the probe. Returns what the
+        writes took in each run. A probe that fails is logged and does not fail the measurement.
         """
         node = self.kafka.nodes[0]
         source = "%s/IndexWriteProbe.java" % KafkaService.OPERATIONAL_LOG_INFO_DIR
         results = {}
         try:
             node.account.create_file(source, INDEX_WRITE_PROBE)
-            for name, directory, batch_bytes in self.PROBE_DIRECTORIES:
+            for name, directory, seconds, appends_per_sec, batch_bytes in self.PROBES:
                 output = "%s/index-write-probe-%s.json" % (KafkaService.OPERATIONAL_LOG_INFO_DIR, name)
                 cmd = "rm -rf %s; mkdir -p %s && timeout %d java -Xmx256m %s %s %d %d %d %d > %s 2> %s.err; " \
                       "rm -rf %s; cat %s" % \
-                      (directory, directory, self.PROBE_TIMEOUT_SEC, source, directory, self.PROBE_PARTITIONS,
-                       self.PROBE_SECONDS, self.PROBE_APPENDS_PER_SEC, batch_bytes, output, output, directory, output)
+                      (directory, directory, seconds + self.PROBE_SETUP_TIMEOUT_SEC, source, directory,
+                       self.PROBE_PARTITIONS, seconds, appends_per_sec, batch_bytes, output, output, directory, output)
                 printed = "".join(node.account.ssh_capture(cmd, allow_fail=True)).strip()
                 try:
                     results[name] = json.loads(printed)
