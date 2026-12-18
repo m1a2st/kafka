@@ -1,0 +1,806 @@
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#    http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import json
+import re
+import time
+
+from ducktape.mark import matrix
+from ducktape.mark.resource import cluster
+from ducktape.services.service import Service
+from ducktape.tests.test import Test
+from ducktape.utils.util import wait_until
+
+from kafkatest.services.kafka import KafkaService, quorum
+from kafkatest.version import DEV_BRANCH
+
+
+class ClientHosts(Service):
+    """The nodes on which the test runs the command line clients, one client on each node."""
+
+    ROOT = "/mnt/partition_count_latency"
+
+    logs = {
+        "command_line_output": {
+            "path": ROOT,
+            "collect_default": True}
+    }
+
+    def __init__(self, context, num_nodes):
+        super(ClientHosts, self).__init__(context, num_nodes=num_nodes)
+
+    def start_node(self, node):
+        node.version = DEV_BRANCH
+        node.account.ssh("mkdir -p %s" % ClientHosts.ROOT, allow_fail=False)
+
+    def stop_node(self, node):
+        for java_class in ("ConsoleConsumer", "ProducerPerformance"):
+            node.account.kill_java_processes(java_class, clean_shutdown=False, allow_fail=True)
+
+    def clean_node(self, node):
+        self.stop_node(node)
+        node.account.ssh("rm -rf %s" % ClientHosts.ROOT, allow_fail=True)
+
+
+# Reads the lines that a console consumer prints for its records, "CreateTime:<milliseconds>", and counts for each
+# second in which records were created how many of them arrived after how many milliseconds. The counts are
+# appended to a file every second as lines of "<second of creation> <milliseconds> <records>". The milliseconds
+# are exact below 100 and are rounded down to two digits above.
+LATENCY_RECORDER = """
+import collections, sys, threading, time
+
+counts = collections.Counter()
+lock = threading.Lock()
+
+def write():
+    out = open(sys.argv[1], "a")
+    while True:
+        time.sleep(1)
+        with lock:
+            lines = ["%d %d %d" % (second, ms, records) for (second, ms), records in counts.items()]
+            counts.clear()
+        if lines:
+            out.write("\\n".join(lines) + "\\n")
+            out.flush()
+
+threading.Thread(target=write, daemon=True).start()
+for line in sys.stdin:
+    if not line.startswith("CreateTime:"):
+        continue
+    try:
+        created = int(line[11:])
+    except ValueError:
+        continue
+    ms = max(0, int(time.time() * 1000) - created)
+    digits = len(str(ms))
+    if digits > 2:
+        ms -= ms % 10 ** (digits - 2)
+    with lock:
+        counts[(created // 1000, ms)] += 1
+time.sleep(2)
+"""
+
+# What the flight recorder of a broker records while the producers run: where its threads execute, and where they
+# wait for a lock or are parked for a millisecond or longer.
+FLIGHT_RECORDER_SETTINGS = """<?xml version="1.0" encoding="UTF-8"?>
+<configuration version="2.0" label="Request handling" description="Execution samples and waits of a broker">
+  <event name="jdk.ExecutionSample">
+    <setting name="enabled">true</setting>
+    <setting name="period">10 ms</setting>
+  </event>
+  <event name="jdk.NativeMethodSample">
+    <setting name="enabled">true</setting>
+    <setting name="period">20 ms</setting>
+  </event>
+  <event name="jdk.JavaMonitorEnter">
+    <setting name="enabled">true</setting>
+    <setting name="stackTrace">true</setting>
+    <setting name="threshold">1 ms</setting>
+  </event>
+  <event name="jdk.ThreadPark">
+    <setting name="enabled">true</setting>
+    <setting name="stackTrace">true</setting>
+    <setting name="threshold">1 ms</setting>
+  </event>
+</configuration>
+"""
+
+# A line that the producer performance tool prints for each reporting interval, and the line of its totals.
+PRODUCER_WINDOW = re.compile(r"^(\d+) records sent, ([\d.]+) records/sec \([\d.]+ MB/sec\), "
+                             r"([\d.]+) ms avg latency, ([\d.]+) ms max latency\.\s*$")
+PRODUCER_TOTAL = re.compile(r"^(\d+) records sent, ([\d.]+) records/sec \([\d.]+ MB/sec\), "
+                            r"([\d.]+) ms avg latency, ([\d.]+) ms max latency, "
+                            r"(\d+) ms 50th, (\d+) ms 95th, (\d+) ms 99th, (\d+) ms 99.9th\.\s*$")
+PRODUCER_METRIC = re.compile(r"^(\S+?):(\S+?):\{(.*?)\}\s+:\s+(\S+)\s*$")
+
+
+class MultiProducerPartitionCountLatencyTest(Test):
+    """
+    A measurement, not a test to merge: what does the same traffic of several producers take on a topic with 20,
+    200, 2000 and 20000 partitions?
+
+    Each partition count is a test of its own, with its own brokers. Four producers on four nodes send the same
+    keyed traffic at the same time, a quarter of it each, to a topic that has all of its partitions from the
+    start, while a consumer group of each group protocol reads the topic. The producers run with the default
+    configuration except for acks=all and the compression. From 2000 partitions on, the default buffer.memory
+    holds no more than one batch for each partition, and the producers run a second time with a larger buffer,
+    so that the brokers and not the buffer of the producers limit the traffic.
+
+    A producer that does not deliver its records is not waited for: every run of the producers starts with a
+    short run that tells how much the brokers deliver, and the run that is measured sends as many records as fit
+    in its time at that rate. A producer that still runs when its time is over is stopped, and then only the
+    numbers that it printed while it ran are kept.
+
+    Around each measured run the test saves, for every broker, the request metrics, the CPU time of each thread
+    and the counters of its container, and it records one broker with the flight recorder. The test returns
+    what the producers and the consumers measured. The files of the brokers are collected with their logs.
+
+    The test uses 12 nodes, so that the tests of two partition counts do not run at the same time on a cluster of
+    fewer than 24 nodes.
+    """
+
+    TOPIC = "orders"
+    REPLICATION_FACTOR = 3
+    # The index files of a partition are 64 KB long instead of 10 MB. On the machine of the earlier runs a write
+    # to an index that was not in memory brought megabytes of the file into the page cache, and the memory did not
+    # hold the index files of 2000 partitions. The length is the same for every partition count.
+    INDEX_BYTES = 64 * 1024
+    # A controller writes at most 10000 records for one request, and each new partition is a record.
+    PARTITIONS_PER_REQUEST = 5000
+
+    NUM_PRODUCERS = 4
+    # The traffic of all producers together.
+    RECORDS_PER_SEC = 40000
+    RECORD_SIZE = 200
+    COMPRESSION_TYPE = "zstd"
+    KEY_RANGE = 1000000
+    # From this many partitions on, the default buffer.memory of 32 MB holds no more than one batch of the default
+    # batch.size of 16 KB for each partition, and the producers also run with a larger buffer.
+    LARGE_BUFFER_FROM_PARTITIONS = 2000
+    LARGE_BUFFER_MEMORY = 512 * 1024 * 1024
+    # The default heap of the producer performance tool is as large as the large buffer.
+    LARGE_BUFFER_HEAP = "-Xmx2G"
+
+    # The first run of the producers: the brokers compile the code that handles the records, every partition gets
+    # its first records, and the run tells how many records the brokers deliver in a second.
+    WARM_UP_SEC = 15
+    WARM_UP_TIMEOUT_SEC = 60
+    # How long the measured run takes when the brokers deliver the traffic, how long it is planned to take when
+    # they deliver less, and when its producers are stopped.
+    MEASURE_SEC = 30
+    SATURATED_MEASURE_SEC = 60
+    MEASURE_TIMEOUT_SEC = 150
+    MIN_RECORDS_PER_PRODUCER = 5000
+
+    GROUP_PROTOCOLS = ["classic", "consumer"]
+    CONSUMERS_PER_GROUP = 2
+    # A consumer of the largest topic is assigned 10000 partitions.
+    CONSUMER_HEAP = "-Xmx1G"
+    # How long the brokers get after the partitions are created and between two runs of the producers.
+    SETTLE_SEC = 15
+    # How long the consumers get to receive the records of producers that have ended.
+    CONSUME_TIMEOUT_SEC = 60
+
+    # ducktape gives up on a test after 30 minutes and then collects no logs. The test stops starting new runs when
+    # this much time has passed since its brokers were started, and shortens its timeouts to what is left.
+    TIME_BUDGET_SEC = 23 * 60
+    # What the runs of one configuration of the producers take at most.
+    CONFIGURATION_SEC = 420
+    MIN_TIMEOUT_SEC = 20
+
+    PRODUCER_METRICS = [
+        "batch-size-avg",
+        "records-per-request-avg",
+        "compression-rate-avg",
+        "request-rate",
+        "request-size-avg",
+        "record-queue-time-avg",
+        "request-latency-avg",
+        "bufferpool-wait-ratio",
+        "produce-throttle-time-avg",
+        "record-retry-rate",
+    ]
+
+    # A broker with 20000 partitions does not fit in the default heap of 1 GB. The other options let the flight
+    # recorder name the line that a thread executes instead of the next line at which the thread can be stopped.
+    JVM_OPTIONS = "-Xms3G -Xmx3G -XX:+UnlockDiagnosticVMOptions -XX:+DebugNonSafepoints"
+
+    # The memory, CPU and I/O counters of the container of a broker, and those of its host.
+    SYSTEM_FILES = [
+        "/sys/fs/cgroup/memory.current",
+        "/sys/fs/cgroup/memory.stat",
+        "/sys/fs/cgroup/memory.events",
+        "/sys/fs/cgroup/memory.pressure",
+        "/sys/fs/cgroup/cpu.stat",
+        "/sys/fs/cgroup/io.stat",
+        "/sys/fs/cgroup/io.pressure",
+        "/proc/vmstat",
+        "/proc/meminfo",
+        "/proc/loadavg",
+    ]
+
+    JMX_OBJECT_NAMES = [
+        "kafka.network:type=RequestMetrics,name=*,request=Produce",
+        "kafka.network:type=RequestMetrics,name=*,request=FetchFollower",
+        "kafka.network:type=RequestMetrics,name=*,request=FetchConsumer",
+        "kafka.network:type=RequestMetrics,name=*,request=OffsetCommit",
+        "kafka.network:type=RequestChannel,name=*",
+        "kafka.network:type=SocketServer,name=*",
+        "kafka.server:type=KafkaRequestHandlerPool,name=*",
+        "kafka.server:type=DelayedOperationPurgatory,name=*,delayedOperation=*",
+        "kafka.server:type=ReplicaManager,name=*",
+    ]
+
+    def __init__(self, test_context):
+        super(MultiProducerPartitionCountLatencyTest, self).__init__(test_context=test_context)
+        self.kafka = KafkaService(test_context, num_nodes=3, zk=None, controller_num_nodes_override=1,
+                                  extra_kafka_opts=self.JVM_OPTIONS)
+        # Debug logging would dominate the CPU time of the brokers.
+        self.kafka.log_level = "INFO"
+        self.clients = ClientHosts(test_context,
+                                   self.NUM_PRODUCERS + len(self.GROUP_PROTOCOLS) * self.CONSUMERS_PER_GROUP)
+        self.runs = []
+        self.deadline = time.time() + self.TIME_BUDGET_SEC
+
+    def setUp(self):
+        self.deadline = time.time() + self.TIME_BUDGET_SEC
+        self.kafka.start()
+        self.clients.start()
+
+    def teardown(self):
+        # A clean shutdown takes long with this many partitions and adds nothing to the test.
+        self.clients.stop()
+        for node in self.kafka.nodes:
+            self.kafka.stop_node(node, clean_shutdown=False, timeout_sec=60)
+        self.kafka.stop()
+
+    @cluster(num_nodes=12)
+    @matrix(metadata_quorum=[quorum.isolated_kraft], partitions=[20, 200, 2000, 20000])
+    def test_latency_with_several_producers(self, metadata_quorum, partitions):
+        for node in self.kafka.nodes:
+            node.account.create_file(self._flight_recorder_settings(), FLIGHT_RECORDER_SETTINGS)
+        results = {"partitions": partitions, "producers": self.NUM_PRODUCERS, "runs": self.runs}
+        results["topic_creation_sec"] = self._create_topic(partitions)
+        self.logger.info("Created %d partitions in %.1f seconds" % (partitions, results["topic_creation_sec"]))
+        self._save_environment()
+        self._start_consumer_groups()
+        time.sleep(self.SETTLE_SEC)
+
+        configurations = [("default", None)]
+        if partitions >= self.LARGE_BUFFER_FROM_PARTITIONS:
+            configurations.append(("large buffer", self.LARGE_BUFFER_MEMORY))
+        for producer, buffer_memory in configurations:
+            if self._remaining() < self.CONFIGURATION_SEC:
+                self.logger.warn("Only %d seconds are left, the producers do not run with the %s configuration" %
+                                 (self._remaining(), producer))
+                results["skipped"] = results.get("skipped", []) + [producer]
+                continue
+            target = self.RECORDS_PER_SEC // self.NUM_PRODUCERS
+            warm_up = self._produce(partitions, "%s warm-up" % producer, target * self.WARM_UP_SEC,
+                                    self.WARM_UP_TIMEOUT_SEC, buffer_memory=buffer_memory)
+            self._wait_for_consumers(warm_up)
+            time.sleep(self.SETTLE_SEC)
+            run = self._produce(partitions, producer, self._records_to_measure(warm_up),
+                                self.MEASURE_TIMEOUT_SEC, buffer_memory=buffer_memory, measure=True)
+            self._wait_for_consumers(run)
+
+        self.logger.info("Results:\n%s" % json.dumps(results, indent=2, sort_keys=True))
+        return results
+
+    # ---- time
+
+    def _remaining(self):
+        """The seconds that are left before the test stops starting new runs."""
+        return self.deadline - time.time()
+
+    def _bounded(self, timeout_sec):
+        """A timeout that is not longer than the time that the test has left."""
+        return int(max(self.MIN_TIMEOUT_SEC, min(timeout_sec, self._remaining())))
+
+    # ---- nodes
+
+    @property
+    def producer_nodes(self):
+        return self.clients.nodes[:self.NUM_PRODUCERS]
+
+    @property
+    def consumer_nodes(self):
+        return self.clients.nodes[self.NUM_PRODUCERS:]
+
+    def _script(self, name):
+        return self.kafka.path.script(name, self.kafka.nodes[0])
+
+    def _capture(self, node, cmd, allow_fail=False):
+        self.logger.debug("Running on %s: %s" % (node.account.hostname, cmd))
+        return "".join(node.account.ssh_capture(cmd, allow_fail=allow_fail))
+
+    def _numbers(self, node, cmd):
+        """The numbers that a command prints, one on each line. Lines that are no number are left out."""
+        numbers = []
+        for line in self._capture(node, cmd, allow_fail=True).split():
+            try:
+                numbers.append(float(line))
+            except ValueError:
+                continue
+        return numbers
+
+    def _int(self, node, cmd):
+        """The number that a command prints last, or 0 if it prints none."""
+        numbers = self._numbers(node, cmd)
+        if not numbers:
+            self.logger.warn("No number in the output of %s on %s" % (cmd, node.account.hostname))
+            return 0
+        return int(numbers[-1])
+
+    def _client_time(self):
+        """
+        The time in seconds on a node of the clients. The producers stamp the records and the consumers time their
+        arrival with the clock of their nodes, which are containers of one host.
+        """
+        return int(self._capture(self.clients.nodes[0], "date +%s").strip())
+
+    # ---- topic
+
+    def _topics(self, arguments, allow_fail=False):
+        return self._capture(self.clients.nodes[0], "%s --bootstrap-server %s %s" %
+                             (self._script("kafka-topics.sh"), self.kafka.bootstrap_servers(), arguments),
+                             allow_fail=allow_fail)
+
+    def _create_topic(self, partitions):
+        """
+        Create the topic with all of its partitions, some thousands at a time, and wait until every broker has
+        the files of every partition and every partition has all of its replicas in sync. Returns the seconds
+        that this took.
+        """
+        start = time.time()
+        created = min(partitions, self.PARTITIONS_PER_REQUEST)
+        self._topics("--create --topic %s --partitions %d --replication-factor %d "
+                     "--config min.insync.replicas=2 --config segment.index.bytes=%d" %
+                     (self.TOPIC, created, self.REPLICATION_FACTOR, self.INDEX_BYTES))
+        self._wait_for_partitions(created)
+        while created < partitions:
+            created = min(partitions, created + self.PARTITIONS_PER_REQUEST)
+            self._topics("--alter --topic %s --partitions %d" % (self.TOPIC, created))
+            self._wait_for_partitions(created)
+            self.logger.info("%s has %d partitions after %.1f seconds" % (self.TOPIC, created, time.time() - start))
+        try:
+            wait_until(lambda: self._under_replicated_partitions() == 0, timeout_sec=self._bounded(180),
+                       backoff_sec=5, err_msg="Partitions of %s are under replicated" % self.TOPIC)
+        except Exception as e:
+            self.logger.warn("%s, the producers start anyway" % e)
+        return round(time.time() - start, 1)
+
+    def _wait_for_partitions(self, partitions):
+        """
+        Wait until every broker has created the directory of every partition and has written the file with the
+        topic id into it, which a broker does in the background after it has created the log.
+        """
+        for node in self.kafka.nodes:
+            wait_until(lambda: self._partition_metadata_files(node) >= partitions, timeout_sec=self._bounded(600),
+                       backoff_sec=2,
+                       err_msg="Broker %s did not create the %d partitions of %s" %
+                               (node.account.hostname, partitions, self.TOPIC))
+
+    def _partition_metadata_files(self, node):
+        return self._int(node, "find %s-* -mindepth 2 -maxdepth 2 -path '*/%s-*/partition.metadata' 2>/dev/null "
+                               "| wc -l" % (KafkaService.DATA_LOG_DIR_PREFIX, self.TOPIC))
+
+    def _under_replicated_partitions(self):
+        described = self._topics("--describe --topic %s --under-replicated-partitions" % self.TOPIC, allow_fail=True)
+        return len(re.findall(r"Partition: \d+", described))
+
+    # ---- brokers
+
+    def _broker_cpu_seconds(self):
+        """The CPU time that the broker processes have used so far, as the sum of the brokers."""
+        ticks = 0
+        for node in self.kafka.nodes:
+            pid = self.kafka.pids(node)[0]
+            ticks += self._int(node, "awk '{print $14 + $15}' /proc/%s/stat" % pid)
+        return ticks / 100.0
+
+    def _broker_snapshot(self, label):
+        """
+        Saves for each broker the CPU time that each of its threads has used, the totals of its garbage collector
+        and its request metrics, and from the kernel the page faults and the CPU time in user and kernel mode of
+        each thread, the counters of the container, and how many files the broker has open and mapped. The files
+        are collected with the logs of the brokers.
+        """
+        for node in self.kafka.nodes:
+            pid = self.kafka.pids(node)[0]
+            prefix = "%s/diag-%s" % (KafkaService.OPERATIONAL_LOG_INFO_DIR, label)
+            cmd = "date +%%s.%%N > %s.time; " % prefix
+            # One line for each thread, which starts with the id that jstack prints as nid.
+            cmd += "cat /proc/%s/task/*/stat > %s.taskstat 2>/dev/null; " % (pid, prefix)
+            cmd += "{ for f in %s /proc/%s/io; do echo \"#file $f\"; cat $f; done; " % \
+                   (" ".join(self.SYSTEM_FILES), pid)
+            cmd += "echo '#file open files'; ls /proc/%s/fd | wc -l; " % pid
+            cmd += "echo '#file mappings'; wc -l < /proc/%s/maps; } > %s.system 2>&1; " % (pid, prefix)
+            cmd += "jstack %s | grep '^\"' > %s.threads 2>&1; jstat -gc %s > %s.gc 2>&1; " % (pid, prefix, pid, prefix)
+            cmd += "%s org.apache.kafka.tools.JmxTool --jmx-url service:jmx:rmi:///jndi/rmi://127.0.0.1:%d/jmxrmi " \
+                   "--one-time true --report-format properties --attributes Count,Mean,Value %s > %s.jmx 2>&1" % \
+                   (self._script("kafka-run-class.sh"), self.kafka.jmx_port,
+                    " ".join("--object-name '%s'" % name for name in self.JMX_OBJECT_NAMES), prefix)
+            node.account.ssh(cmd, allow_fail=True)
+
+    def _save_environment(self):
+        """
+        Saves for each broker what its container runs on: the kernel, the file system that holds its data, the
+        limits of its cgroup and of its process, and the settings of the kernel for dirty pages and for reading
+        ahead. The file is collected with its logs, and the lines that decide what the numbers of the test mean
+        are logged as well.
+        """
+        for node in self.kafka.nodes:
+            data = KafkaService.DATA_LOG_DIR_1
+            pid = self.kafka.pids(node)[0]
+            commands = [
+                ("kernel", "uname -a; nproc"),
+                ("file system of the data", "df -T %s; stat -f %s; findmnt -T %s" % (data, data, data)),
+                ("mounts", "cat /proc/mounts"),
+                ("user namespace", "cat /proc/self/uid_map"),
+                ("cgroup", "cat /proc/self/cgroup; grep -H . /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.high "
+                           "/sys/fs/cgroup/memory.swap.max /sys/fs/cgroup/cpu.max"),
+                ("dirty pages and huge pages", "grep -H . /proc/sys/vm/dirty_* "
+                                               "/sys/kernel/mm/transparent_hugepage/enabled"),
+                # How much of a file the kernel reads around a page that a mapping misses.
+                ("read ahead", "grep -H . /sys/block/*/queue/read_ahead_kb /sys/block/*/queue/optimal_io_size "
+                               "/sys/block/*/queue/rotational /sys/class/bdi/*/read_ahead_kb; lsblk; "
+                               "grep -H MemTotal /proc/meminfo"),
+                ("limits", "cat /proc/%s/limits; grep -H . /proc/sys/vm/max_map_count" % pid),
+                ("broker", "tr '\\0' ' ' < /proc/%s/cmdline; echo; java -version" % pid),
+            ]
+            script = "; ".join("echo '# %s'; %s" % (title, command) for title, command in commands)
+            node.account.ssh("{ %s; } > %s/environment.txt 2>&1" % (script, KafkaService.OPERATIONAL_LOG_INFO_DIR),
+                             allow_fail=True)
+        node = self.kafka.nodes[0]
+        summary = self._capture(node, "nproc; grep MemTotal /proc/meminfo; df -T %s | tail -1; "
+                                      "grep -H . /sys/block/*/queue/read_ahead_kb /proc/sys/vm/max_map_count "
+                                      "/sys/fs/cgroup/memory.max; grep 'open files' /proc/%s/limits" %
+                                (KafkaService.DATA_LOG_DIR_1, self.kafka.pids(node)[0]), allow_fail=True)
+        self.logger.info("The broker %s runs on:\n%s" % (node.account.hostname, summary))
+
+    def _flight_recorder_settings(self):
+        return "%s/request-handling.jfc" % KafkaService.OPERATIONAL_LOG_INFO_DIR
+
+    def _flight_recorder(self, command):
+        """Run a flight recorder command on the first broker. Its output is saved with the logs of the broker."""
+        node = self.kafka.nodes[0]
+        node.account.ssh("jcmd %s %s >> %s/flight-recorder.out 2>&1" %
+                         (self.kafka.pids(node)[0], command, KafkaService.OPERATIONAL_LOG_INFO_DIR), allow_fail=True)
+
+    # ---- producers
+
+    def _records_to_measure(self, warm_up):
+        """
+        How many records each producer sends in the measured run: those of the time of the run when the brokers
+        deliver the traffic, and otherwise what the brokers delivered in the warm-up in as many seconds as the
+        run is planned to take.
+        """
+        target = self.RECORDS_PER_SEC // self.NUM_PRODUCERS
+        delivered = warm_up["records_per_sec"] / self.NUM_PRODUCERS
+        return int(min(target * self.MEASURE_SEC,
+                       max(self.MIN_RECORDS_PER_PRODUCER, delivered * self.SATURATED_MEASURE_SEC)))
+
+    def _produce(self, partitions, producer, records_per_producer, timeout_sec, buffer_memory=None, measure=False):
+        """
+        Run the producers at the same time until each has sent its records or its time is over, and keep what
+        they measured together with the CPU time that the brokers, the producers and the consumers used for
+        their records. For a measured run the state of the brokers is saved before and after the producers, and
+        the first broker is recorded with the flight recorder meanwhile.
+        """
+        name = "%d-%s" % (partitions, producer.replace(" ", "-"))
+        timeout_sec = self._bounded(timeout_sec)
+        run = {"partitions": partitions, "producers": self.NUM_PRODUCERS, "producer": producer,
+               "records_requested": records_per_producer * self.NUM_PRODUCERS, "timeout_sec": timeout_sec}
+        if measure:
+            self._broker_snapshot("%s-before" % name)
+            self._flight_recorder("JFR.start name=run settings=%s maxsize=256M" % self._flight_recorder_settings())
+        consumer_cpu = self._consumer_cpu_seconds()
+        producer_cpu = self._producer_cpu_seconds()
+        run["created_from"] = self._client_time()
+        broker_cpu = self._broker_cpu_seconds()
+        outputs = [self._start_producer(node, index, name, records_per_producer, timeout_sec, buffer_memory)
+                   for index, node in enumerate(self.producer_nodes)]
+        for node, output in zip(self.producer_nodes, outputs):
+            self._wait_for_producer(node, output, timeout_sec)
+        broker_cpu = self._broker_cpu_seconds() - broker_cpu
+        run["created_until"] = self._client_time()
+        producer_cpu = self._producer_cpu_seconds() - producer_cpu
+        if measure:
+            self._flight_recorder("JFR.stop name=run filename=%s/profile-%s.jfr" %
+                                  (KafkaService.OPERATIONAL_LOG_INFO_DIR, name))
+            self._broker_snapshot("%s-after" % name)
+
+        run.update(self.aggregate([self._producer_result(node, output)
+                                   for node, output in zip(self.producer_nodes, outputs)], self.PRODUCER_METRICS))
+        # Let the consumers read the last records before their CPU time is taken.
+        time.sleep(3)
+        consumer_cpu = self._consumer_cpu_seconds() - consumer_cpu
+        if run["records"] > 0:
+            million = run["records"] / 1000000.0
+            run["broker_cpu_sec_per_million_records"] = round(broker_cpu / million, 1)
+            run["producer_cpu_sec_per_million_records"] = round(producer_cpu / million, 1)
+            run["consumer_cpu_sec_per_million_records"] = round(consumer_cpu / million, 1)
+        # Each run is logged when it ends, so that the runs of a test that fails later are not lost.
+        self.logger.info("Producer run: %s" % json.dumps(run, sort_keys=True))
+        self.runs.append(run)
+        return run
+
+    def _start_producer(self, node, index, name, records, timeout_sec, buffer_memory):
+        """Start a producer in the background of its node. Returns the file that it prints to."""
+        output = "%s/producer-%s-%d.out" % (ClientHosts.ROOT, name, index)
+        configs = {
+            "bootstrap.servers": self.kafka.bootstrap_servers(),
+            "acks": "all",
+            "compression.type": self.COMPRESSION_TYPE,
+            "client.id": "producer-%s-%d" % (name, index),
+        }
+        if buffer_memory is not None:
+            configs["buffer.memory"] = buffer_memory
+        cmd = "%s --topic %s --num-records %d --record-size %d --throughput %d" % \
+              (self._script("kafka-producer-perf-test.sh"), self.TOPIC, records, self.RECORD_SIZE,
+               self.RECORDS_PER_SEC // self.NUM_PRODUCERS)
+        # Random keys spread the records over all partitions, as the keys of a large key space do. The tool
+        # draws the same keys for the same seed, so each producer gets its own.
+        cmd += " --key-distribution random --record-key-range %d --random-seed %d" % (self.KEY_RANGE, index + 1)
+        cmd += " --reporting-interval 1000 --print-metrics"
+        cmd += " --command-property %s" % " ".join("%s=%s" % (key, value) for key, value in sorted(configs.items()))
+        # The tool does not stop before it has sent its records, and prints its totals only then.
+        cmd = "timeout -k 5 %d %s" % (timeout_sec, cmd)
+        if buffer_memory is not None:
+            cmd = "KAFKA_HEAP_OPTS=%s %s" % (self.LARGE_BUFFER_HEAP, cmd)
+        node.account.ssh("nohup sh -c '%s > %s 2> %s.err; echo $? > %s.exit' > /dev/null 2>&1 < /dev/null &" %
+                         (cmd, output, output, output), allow_fail=False)
+        return output
+
+    def _wait_for_producer(self, node, output, timeout_sec):
+        """Wait until a producer has ended, and stop one that is still there some time after its timeout."""
+        node.account.ssh("timeout %d sh -c 'while [ ! -f %s.exit ]; do sleep 0.5; done'" % (timeout_sec + 30, output),
+                         allow_fail=True)
+        if self._int(node, "ls %s.exit 2>/dev/null | wc -l" % output) == 0:
+            self.logger.warn("The producer on %s did not end, killing it" % node.account.hostname)
+            node.account.kill_java_processes("ProducerPerformance", clean_shutdown=False, allow_fail=True)
+
+    def _producer_result(self, node, output):
+        """What a producer printed, with the number of errors that it logged and how it ended."""
+        printed = self._capture(node, "cat %s 2>/dev/null; echo; echo \"#exit $(cat %s.exit 2>/dev/null)\"; "
+                                      "echo \"#errors $(grep -c Exception %s.err 2>/dev/null)\"; "
+                                      "echo \"#first-error $(grep -m 1 Exception %s.err 2>/dev/null)\"" %
+                                (output, output, output, output), allow_fail=True)
+        result = self.parse_producer_output(printed)
+        if not result["finished"]:
+            self.logger.warn("The producer on %s did not print its totals, it ended with %s: %s" %
+                             (node.account.hostname, result.get("exit"), result.get("first_error", "")))
+        return result
+
+    @staticmethod
+    def parse_producer_output(output):
+        """
+        What one producer measured. A producer that has sent all of its records prints its totals and its
+        metrics. Of a producer that was stopped before, only the lines of its reporting intervals are there:
+        they give the records that were acknowledged and their average latency, but no percentiles.
+        """
+        windows = []
+        total = None
+        metrics = {}
+        result = {"errors": 0}
+        for line in output.splitlines():
+            if line.startswith("#exit "):
+                result["exit"] = line[6:].strip()
+                continue
+            if line.startswith("#errors "):
+                result["errors"] = int(line[8:].strip() or 0)
+                continue
+            if line.startswith("#first-error "):
+                if line[13:].strip():
+                    result["first_error"] = line[13:].strip()[:300]
+                continue
+            window = PRODUCER_WINDOW.match(line)
+            if window:
+                windows.append((int(window.group(1)), float(window.group(2)), float(window.group(3)),
+                                float(window.group(4))))
+                continue
+            match = PRODUCER_TOTAL.match(line)
+            if match:
+                total = match
+                continue
+            metric = PRODUCER_METRIC.match(line)
+            if metric and metric.group(1) in ("producer-metrics", "producer-topic-metrics"):
+                try:
+                    value = float(metric.group(4))
+                except ValueError:
+                    continue
+                if value == value:  # not NaN
+                    metrics[(metric.group(1), metric.group(2))] = value
+
+        result["finished"] = total is not None
+        if total is not None:
+            records = int(total.group(1))
+            rate = float(total.group(2))
+            result.update({
+                "records": records,
+                "records_per_sec": round(rate, 1),
+                "seconds": round(records / rate, 1) if rate > 0 else 0.0,
+                "latency_avg_ms": float(total.group(3)),
+                "latency_max_ms": float(total.group(4)),
+                "latency_p50_ms": int(total.group(5)),
+                "latency_p95_ms": int(total.group(6)),
+                "latency_p99_ms": int(total.group(7)),
+                "latency_p999_ms": int(total.group(8)),
+            })
+        else:
+            records = sum(window[0] for window in windows)
+            seconds = sum(window[0] / window[1] for window in windows if window[1] > 0)
+            result.update({
+                "records": records,
+                "records_per_sec": round(records / seconds, 1) if seconds > 0 else 0.0,
+                "seconds": round(seconds, 1),
+                "latency_avg_ms": round(sum(window[0] * window[2] for window in windows) / records, 2)
+                if records > 0 else 0.0,
+                "latency_max_ms": max([window[3] for window in windows] or [0.0]),
+            })
+        # The bytes are those of the compressed batches, with their headers.
+        result["sent_bytes"] = metrics.get(("producer-topic-metrics", "byte-total"), 0.0)
+        result["sent_records"] = metrics.get(("producer-topic-metrics", "record-send-total"), 0.0)
+        result["metrics"] = dict((name, value) for (group, name), value in metrics.items()
+                                 if group == "producer-metrics")
+        return result
+
+    @staticmethod
+    def aggregate(producers, metric_names):
+        """
+        What the producers of a run measured together. The records and the records per second are sums, the
+        average latency is that of all records, and a percentile is given as the lowest and the highest of the
+        producers, because the percentiles of the producers cannot be combined. A metric of the producer is the
+        average of the producers.
+        """
+        records = sum(producer["records"] for producer in producers)
+        result = {
+            "records": records,
+            "records_per_sec": round(sum(producer["records_per_sec"] for producer in producers), 1),
+            "seconds": max(producer["seconds"] for producer in producers),
+            "producers_that_finished": sum(1 for producer in producers if producer["finished"]),
+            "errors": sum(producer["errors"] for producer in producers),
+            "latency_max_ms": max(producer["latency_max_ms"] for producer in producers),
+        }
+        if records > 0:
+            result["latency_avg_ms"] = round(
+                sum(producer["latency_avg_ms"] * producer["records"] for producer in producers) / records, 2)
+        for name in ("latency_p50_ms", "latency_p95_ms", "latency_p99_ms", "latency_p999_ms"):
+            values = [producer[name] for producer in producers if name in producer]
+            if values:
+                result[name] = {"lowest": min(values), "highest": max(values)}
+        errors = sorted(set(producer["first_error"] for producer in producers if "first_error" in producer))
+        if errors:
+            result["first_errors"] = errors
+        sent_bytes = sum(producer["sent_bytes"] for producer in producers)
+        sent_records = sum(producer["sent_records"] for producer in producers)
+        if sent_records > 0:
+            result["bytes_per_record"] = round(sent_bytes / sent_records, 1)
+        for name in metric_names:
+            values = [producer["metrics"][name] for producer in producers if name in producer["metrics"]]
+            if values:
+                result[name] = round(sum(values) / len(values), 3)
+        if "batch-size-avg" in result and "bytes_per_record" in result:
+            result["records_per_batch"] = round(result["batch-size-avg"] / result["bytes_per_record"], 1)
+        result["of_each_producer"] = [
+            dict((name, producer[name]) for name in ("finished", "records", "records_per_sec", "latency_avg_ms",
+                                                     "latency_p50_ms", "latency_p99_ms", "errors")
+                 if name in producer)
+            for producer in producers]
+        return result
+
+    def _producer_cpu_seconds(self):
+        """The CPU time that the containers of the producers have used so far, as the sum of the producers."""
+        usec = 0
+        for node in self.producer_nodes:
+            usec += sum(self._numbers(node, "awk '/^usage_usec/ { print $2 }' /sys/fs/cgroup/cpu.stat"))
+        return usec / 1000000.0
+
+    # ---- consumer groups
+
+    def _consumers(self):
+        """The node, the group protocol and the index in its group of each consumer."""
+        return [(self.consumer_nodes[group * self.CONSUMERS_PER_GROUP + index], protocol, index)
+                for group, protocol in enumerate(self.GROUP_PROTOCOLS)
+                for index in range(self.CONSUMERS_PER_GROUP)]
+
+    def _start_consumer_groups(self):
+        """
+        Start one consumer group for each group protocol, each consumer on its own node. A consumer prints the
+        timestamp of each record instead of its value, and a recorder counts how long after their creation the
+        records arrive.
+        """
+        recorder = "%s/latency_recorder.py" % ClientHosts.ROOT
+        for node, protocol, index in self._consumers():
+            node.account.create_file(recorder, LATENCY_RECORDER)
+            group = "latency-%s" % protocol
+            cmd = "KAFKA_HEAP_OPTS=%s %s --bootstrap-server %s --topic %s --group %s --from-beginning" % \
+                  (self.CONSUMER_HEAP, self._script("kafka-console-consumer.sh"), self.kafka.bootstrap_servers(),
+                   self.TOPIC, group)
+            cmd += " --command-property group.protocol=%s --command-property client.id=%s-%d" % \
+                   (protocol, group, index)
+            cmd += " --formatter-property print.timestamp=true --formatter-property print.value=false"
+            cmd = "nohup sh -c '%s 2>> %s/consumer-%s-%d.err | python3 -u %s %s/latency-%s-%d.txt' " \
+                  "> /dev/null 2>&1 < /dev/null &" % \
+                  (cmd, ClientHosts.ROOT, group, index, recorder, ClientHosts.ROOT, protocol, index)
+            node.account.ssh(cmd, allow_fail=False)
+
+    def _consumer_cpu_seconds(self):
+        """The CPU time that the console consumers have used so far, as the sum of the consumers."""
+        ticks = 0
+        for node in self.consumer_nodes:
+            ticks += sum(self._numbers(node, "for pid in $(jcmd | awk '/ConsoleConsumer/ { print $1 }'); "
+                                             "do awk '{ print $14 + $15 }' /proc/$pid/stat; done"))
+        return ticks / 100.0
+
+    def _wait_for_consumers(self, run):
+        """
+        Wait until both groups have received every record that the producers of a run got acknowledged, and add
+        to the run how long after their creation its records arrived at each group. A group that stays behind
+        is logged and does not fail the measurement.
+        """
+        deadline = time.time() + self._bounded(self.CONSUME_TIMEOUT_SEC)
+        while True:
+            run["consumers"] = self._consumed(run["created_from"], run["created_until"])
+            behind = ["the %s group received %d of %d records" % (protocol, consumed["records"], run["records"])
+                      for protocol, consumed in sorted(run["consumers"].items())
+                      if consumed["records"] < run["records"]]
+            if not behind or time.time() >= deadline:
+                break
+            time.sleep(2)
+        if behind:
+            self.logger.warn("Of the %s producers, %s" % (run["producer"], "; ".join(behind)))
+        self.logger.info("Consumers of the %s producers: %s" %
+                         (run["producer"], json.dumps(run["consumers"], sort_keys=True)))
+
+    def _consumed(self, start, end):
+        """
+        The latency of the records that were created from start to end, for each group protocol, out of what
+        the recorders of its consumers have written.
+        """
+        merged = dict((protocol, {}) for protocol in self.GROUP_PROTOCOLS)
+        for node, protocol, index in self._consumers():
+            # Adds up, for each latency, the records of the seconds of the run.
+            cmd = "awk -v a=%d -v b=%d '$1 >= a && $1 <= b { c[$2] += $3 } END { for (ms in c) print ms, c[ms] }' " \
+                  "%s/latency-%s-%d.txt 2>/dev/null" % (start, end, ClientHosts.ROOT, protocol, index)
+            for line in self._capture(node, cmd, allow_fail=True).splitlines():
+                parts = line.split()
+                if len(parts) != 2:
+                    continue
+                try:
+                    ms, records = int(parts[0]), int(parts[1])
+                except ValueError:
+                    continue
+                merged[protocol][ms] = merged[protocol].get(ms, 0) + records
+        return dict((protocol, self.latency_summary(latencies)) for protocol, latencies in merged.items())
+
+    @staticmethod
+    def latency_summary(latencies):
+        """The average and the percentiles of a count of records for each latency in milliseconds."""
+        total = sum(latencies.values())
+        if total == 0:
+            return {"records": 0}
+        result = {"records": total,
+                  "avg_ms": round(sum(ms * records for ms, records in latencies.items()) / float(total), 1),
+                  "max_ms": max(latencies)}
+        for name, fraction in (("p50_ms", 0.5), ("p95_ms", 0.95), ("p99_ms", 0.99)):
+            seen = 0
+            for ms in sorted(latencies):
+                seen += latencies[ms]
+                if seen >= fraction * total:
+                    result[name] = ms
+                    break
+        return result
