@@ -148,7 +148,8 @@ class MultiProducerPartitionCountLatencyTest(Test):
     what the producers and the consumers measured. The files of the brokers are collected with their logs.
 
     The test uses 12 nodes, so that the tests of two partition counts do not run at the same time on a cluster of
-    fewer than 24 nodes.
+    fewer than 24 nodes. The largest partition count is a test method of its own, so that it can run apart from
+    the others: a host that it brings down takes the results of every test of the same session with it.
     """
 
     TOPIC = "orders"
@@ -171,7 +172,7 @@ class MultiProducerPartitionCountLatencyTest(Test):
     LARGE_BUFFER_FROM_PARTITIONS = 2000
     LARGE_BUFFER_MEMORY = 512 * 1024 * 1024
     # The default heap of the producer performance tool is as large as the large buffer.
-    LARGE_BUFFER_HEAP = "-Xmx2G"
+    LARGE_BUFFER_HEAP = "-Xmx1G"
 
     # The first run of the producers: the brokers compile the code that handles the records, every partition gets
     # its first records, and the run tells how many records the brokers deliver in a second.
@@ -186,8 +187,6 @@ class MultiProducerPartitionCountLatencyTest(Test):
 
     GROUP_PROTOCOLS = ["classic", "consumer"]
     CONSUMERS_PER_GROUP = 2
-    # A consumer of the largest topic is assigned 10000 partitions.
-    CONSUMER_HEAP = "-Xmx1G"
     # How long the brokers get after the partitions are created and between two runs of the producers.
     SETTLE_SEC = 15
     # How long the consumers get to receive the records of producers that have ended.
@@ -213,9 +212,12 @@ class MultiProducerPartitionCountLatencyTest(Test):
         "record-retry-rate",
     ]
 
-    # A broker with 20000 partitions does not fit in the default heap of 1 GB. The other options let the flight
-    # recorder name the line that a thread executes instead of the next line at which the thread can be stopped.
-    JVM_OPTIONS = "-Xms3G -Xmx3G -XX:+UnlockDiagnosticVMOptions -XX:+DebugNonSafepoints"
+    # The default heap of 1 GB is small for a broker with 20000 partitions. The host has 32 GB for all brokers and
+    # clients and for what the build has left running, so the heap is not larger than this.
+    BROKER_HEAP = "-Xms2G -Xmx2G"
+    # With these options the flight recorder names the line that a thread executes. Without them it names the next
+    # line at which the compiled code can stop the thread.
+    JVM_OPTIONS = "-XX:+UnlockDiagnosticVMOptions -XX:+DebugNonSafepoints"
 
     # The memory, CPU and I/O counters of the container of a broker, and those of its host.
     SYSTEM_FILES = [
@@ -246,7 +248,10 @@ class MultiProducerPartitionCountLatencyTest(Test):
     def __init__(self, test_context):
         super(MultiProducerPartitionCountLatencyTest, self).__init__(test_context=test_context)
         self.kafka = KafkaService(test_context, num_nodes=3, zk=None, controller_num_nodes_override=1,
-                                  extra_kafka_opts=self.JVM_OPTIONS)
+                                  extra_kafka_opts="%s %s" % (self.BROKER_HEAP, self.JVM_OPTIONS))
+        # The controller keeps its default heap.
+        if self.kafka.isolated_controller_quorum is not None:
+            self.kafka.isolated_controller_quorum.extra_kafka_opts = self.JVM_OPTIONS
         # Debug logging would dominate the CPU time of the brokers.
         self.kafka.log_level = "INFO"
         self.clients = ClientHosts(test_context,
@@ -267,14 +272,23 @@ class MultiProducerPartitionCountLatencyTest(Test):
         self.kafka.stop()
 
     @cluster(num_nodes=12)
-    @matrix(metadata_quorum=[quorum.isolated_kraft], partitions=[20, 200, 2000, 20000])
+    @matrix(metadata_quorum=[quorum.isolated_kraft], partitions=[20, 200, 2000])
     def test_latency_with_several_producers(self, metadata_quorum, partitions):
+        return self._measure(partitions)
+
+    @cluster(num_nodes=12)
+    @matrix(metadata_quorum=[quorum.isolated_kraft], partitions=[20000])
+    def test_twenty_thousand_partitions_with_several_producers(self, metadata_quorum, partitions):
+        return self._measure(partitions)
+
+    def _measure(self, partitions):
         for node in self.kafka.nodes:
             node.account.create_file(self._flight_recorder_settings(), FLIGHT_RECORDER_SETTINGS)
         results = {"partitions": partitions, "producers": self.NUM_PRODUCERS, "runs": self.runs}
         results["topic_creation_sec"] = self._create_topic(partitions)
         self.logger.info("Created %d partitions in %.1f seconds" % (partitions, results["topic_creation_sec"]))
         self._save_environment()
+        self._log_memory("after the topic was created")
         self._start_consumer_groups()
         time.sleep(self.SETTLE_SEC)
 
@@ -291,10 +305,12 @@ class MultiProducerPartitionCountLatencyTest(Test):
             warm_up = self._produce(partitions, "%s warm-up" % producer, target * self.WARM_UP_SEC,
                                     self.WARM_UP_TIMEOUT_SEC, buffer_memory=buffer_memory)
             self._wait_for_consumers(warm_up)
+            self._log_memory("after the warm-up of the %s producers" % producer)
             time.sleep(self.SETTLE_SEC)
             run = self._produce(partitions, producer, self._records_to_measure(warm_up),
                                 self.MEASURE_TIMEOUT_SEC, buffer_memory=buffer_memory, measure=True)
             self._wait_for_consumers(run)
+            self._log_memory("after the %s producers" % producer)
 
         self.logger.info("Results:\n%s" % json.dumps(results, indent=2, sort_keys=True))
         return results
@@ -470,6 +486,15 @@ class MultiProducerPartitionCountLatencyTest(Test):
                                       "/sys/fs/cgroup/memory.max; grep 'open files' /proc/%s/limits" %
                                 (KafkaService.DATA_LOG_DIR_1, self.kafka.pids(node)[0]), allow_fail=True)
         self.logger.info("The broker %s runs on:\n%s" % (node.account.hostname, summary))
+
+    def _log_memory(self, when):
+        """Log how much memory the host has left and how much the container of the first broker uses."""
+        node = self.kafka.nodes[0]
+        memory = self._capture(node, "grep -E '^(MemTotal|MemAvailable|Cached|Dirty|Slab|AnonPages):' /proc/meminfo "
+                                     "| tr -s ' ' | tr '\\n' ' '; echo; echo \"container of the broker: "
+                                     "$(cat /sys/fs/cgroup/memory.current) bytes, of which anon "
+                                     "$(awk '/^anon / { print $2 }' /sys/fs/cgroup/memory.stat)\"", allow_fail=True)
+        self.logger.info("Memory %s: %s" % (when, memory.strip()))
 
     def _flight_recorder_settings(self):
         return "%s/request-handling.jfc" % KafkaService.OPERATIONAL_LOG_INFO_DIR
@@ -727,9 +752,8 @@ class MultiProducerPartitionCountLatencyTest(Test):
         for node, protocol, index in self._consumers():
             node.account.create_file(recorder, LATENCY_RECORDER)
             group = "latency-%s" % protocol
-            cmd = "KAFKA_HEAP_OPTS=%s %s --bootstrap-server %s --topic %s --group %s --from-beginning" % \
-                  (self.CONSUMER_HEAP, self._script("kafka-console-consumer.sh"), self.kafka.bootstrap_servers(),
-                   self.TOPIC, group)
+            cmd = "%s --bootstrap-server %s --topic %s --group %s --from-beginning" % \
+                  (self._script("kafka-console-consumer.sh"), self.kafka.bootstrap_servers(), self.TOPIC, group)
             cmd += " --command-property group.protocol=%s --command-property client.id=%s-%d" % \
                    (protocol, group, index)
             cmd += " --formatter-property print.timestamp=true --formatter-property print.value=false"
