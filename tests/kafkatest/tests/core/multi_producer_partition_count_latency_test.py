@@ -48,6 +48,8 @@ class ClientHosts(Service):
     def stop_node(self, node):
         for java_class in ("ConsoleConsumer", "ProducerPerformance"):
             node.account.kill_java_processes(java_class, clean_shutdown=False, allow_fail=True)
+        # The pattern does not match the command line of the shell that runs pkill.
+        node.account.ssh("pkill -f 'resource-watch[.]sh'", allow_fail=True)
 
     def clean_node(self, node):
         self.stop_node(node)
@@ -117,6 +119,33 @@ FLIGHT_RECORDER_SETTINGS = """<?xml version="1.0" encoding="UTF-8"?>
 </configuration>
 """
 
+# Appends every few seconds the counters that tell which resource of the machine is short: those of the host,
+# which a container reads from /proc (CPU time, load, pressure, memory, reclaim), and those of the container that
+# the script runs in (CPU time, pressure, memory). Each line is the name of the file and a line of it. The
+# arguments are the output file, the seconds between two samples and the seconds after which the script ends.
+RESOURCE_WATCH = """#!/bin/bash
+out=$1
+interval=$2
+end=$(( $(date +%s) + $3 ))
+files=""
+for f in /proc/stat /proc/loadavg /proc/meminfo /proc/vmstat /proc/pressure/cpu /proc/pressure/memory \\
+         /proc/pressure/io /sys/fs/cgroup/cpu.stat /sys/fs/cgroup/cpu.pressure /sys/fs/cgroup/memory.current \\
+         /sys/fs/cgroup/memory.stat /sys/fs/cgroup/memory.pressure /sys/fs/cgroup/memory.events \\
+         /sys/fs/cgroup/io.pressure; do
+    cat "$f" > /dev/null 2>&1 && files="$files $f"
+done
+while [ "$(date +%s)" -lt "$end" ]; do
+    echo "#sample $(date +%s.%N)"
+    awk '
+      FILENAME == "/proc/stat" && $1 != "cpu" { next }
+      FILENAME == "/proc/meminfo" && $1 !~ /^(MemTotal|MemFree|MemAvailable|AnonPages|Cached|Shmem|Slab):$/ { next }
+      FILENAME == "/proc/vmstat" && $1 !~ /^(pgscan_kswapd|pgscan_direct|pgmajfault|oom_kill|pgpgin|pgpgout)$/ { next }
+      FILENAME == "/sys/fs/cgroup/memory.stat" && $1 !~ /^(anon|file|kernel|shmem)$/ { next }
+      { print FILENAME, $0 }' $files
+    sleep "$interval"
+done >> "$out" 2>&1
+"""
+
 # A line that the producer performance tool prints for each reporting interval, and the line of its totals.
 PRODUCER_WINDOW = re.compile(r"^(\d+) records sent, ([\d.]+) records/sec \([\d.]+ MB/sec\), "
                              r"([\d.]+) ms avg latency, ([\d.]+) ms max latency\.\s*$")
@@ -146,6 +175,10 @@ class MultiProducerPartitionCountLatencyTest(Test):
     Around each measured run the test saves, for every broker, the request metrics, the CPU time of each thread
     and the counters of its container, and it records one broker with the flight recorder. The test returns
     what the producers and the consumers measured. The files of the brokers are collected with their logs.
+
+    To tell which resource of the machine is short, a script on every node records every few seconds the CPU time,
+    the memory and the pressure of the host and of the container of the node, and the snapshots of the brokers
+    hold for each thread how long it waited for a CPU.
 
     The test uses 12 nodes, so that the tests of two partition counts do not run at the same time on a cluster of
     fewer than 24 nodes. The largest partition count is a test method of its own, so that it can run apart from
@@ -198,6 +231,8 @@ class MultiProducerPartitionCountLatencyTest(Test):
     # What the runs of one configuration of the producers take at most.
     CONFIGURATION_SEC = 420
     MIN_TIMEOUT_SEC = 20
+    # How often the script on each node records the counters of the host and of its container.
+    RESOURCE_WATCH_SEC = 5
 
     PRODUCER_METRICS = [
         "batch-size-avg",
@@ -263,8 +298,10 @@ class MultiProducerPartitionCountLatencyTest(Test):
         self.deadline = time.time() + self.TIME_BUDGET_SEC
         self.kafka.start()
         self.clients.start()
+        self._start_resource_watch()
 
     def teardown(self):
+        self._stop_resource_watch()
         # A clean shutdown takes long with this many partitions and adds nothing to the test.
         self.clients.stop()
         for node in self.kafka.nodes:
@@ -440,6 +477,8 @@ class MultiProducerPartitionCountLatencyTest(Test):
             cmd = "date +%%s.%%N > %s.time; " % prefix
             # One line for each thread, which starts with the id that jstack prints as nid.
             cmd += "cat /proc/%s/task/*/stat > %s.taskstat 2>/dev/null; " % (pid, prefix)
+            # For each thread the nanoseconds that it ran and that it waited for a CPU, and its time slices.
+            cmd += "grep -H . /proc/%s/task/*/schedstat > %s.schedstat 2>/dev/null; " % (pid, prefix)
             cmd += "{ for f in %s /proc/%s/io; do echo \"#file $f\"; cat $f; done; " % \
                    (" ".join(self.SYSTEM_FILES), pid)
             cmd += "echo '#file open files'; ls /proc/%s/fd | wc -l; " % pid
@@ -488,13 +527,61 @@ class MultiProducerPartitionCountLatencyTest(Test):
         self.logger.info("The broker %s runs on:\n%s" % (node.account.hostname, summary))
 
     def _log_memory(self, when):
-        """Log how much memory the host has left and how much the container of the first broker uses."""
+        """
+        Log how much memory the host has left, how much the container of the first broker uses, and how much the
+        container that runs ducktape uses, which no node of the test can see.
+        """
         node = self.kafka.nodes[0]
         memory = self._capture(node, "grep -E '^(MemTotal|MemAvailable|Cached|Dirty|Slab|AnonPages):' /proc/meminfo "
                                      "| tr -s ' ' | tr '\\n' ' '; echo; echo \"container of the broker: "
                                      "$(cat /sys/fs/cgroup/memory.current) bytes, of which anon "
                                      "$(awk '/^anon / { print $2 }' /sys/fs/cgroup/memory.stat)\"", allow_fail=True)
         self.logger.info("Memory %s: %s" % (when, memory.strip()))
+        try:
+            with open("/sys/fs/cgroup/memory.current") as current, open("/sys/fs/cgroup/memory.stat") as stat, \
+                    open("/sys/fs/cgroup/cpu.stat") as cpu:
+                anon = [line.split()[1] for line in stat if line.startswith("anon ")]
+                usage = [line.split()[1] for line in cpu if line.startswith("usage_usec ")]
+                self.logger.info("Container of ducktape at %.3f %s: %s bytes, of which anon %s, CPU %s microseconds" %
+                                 (time.time(), when, current.read().strip(), "".join(anon), "".join(usage)))
+        except (IOError, OSError) as e:
+            self.logger.debug("Cannot read the counters of the container of ducktape: %s" % e)
+
+    # ---- resources of the machine
+
+    def _watched_nodes(self):
+        """Each node of the test, with the directory whose files are collected from it."""
+        nodes = [(node, KafkaService.OPERATIONAL_LOG_INFO_DIR) for node in self.kafka.nodes]
+        if self.kafka.isolated_controller_quorum is not None:
+            nodes += [(node, KafkaService.OPERATIONAL_LOG_INFO_DIR)
+                      for node in self.kafka.isolated_controller_quorum.nodes]
+        return nodes + [(node, ClientHosts.ROOT) for node in self.clients.nodes]
+
+    def _start_resource_watch(self):
+        """
+        Start on every node the script that records the counters of the host and of the container of the node.
+        The files are collected with the logs of the node. The script ends on its own some time after the test
+        has to be over, in case the test does not get to stop it.
+        """
+        for node, directory in self._watched_nodes():
+            script = "%s/resource-watch.sh" % directory
+            try:
+                node.account.ssh("mkdir -p %s" % directory, allow_fail=True)
+                node.account.create_file(script, RESOURCE_WATCH)
+                node.account.ssh("nohup bash %s %s/resource-watch.txt %d %d > /dev/null 2>&1 < /dev/null &" %
+                                 (script, directory, self.RESOURCE_WATCH_SEC, self.TIME_BUDGET_SEC + 600),
+                                 allow_fail=True)
+            except Exception as e:
+                # The test measures the same without the counters of this node.
+                self.logger.warn("Cannot record the resources on %s: %s" % (node.account.hostname, e))
+
+    def _stop_resource_watch(self):
+        for node, _ in self._watched_nodes():
+            try:
+                # The pattern does not match the command line of the shell that runs pkill.
+                node.account.ssh("pkill -f 'resource-watch[.]sh'", allow_fail=True)
+            except Exception as e:
+                self.logger.warn("Cannot stop the recording of the resources on %s: %s" % (node.account.hostname, e))
 
     def _flight_recorder_settings(self):
         return "%s/request-handling.jfc" % KafkaService.OPERATIONAL_LOG_INFO_DIR
