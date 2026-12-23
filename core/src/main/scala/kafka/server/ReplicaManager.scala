@@ -1916,8 +1916,13 @@ class ReplicaManager(val config: KafkaConfig,
       }
     } finally {
       // The partitions were collected even if reading a later partition failed, so their delayed requests
-      // must not be left waiting for the next event.
-      unblockedPartitions.foreach(completeDelayedRequests)
+      // must not be left waiting for the next event. They are completed from the action queue, which the
+      // request handler drains after it has answered the fetch or has put it in the purgatory. Completing them
+      // here would hold back the response to the follower for as long as it takes to answer the requests that
+      // waited, for example to read the partitions of a fetch of a consumer again.
+      unblockedPartitions.foreach { partitions =>
+        if (partitions.nonEmpty) defaultActionQueue.add(() => completeDelayedRequests(partitions))
+      }
     }
     result
   }
