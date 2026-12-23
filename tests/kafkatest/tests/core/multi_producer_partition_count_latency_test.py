@@ -13,8 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import fcntl
 import json
+import os
 import re
+import tempfile
 import time
 
 from ducktape.mark import matrix
@@ -25,6 +28,14 @@ from ducktape.utils.util import wait_until
 
 from kafkatest.services.kafka import KafkaService, quorum
 from kafkatest.version import DEV_BRANCH
+
+
+# The file that a test of this module locks while it uses the machine. ducktape runs every test in a process of its
+# own on the host that runs ducktape, and starts as many tests at the same time as the cluster has nodes for.
+MACHINE_LOCK = os.path.join(tempfile.gettempdir(), "multi-producer-partition-count-latency.lock")
+# The locked file of this process. Nothing unlocks it: the lock ends with the process of the test, which is after
+# the brokers have been stopped and their logs have been collected.
+machine_lock = None
 
 
 class ClientHosts(Service):
@@ -180,9 +191,11 @@ class MultiProducerPartitionCountLatencyTest(Test):
     the memory and the pressure of the host and of the container of the node, and the snapshots of the brokers
     hold for each thread how long it waited for a CPU.
 
-    The test uses 12 nodes, so that the tests of two partition counts do not run at the same time on a cluster of
-    fewer than 24 nodes. The largest partition count is a test method of its own, so that it can run apart from
-    the others: a host that it brings down takes the results of every test of the same session with it.
+    The tests of two partition counts would measure each other if they ran at the same time, and ducktape starts
+    as many tests as the cluster has nodes for. Each test therefore locks a file on the host of ducktape before it
+    starts its brokers, and keeps the lock until its process ends. The largest partition count is a test method of
+    its own, so that it can run apart from the others: a host that it brings down takes the results of every test
+    of the same session with it.
     """
 
     TOPIC = "orders"
@@ -204,8 +217,15 @@ class MultiProducerPartitionCountLatencyTest(Test):
     # batch.size of 16 KB for each partition, and the producers also run with a larger buffer.
     LARGE_BUFFER_FROM_PARTITIONS = 2000
     LARGE_BUFFER_MEMORY = 512 * 1024 * 1024
-    # The default heap of the producer performance tool is as large as the large buffer.
-    LARGE_BUFFER_HEAP = "-Xmx1G"
+    # The heap of a producer with the large buffer. The default heap of the producer performance tool is as large
+    # as the large buffer. Besides its part of buffer.memory, a batch that still takes records holds the buffers
+    # of its zstd stream, about 145 KB of heap, and with keyed records every partition has such a batch: for 20000
+    # partitions that is about 3 GB.
+    LARGE_BUFFER_HEAP = "-Xmx6G"
+    # A host with less memory than this does not hold four such producers next to the brokers. There the
+    # producers keep the heap of the earlier runs, with which they run out of memory at 20000 partitions.
+    LARGE_BUFFER_HEAP_MIN_HOST_KB = 48 * 1024 * 1024
+    LARGE_BUFFER_HEAP_OF_SMALL_HOST = "-Xmx1G"
 
     # The first run of the producers: the brokers compile the code that handles the records, every partition gets
     # its first records, and the run tells how many records the brokers deliver in a second.
@@ -293,8 +313,10 @@ class MultiProducerPartitionCountLatencyTest(Test):
                                    self.NUM_PRODUCERS + len(self.GROUP_PROTOCOLS) * self.CONSUMERS_PER_GROUP)
         self.runs = []
         self.deadline = time.time() + self.TIME_BUDGET_SEC
+        self.large_buffer_heap = None
 
     def setUp(self):
+        self._wait_for_the_machine()
         self.deadline = time.time() + self.TIME_BUDGET_SEC
         self.kafka.start()
         self.clients.start()
@@ -353,6 +375,28 @@ class MultiProducerPartitionCountLatencyTest(Test):
         return results
 
     # ---- time
+
+    def _wait_for_the_machine(self):
+        """
+        Wait until no other test of this module uses the machine, and keep the others out until the process of
+        this test ends. A test that waits has its nodes but has started nothing on them.
+        """
+        global machine_lock
+        if machine_lock is not None:
+            # A second run of the test in the same process.
+            return
+        start = time.time()
+        try:
+            lock = open(MACHINE_LOCK, "w")
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except (IOError, OSError):
+                self.logger.info("Another test measures on this machine, waiting for it to end")
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            machine_lock = lock
+            self.logger.info("Has the machine for itself after %.1f seconds" % (time.time() - start))
+        except (IOError, OSError) as e:
+            self.logger.warn("Cannot lock %s, another test may run at the same time: %s" % (MACHINE_LOCK, e))
 
     def _remaining(self):
         """The seconds that are left before the test stops starting new runs."""
@@ -616,6 +660,8 @@ class MultiProducerPartitionCountLatencyTest(Test):
         timeout_sec = self._bounded(timeout_sec)
         run = {"partitions": partitions, "producers": self.NUM_PRODUCERS, "producer": producer,
                "records_requested": records_per_producer * self.NUM_PRODUCERS, "timeout_sec": timeout_sec}
+        if buffer_memory is not None:
+            run["producer_heap"] = self._large_buffer_heap()
         if measure:
             self._broker_snapshot("%s-before" % name)
             self._flight_recorder("JFR.start name=run settings=%s maxsize=256M" % self._flight_recorder_settings())
@@ -650,6 +696,18 @@ class MultiProducerPartitionCountLatencyTest(Test):
         self.runs.append(run)
         return run
 
+    def _large_buffer_heap(self):
+        """The heap of a producer with the large buffer, chosen once from the memory of the host."""
+        if self.large_buffer_heap is None:
+            host_kb = self._int(self.producer_nodes[0], "awk '/^MemTotal:/ {print $2}' /proc/meminfo")
+            if host_kb >= self.LARGE_BUFFER_HEAP_MIN_HOST_KB:
+                self.large_buffer_heap = self.LARGE_BUFFER_HEAP
+            else:
+                self.large_buffer_heap = self.LARGE_BUFFER_HEAP_OF_SMALL_HOST
+            self.logger.info("The host has %d kB of memory, the producers with the large buffer run with %s" %
+                             (host_kb, self.large_buffer_heap))
+        return self.large_buffer_heap
+
     def _start_producer(self, node, index, name, records, timeout_sec, buffer_memory):
         """Start a producer in the background of its node. Returns the file that it prints to."""
         output = "%s/producer-%s-%d.out" % (ClientHosts.ROOT, name, index)
@@ -672,7 +730,7 @@ class MultiProducerPartitionCountLatencyTest(Test):
         # The tool does not stop before it has sent its records, and prints its totals only then.
         cmd = "timeout -k 5 %d %s" % (timeout_sec, cmd)
         if buffer_memory is not None:
-            cmd = "KAFKA_HEAP_OPTS=%s %s" % (self.LARGE_BUFFER_HEAP, cmd)
+            cmd = "KAFKA_HEAP_OPTS=%s %s" % (self._large_buffer_heap(), cmd)
         node.account.ssh("nohup sh -c '%s > %s 2> %s.err; echo $? > %s.exit' > /dev/null 2>&1 < /dev/null &" %
                          (cmd, output, output, output), allow_fail=False)
         return output
