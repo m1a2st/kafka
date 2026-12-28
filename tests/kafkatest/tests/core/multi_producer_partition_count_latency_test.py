@@ -39,7 +39,8 @@ machine_lock = None
 
 
 class ClientHosts(Service):
-    """The nodes on which the test runs the command line clients, one client on each node."""
+    """The nodes on which the test runs the command line clients: a consumer has a node of its own, the producers
+    share theirs when there are more producers than nodes for them."""
 
     ROOT = "/mnt/partition_count_latency"
 
@@ -166,17 +167,18 @@ PRODUCER_TOTAL = re.compile(r"^(\d+) records sent, ([\d.]+) records/sec \([\d.]+
 PRODUCER_METRIC = re.compile(r"^(\S+?):(\S+?):\{(.*?)\}\s+:\s+(\S+)\s*$")
 
 
-class MultiProducerPartitionCountLatencyTest(Test):
+class PartitionCountLatencyMeasurement(Test):
     """
     A measurement, not a test to merge: what does the same traffic of several producers take on a topic with 20,
-    200, 2000 and 20000 partitions?
+    200, 2000 and 20000 partitions? This class holds the measurement. The classes below it are the tests, one for
+    each kind of application that sends the traffic.
 
-    Each partition count is a test of its own, with its own brokers. Four producers on four nodes send the same
-    keyed traffic at the same time, a quarter of it each, to a topic that has all of its partitions from the
-    start, while a consumer group of each group protocol reads the topic. The producers run with the default
-    configuration except for acks=all and the compression. From 2000 partitions on, the default buffer.memory
-    holds no more than one batch for each partition, and the producers run a second time with a larger buffer,
-    so that the brokers and not the buffer of the producers limit the traffic.
+    Each partition count is a test of its own, with its own brokers. The producers send the same keyed traffic at
+    the same time, an equal part of it each, to a topic that has all of its partitions from the start, while a
+    consumer group of each group protocol reads the topic. The producers run with the default configuration
+    except for acks=all and the compression. A test can let the producers run a second time with a larger
+    buffer.memory from 2000 partitions on, where the default holds no more than one batch for each partition, so
+    that the brokers and not the buffer of the producers limit the traffic.
 
     A producer that does not deliver its records is not waited for: every run of the producers starts with a
     short run that tells how much the brokers deliver, and the run that is measured sends as many records as fit
@@ -208,6 +210,8 @@ class MultiProducerPartitionCountLatencyTest(Test):
     PARTITIONS_PER_REQUEST = 5000
 
     NUM_PRODUCERS = 4
+    # The nodes of the producers. The producers are spread evenly over them.
+    PRODUCER_NODES = 4
     # The traffic of all producers together.
     RECORDS_PER_SEC = 40000
     RECORD_SIZE = 200
@@ -216,6 +220,8 @@ class MultiProducerPartitionCountLatencyTest(Test):
     # From this many partitions on, the default buffer.memory of 32 MB holds no more than one batch of the default
     # batch.size of 16 KB for each partition, and the producers also run with a larger buffer.
     LARGE_BUFFER_FROM_PARTITIONS = 2000
+    # Whether the producers run with the larger buffer at all.
+    WITH_LARGE_BUFFER = True
     LARGE_BUFFER_MEMORY = 512 * 1024 * 1024
     # The heap of a producer with the large buffer. The default heap of the producer performance tool is as large
     # as the large buffer. Besides its part of buffer.memory, a batch that still takes records holds the buffers
@@ -301,7 +307,7 @@ class MultiProducerPartitionCountLatencyTest(Test):
     ]
 
     def __init__(self, test_context):
-        super(MultiProducerPartitionCountLatencyTest, self).__init__(test_context=test_context)
+        super(PartitionCountLatencyMeasurement, self).__init__(test_context=test_context)
         self.kafka = KafkaService(test_context, num_nodes=3, zk=None, controller_num_nodes_override=1,
                                   extra_kafka_opts="%s %s" % (self.BROKER_HEAP, self.JVM_OPTIONS))
         # The controller keeps its default heap.
@@ -310,7 +316,7 @@ class MultiProducerPartitionCountLatencyTest(Test):
         # Debug logging would dominate the CPU time of the brokers.
         self.kafka.log_level = "INFO"
         self.clients = ClientHosts(test_context,
-                                   self.NUM_PRODUCERS + len(self.GROUP_PROTOCOLS) * self.CONSUMERS_PER_GROUP)
+                                   self.PRODUCER_NODES + len(self.GROUP_PROTOCOLS) * self.CONSUMERS_PER_GROUP)
         self.runs = []
         self.deadline = time.time() + self.TIME_BUDGET_SEC
         self.large_buffer_heap = None
@@ -330,16 +336,6 @@ class MultiProducerPartitionCountLatencyTest(Test):
             self.kafka.stop_node(node, clean_shutdown=False, timeout_sec=60)
         self.kafka.stop()
 
-    @cluster(num_nodes=12)
-    @matrix(metadata_quorum=[quorum.isolated_kraft], partitions=[20, 200, 2000])
-    def test_latency_with_several_producers(self, metadata_quorum, partitions):
-        return self._measure(partitions)
-
-    @cluster(num_nodes=12)
-    @matrix(metadata_quorum=[quorum.isolated_kraft], partitions=[20000])
-    def test_twenty_thousand_partitions_with_several_producers(self, metadata_quorum, partitions):
-        return self._measure(partitions)
-
     def _measure(self, partitions):
         for node in self.kafka.nodes:
             node.account.create_file(self._flight_recorder_settings(), FLIGHT_RECORDER_SETTINGS)
@@ -352,7 +348,7 @@ class MultiProducerPartitionCountLatencyTest(Test):
         time.sleep(self.SETTLE_SEC)
 
         configurations = [("default", None)]
-        if partitions >= self.LARGE_BUFFER_FROM_PARTITIONS:
+        if self.WITH_LARGE_BUFFER and partitions >= self.LARGE_BUFFER_FROM_PARTITIONS:
             configurations.append(("large buffer", self.LARGE_BUFFER_MEMORY))
         for producer, buffer_memory in configurations:
             if self._remaining() < self.CONFIGURATION_SEC:
@@ -410,11 +406,22 @@ class MultiProducerPartitionCountLatencyTest(Test):
 
     @property
     def producer_nodes(self):
-        return self.clients.nodes[:self.NUM_PRODUCERS]
+        return self.clients.nodes[:self.PRODUCER_NODES]
 
     @property
     def consumer_nodes(self):
-        return self.clients.nodes[self.NUM_PRODUCERS:]
+        return self.clients.nodes[self.PRODUCER_NODES:]
+
+    def _producers(self):
+        """The node and the index of each producer."""
+        return [(self.producer_nodes[index % self.PRODUCER_NODES], index) for index in range(self.NUM_PRODUCERS)]
+
+    def _by_node(self, producers, items):
+        """Each node of the producers with the items of its producers, of one item for each producer."""
+        of_nodes = [[] for _ in self.producer_nodes]
+        for (_, index), item in zip(producers, items):
+            of_nodes[index % self.PRODUCER_NODES].append(item)
+        return [(node, of_node) for node, of_node in zip(self.producer_nodes, of_nodes) if of_node]
 
     def _script(self, name):
         return self.kafka.path.script(name, self.kafka.nodes[0])
@@ -669,10 +676,9 @@ class MultiProducerPartitionCountLatencyTest(Test):
         producer_cpu = self._producer_cpu_seconds()
         run["created_from"] = self._client_time()
         broker_cpu = self._broker_cpu_seconds()
-        outputs = [self._start_producer(node, index, name, records_per_producer, timeout_sec, buffer_memory)
-                   for index, node in enumerate(self.producer_nodes)]
-        for node, output in zip(self.producer_nodes, outputs):
-            self._wait_for_producer(node, output, timeout_sec)
+        producers = self._producers()
+        outputs = self._start_producers(producers, name, records_per_producer, timeout_sec, buffer_memory)
+        self._wait_for_producers(producers, outputs, timeout_sec)
         broker_cpu = self._broker_cpu_seconds() - broker_cpu
         run["created_until"] = self._client_time()
         producer_cpu = self._producer_cpu_seconds() - producer_cpu
@@ -682,7 +688,7 @@ class MultiProducerPartitionCountLatencyTest(Test):
             self._broker_snapshot("%s-after" % name)
 
         run.update(self.aggregate([self._producer_result(node, output)
-                                   for node, output in zip(self.producer_nodes, outputs)], self.PRODUCER_METRICS))
+                                   for (node, _), output in zip(producers, outputs)], self.PRODUCER_METRICS))
         # Let the consumers read the last records before their CPU time is taken.
         time.sleep(3)
         consumer_cpu = self._consumer_cpu_seconds() - consumer_cpu
@@ -708,8 +714,19 @@ class MultiProducerPartitionCountLatencyTest(Test):
                              (host_kb, self.large_buffer_heap))
         return self.large_buffer_heap
 
-    def _start_producer(self, node, index, name, records, timeout_sec, buffer_memory):
-        """Start a producer in the background of its node. Returns the file that it prints to."""
+    def _start_producers(self, producers, name, records, timeout_sec, buffer_memory):
+        """
+        Start the producers in the background of their nodes. The producers of a node are started with one
+        command, so that they start together. Returns the file that each producer prints to.
+        """
+        started = [self._producer_command(index, name, records, timeout_sec, buffer_memory)
+                   for _, index in producers]
+        for node, commands in self._by_node(producers, [command for _, command in started]):
+            node.account.ssh(" ".join(commands), allow_fail=False)
+        return [output for output, _ in started]
+
+    def _producer_command(self, index, name, records, timeout_sec, buffer_memory):
+        """The file that a producer prints to, and the command that starts it in the background."""
         output = "%s/producer-%s-%d.out" % (ClientHosts.ROOT, name, index)
         configs = {
             "bootstrap.servers": self.kafka.bootstrap_servers(),
@@ -731,17 +748,23 @@ class MultiProducerPartitionCountLatencyTest(Test):
         cmd = "timeout -k 5 %d %s" % (timeout_sec, cmd)
         if buffer_memory is not None:
             cmd = "KAFKA_HEAP_OPTS=%s %s" % (self._large_buffer_heap(), cmd)
-        node.account.ssh("nohup sh -c '%s > %s 2> %s.err; echo $? > %s.exit' > /dev/null 2>&1 < /dev/null &" %
-                         (cmd, output, output, output), allow_fail=False)
-        return output
+        return output, "nohup sh -c '%s > %s 2> %s.err; echo $? > %s.exit' > /dev/null 2>&1 < /dev/null &" % \
+            (cmd, output, output, output)
 
-    def _wait_for_producer(self, node, output, timeout_sec):
-        """Wait until a producer has ended, and stop one that is still there some time after its timeout."""
-        node.account.ssh("timeout %d sh -c 'while [ ! -f %s.exit ]; do sleep 0.5; done'" % (timeout_sec + 30, output),
-                         allow_fail=True)
-        if self._int(node, "ls %s.exit 2>/dev/null | wc -l" % output) == 0:
-            self.logger.warn("The producer on %s did not end, killing it" % node.account.hostname)
-            node.account.kill_java_processes("ProducerPerformance", clean_shutdown=False, allow_fail=True)
+    def _wait_for_producers(self, producers, outputs, timeout_sec):
+        """
+        Wait until the producers have ended, and stop those that are still there some time after their timeout.
+        The producers of a node are waited for with one command: what the test does after the last producer has
+        ended and before it saves the state of the brokers is time in which the brokers have no traffic.
+        """
+        for node, of_node in self._by_node(producers, outputs):
+            ended = "ls %s 2>/dev/null | wc -l" % " ".join("%s.exit" % output for output in of_node)
+            node.account.ssh("timeout %d sh -c 'while [ $(%s) -lt %d ]; do sleep 0.5; done'" %
+                             (timeout_sec + 30, ended, len(of_node)), allow_fail=True)
+            if self._int(node, ended) < len(of_node):
+                self.logger.warn("A producer on %s did not end, killing the producers of the node" %
+                                 node.account.hostname)
+                node.account.kill_java_processes("ProducerPerformance", clean_shutdown=False, allow_fail=True)
 
     def _producer_result(self, node, output):
         """What a producer printed, with the number of errors that it logged and how it ended."""
@@ -973,3 +996,46 @@ class MultiProducerPartitionCountLatencyTest(Test):
                     result[name] = ms
                     break
         return result
+
+
+class MultiProducerPartitionCountLatencyTest(PartitionCountLatencyMeasurement):
+    """
+    The traffic comes from few producers that send much: four producers on four nodes, 10000 records a second
+    each. From 2000 partitions on they also run with the larger buffer.
+    """
+
+    @cluster(num_nodes=12)
+    @matrix(metadata_quorum=[quorum.isolated_kraft], partitions=[20, 200, 2000])
+    def test_latency_with_several_producers(self, metadata_quorum, partitions):
+        return self._measure(partitions)
+
+    @cluster(num_nodes=12)
+    @matrix(metadata_quorum=[quorum.isolated_kraft], partitions=[20000])
+    def test_twenty_thousand_partitions_with_several_producers(self, metadata_quorum, partitions):
+        return self._measure(partitions)
+
+
+class ServiceInstancesPartitionCountLatencyTest(PartitionCountLatencyMeasurement):
+    """
+    The traffic comes from the instances of a service, each with a producer of its own that sends little: 40
+    producers, five on each of eight nodes, 1000 records a second each. It is the same traffic in total, with the
+    same keys, as that of the four producers of the test above. The producers keep the default configuration and
+    do not run a second time with a larger buffer.
+    """
+
+    NUM_PRODUCERS = 40
+    PRODUCER_NODES = 8
+    WITH_LARGE_BUFFER = False
+    # A run in which the brokers deliver little is measured with at least this many records of each producer,
+    # which is twice as many records in total as with the four producers.
+    MIN_RECORDS_PER_PRODUCER = 1000
+
+    @cluster(num_nodes=16)
+    @matrix(metadata_quorum=[quorum.isolated_kraft], partitions=[20, 200, 2000])
+    def test_latency_with_service_instances(self, metadata_quorum, partitions):
+        return self._measure(partitions)
+
+    @cluster(num_nodes=16)
+    @matrix(metadata_quorum=[quorum.isolated_kraft], partitions=[20000])
+    def test_twenty_thousand_partitions_with_service_instances(self, metadata_quorum, partitions):
+        return self._measure(partitions)
