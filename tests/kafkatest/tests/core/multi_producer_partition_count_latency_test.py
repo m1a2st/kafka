@@ -175,9 +175,9 @@ PRODUCER_METRIC = re.compile(r"^(\S+?):(\S+?):\{(.*?)\}\s+:\s+(\S+)\s*$")
 
 class PartitionCountLatencyMeasurement(Test):
     """
-    A measurement, not a test to merge: what does the same traffic of several producers take on a topic with 20,
-    200, 2000 and 20000 partitions? This class holds the measurement. The classes below it are the tests, one for
-    each kind of application that sends the traffic.
+    A measurement, not a test to merge: what does the same traffic of several producers take as the topic gets
+    more partitions, from tens to tens of thousands? This class holds the measurement. The classes below it are
+    the tests, one for each kind of application that sends the traffic.
 
     Each partition count is a test of its own, with its own brokers. The producers send the same keyed traffic at
     the same time, an equal part of it each, to a topic that has all of its partitions from the start, while a
@@ -190,6 +190,12 @@ class PartitionCountLatencyMeasurement(Test):
     short run that tells how much the brokers deliver, and the run that is measured sends as many records as fit
     in its time at that rate. A producer that still runs when its time is over is stopped, and then only the
     numbers that it printed while it ran are kept.
+
+    A test can instead measure a run while its producers send: each producer first sends records that are not
+    measured, in the same process, and then the test measures for a fixed time, during which every producer
+    still sends. What the brokers delivered in that time and how long the records took is then what the
+    consumers counted for the records that were created in it. The numbers that the producers print cover
+    more than that time, among it the end of the run, in which the producers only empty their buffers.
 
     Around each measured run the test saves, for every broker, the request metrics, the CPU time of each thread
     and the counters of its container, and it records one broker with the flight recorder. The test returns
@@ -251,8 +257,21 @@ class PartitionCountLatencyMeasurement(Test):
     MIN_RECORDS_PER_PRODUCER = 5000
     # A producer that has just started takes CPU time to load and compile its code. A test can let each producer
     # of a measured run first send the records of this many seconds, which are not measured, in the same process.
-    # The state of the brokers is then saved when the producers are past these records.
+    # The run is then measured for MEASURE_SEC while the producers send.
     PROCESS_WARM_UP_SEC = 0
+    # The records that the default buffer of a producer holds when the brokers do not deliver: buffer.memory has
+    # room for 2048 batches of the default batch.size, and with keys over thousands of partitions a batch has
+    # little more than one record. A producer has "sent" this many records before the brokers have delivered any.
+    BUFFERED_RECORDS = 2500
+    # Starting the flight recorder holds the broker up for a moment: with it the latency of two to four seconds
+    # of records was tens of times the usual one. A run that is measured while its producers send starts the
+    # recorder this long before the state of the brokers is saved.
+    RECORDER_SETTLE_SEC = 5
+    # What saving the state of the three brokers takes at most; it took about seven seconds.
+    SNAPSHOT_SEC = 12
+    # How much longer than the time that is measured the producers of such a run send when the brokers deliver
+    # the traffic.
+    SENDING_MARGIN_SEC = 20
 
     GROUP_PROTOCOLS = ["classic", "consumer"]
     CONSUMERS_PER_GROUP = 2
@@ -372,9 +391,13 @@ class PartitionCountLatencyMeasurement(Test):
             self._wait_for_consumers(warm_up)
             self._log_memory("after the warm-up of the %s producers" % producer)
             time.sleep(self.SETTLE_SEC)
-            run = self._produce(partitions, producer, self._records_to_measure(warm_up),
-                                self.MEASURE_TIMEOUT_SEC, buffer_memory=buffer_memory, measure=True,
-                                warm_up_records=self._records_to_warm_up(warm_up))
+            if self.PROCESS_WARM_UP_SEC > 0:
+                run = self._measure_while_sending(partitions, producer, self._records_to_measure(warm_up),
+                                                  self.MEASURE_TIMEOUT_SEC, buffer_memory,
+                                                  self._records_to_warm_up(warm_up))
+            else:
+                run = self._produce(partitions, producer, self._records_to_measure(warm_up),
+                                    self.MEASURE_TIMEOUT_SEC, buffer_memory=buffer_memory, measure=True)
             self._wait_for_consumers(run)
             self._log_memory("after the %s producers" % producer)
 
@@ -661,8 +684,16 @@ class PartitionCountLatencyMeasurement(Test):
         How many records each producer sends in the measured run: those of the time of the run when the brokers
         deliver the traffic, and otherwise what the brokers delivered in the warm-up in as many seconds as the
         run is planned to take.
+
+        A run that is measured while its producers send is not sized by what the brokers delivered: a short run
+        of producers that have just started tells too little for that. Each producer gets the records of the
+        whole time at its full rate, so that it still sends when the time that is measured is over. When the
+        brokers deliver less, it sends for longer and is stopped at its timeout.
         """
         target = self.RECORDS_PER_SEC // self.NUM_PRODUCERS
+        if self.PROCESS_WARM_UP_SEC > 0:
+            return target * (self.RECORDER_SETTLE_SEC + 2 * self.SNAPSHOT_SEC + self.MEASURE_SEC +
+                             self.SENDING_MARGIN_SEC)
         delivered = warm_up["records_per_sec"] / self.NUM_PRODUCERS
         return int(min(target * self.MEASURE_SEC,
                        max(self.MIN_RECORDS_PER_PRODUCER, delivered * self.SATURATED_MEASURE_SEC)))
@@ -670,25 +701,84 @@ class PartitionCountLatencyMeasurement(Test):
     def _records_to_warm_up(self, warm_up):
         """
         How many records each producer of the measured run sends before those that are measured: none, or those
-        of the time of the warm-up in its process at the rate at which the brokers deliver.
+        of the time of the warm-up in its process at the rate at which the brokers deliver, and those that its
+        buffer takes before the brokers have delivered any.
         """
         if self.PROCESS_WARM_UP_SEC <= 0:
             return 0
         target = self.RECORDS_PER_SEC // self.NUM_PRODUCERS
         delivered = warm_up["records_per_sec"] / self.NUM_PRODUCERS
-        return int(max(1, min(target, delivered) * self.PROCESS_WARM_UP_SEC))
+        return int(min(target, delivered) * self.PROCESS_WARM_UP_SEC) + self.BUFFERED_RECORDS
 
-    def _produce(self, partitions, producer, records_per_producer, timeout_sec, buffer_memory=None, measure=False,
-                 warm_up_records=0):
+    def _measure_while_sending(self, partitions, producer, records_per_producer, timeout_sec, buffer_memory,
+                               warm_up_records):
+        """
+        Run the producers at the same time and measure for MEASURE_SEC while every producer sends. Each producer
+        first sends the records to warm up. When every producer is past them, the first broker is recorded with
+        the flight recorder, and the state of the brokers is saved before and after the time that is measured.
+        The producers then send the rest of their records or are stopped at their timeout.
+
+        The run keeps the seconds from created_from to created_until, in which records were created under the
+        full traffic, and what the producers printed, which is about all records after those of the warm-up.
+        """
+        name = "%d-%s" % (partitions, producer.replace(" ", "-"))
+        timeout_sec = self._bounded(timeout_sec)
+        run = {"partitions": partitions, "producers": self.NUM_PRODUCERS, "producer": producer,
+               "records_requested": records_per_producer * self.NUM_PRODUCERS, "timeout_sec": timeout_sec,
+               "warm_up_records_of_each_producer": warm_up_records}
+        if buffer_memory is not None:
+            run["producer_heap"] = self._large_buffer_heap()
+        producers = self._producers()
+        run["sent_from"] = self._client_time()
+        started = time.time()
+        outputs = self._start_producers(producers, name, records_per_producer, timeout_sec, buffer_memory,
+                                        warm_up_records)
+        self._wait_for_steady_state(producers, outputs, timeout_sec)
+        # A producer counts a record that is in its buffer as sent. When the brokers deliver less than was
+        # expected, the producers are past the records to warm up before the time of the warm-up is over.
+        warm_up_left = self.PROCESS_WARM_UP_SEC - (time.time() - started)
+        if warm_up_left > 0:
+            time.sleep(warm_up_left)
+        self._flight_recorder("JFR.start name=run settings=%s maxsize=256M" % self._flight_recorder_settings())
+        time.sleep(self.RECORDER_SETTLE_SEC)
+        self._broker_snapshot("%s-before" % name)
+        # Whole seconds of the clock of the clients, without the one that has begun and the one that ends.
+        run["created_from"] = self._client_time() + 1
+        time.sleep(self.MEASURE_SEC)
+        run["created_until"] = self._client_time() - 1
+        run["measured_sec"] = run["created_until"] - run["created_from"] + 1
+        self._broker_snapshot("%s-after" % name)
+        self._flight_recorder("JFR.stop name=run filename=%s/profile-%s.jfr" %
+                              (KafkaService.OPERATIONAL_LOG_INFO_DIR, name))
+        # Fewer than all producers: one of them had ended before the state of the brokers was saved, and the
+        # time that was measured is not all under the full traffic.
+        run["producers_sending_after_the_measured_time"] = self._producers_sending(producers, outputs)
+        if run["producers_sending_after_the_measured_time"] < len(producers):
+            self.logger.warn("Only %d of %d producers still sent when the %s producers had been measured" %
+                             (run["producers_sending_after_the_measured_time"], len(producers), producer))
+        self._wait_for_producers(producers, outputs, timeout_sec)
+        run["sent_until"] = self._client_time()
+
+        run.update(self.aggregate([self._producer_result(node, output)
+                                   for (node, _), output in zip(producers, outputs)], self.PRODUCER_METRICS))
+        # Each run is logged when it ends, so that the runs of a test that fails later are not lost.
+        self.logger.info("Producer run: %s" % json.dumps(run, sort_keys=True))
+        self.runs.append(run)
+        return run
+
+    def _producers_sending(self, producers, outputs):
+        """How many of the producers have not ended."""
+        ended = 0
+        for node, of_node in self._by_node(producers, outputs):
+            ended += self._int(node, "ls %s 2>/dev/null | wc -l" % " ".join("%s.exit" % output for output in of_node))
+        return len(producers) - ended
+
+    def _produce(self, partitions, producer, records_per_producer, timeout_sec, buffer_memory=None, measure=False):
         """
         Run the producers at the same time until each has sent its records or its time is over, and keep what
         they measured together with the CPU time that the brokers, the producers and the consumers used for
         their records. For a measured run the state of the brokers is saved before and after the producers, and
         the first broker is recorded with the flight recorder meanwhile.
-
-        With records to warm up, each producer sends them before its records, and what is measured starts when
-        every producer is past them: the producers are started first, and the state of the brokers is saved while
-        they send.
         """
         name = "%d-%s" % (partitions, producer.replace(" ", "-"))
         timeout_sec = self._bounded(timeout_sec)
@@ -697,13 +787,6 @@ class PartitionCountLatencyMeasurement(Test):
         if buffer_memory is not None:
             run["producer_heap"] = self._large_buffer_heap()
         producers = self._producers()
-        outputs = None
-        if warm_up_records > 0:
-            run["warm_up_records_of_each_producer"] = warm_up_records
-            run["sent_from"] = self._client_time()
-            outputs = self._start_producers(producers, name, records_per_producer, timeout_sec, buffer_memory,
-                                            warm_up_records)
-            self._wait_for_steady_state(producers, outputs, timeout_sec)
         if measure:
             self._broker_snapshot("%s-before" % name)
             self._flight_recorder("JFR.start name=run settings=%s maxsize=256M" % self._flight_recorder_settings())
@@ -711,8 +794,7 @@ class PartitionCountLatencyMeasurement(Test):
         producer_cpu = self._producer_cpu_seconds()
         run["created_from"] = self._client_time()
         broker_cpu = self._broker_cpu_seconds()
-        if outputs is None:
-            outputs = self._start_producers(producers, name, records_per_producer, timeout_sec, buffer_memory)
+        outputs = self._start_producers(producers, name, records_per_producer, timeout_sec, buffer_memory)
         self._wait_for_producers(producers, outputs, timeout_sec)
         broker_cpu = self._broker_cpu_seconds() - broker_cpu
         run["created_until"] = self._client_time()
@@ -1021,24 +1103,28 @@ class PartitionCountLatencyMeasurement(Test):
         """
         Wait until both groups have received every record that the producers of a run got acknowledged, and add
         to the run how long after their creation its records arrived at each group. A group that stays behind
-        is logged and does not fail the measurement. Of a run whose producers sent records to warm up, the
-        groups are waited for with those records, and the latency is that of the records after them.
+        is logged and does not fail the measurement. Of a run that was measured while its producers sent, the
+        groups are waited for with all records of the run, and what is added is about the records that were
+        created in the time that was measured, with how many of them there were in a second.
         """
         deadline = time.time() + self._bounded(self.CONSUME_TIMEOUT_SEC)
         sent_from = run.get("sent_from", run["created_from"])
+        sent_until = run.get("sent_until", run["created_until"])
         sent = run.get("records_sent", run["records"])
         while True:
-            received = self._consumed(sent_from, run["created_until"])
+            received = self._consumed(sent_from, sent_until)
             behind = ["the %s group received %d of %d records" % (protocol, consumed["records"], sent)
                       for protocol, consumed in sorted(received.items())
                       if consumed["records"] < sent]
             if not behind or time.time() >= deadline:
                 break
             time.sleep(2)
-        if sent_from == run["created_from"]:
+        if "sent_from" not in run:
             run["consumers"] = received
         else:
             run["consumers"] = self._consumed(run["created_from"], run["created_until"])
+            for consumed in run["consumers"].values():
+                consumed["records_per_sec"] = round(consumed["records"] / float(run["measured_sec"]), 1)
         if behind:
             self.logger.warn("Of the %s producers, %s" % (run["producer"], "; ".join(behind)))
         self.logger.info("Consumers of the %s producers: %s" %
@@ -1103,33 +1189,36 @@ class MultiProducerPartitionCountLatencyTest(PartitionCountLatencyMeasurement):
 
 class ServiceInstancesPartitionCountLatencyTest(PartitionCountLatencyMeasurement):
     """
-    The traffic comes from the instances of a service, each with a producer of its own that sends little: 40
-    producers, five on each of eight nodes, 1000 records a second each. It is the same traffic in total, with the
-    same keys, as that of the four producers of the test above. The producers keep the default configuration and
-    do not run a second time with a larger buffer. Each producer of a measured run first sends records that are
-    not measured, so that what is measured is a producer that has run for a while.
+    The traffic comes from the instances of a service, each with a producer of its own that sends little: 20
+    producers, five on each of four nodes, 1000 records a second each, with the same keys as the producers of
+    the test above. That is half of the traffic of that test: with 40 such producers the brokers, the producers
+    and the consumers together did not leave the 32 CPUs of the host of the earlier runs idle enough, and work
+    waited for a CPU for 14 to 22 percent of the time. The partition counts are half of those of that test as
+    well. The producers keep the default configuration and do not run a second time with a larger buffer. Each
+    producer of a measured run first sends records that are not measured, so that what is measured is a producer
+    that has run for a while, and the run is measured while the producers send.
     """
 
-    NUM_PRODUCERS = 40
-    PRODUCER_NODES = 8
+    NUM_PRODUCERS = 20
+    PRODUCER_NODES = 4
+    RECORDS_PER_SEC = 20000
     WITH_LARGE_BUFFER = False
-    # An instance of a service has run for a while. Without the warm-up in its process, the 40 producers of a
-    # run take about 17 seconds of CPU time each to start, which leaves the brokers on the same host without a CPU
-    # for most of a run of 30 seconds.
+    # An instance of a service has run for a while. A producer that has just started takes about 17 seconds of
+    # CPU time to start, whatever it sends: 40 of them left the brokers on the same host without a CPU for most
+    # of a run of 30 seconds.
     PROCESS_WARM_UP_SEC = 40
-    # The averages that a producer keeps of its batches and requests are those of its last 30 to 60 seconds.
+    # For how long the run is measured while the producers send.
     MEASURE_SEC = 60
+    # The producers send for about 150 seconds when the brokers deliver the traffic. When the brokers deliver
+    # less, the producers are stopped after this time, which is after the time that is measured.
     MEASURE_TIMEOUT_SEC = 240
-    # A run in which the brokers deliver little is measured with at least this many records of each producer,
-    # which is twice as many records in total as with the four producers.
-    MIN_RECORDS_PER_PRODUCER = 1000
 
-    @cluster(num_nodes=16)
-    @matrix(metadata_quorum=[quorum.isolated_kraft], partitions=[20, 200, 2000])
+    @cluster(num_nodes=12)
+    @matrix(metadata_quorum=[quorum.isolated_kraft], partitions=[10, 100, 1000])
     def test_latency_with_service_instances(self, metadata_quorum, partitions):
         return self._measure(partitions)
 
-    @cluster(num_nodes=16)
-    @matrix(metadata_quorum=[quorum.isolated_kraft], partitions=[20000])
-    def test_twenty_thousand_partitions_with_service_instances(self, metadata_quorum, partitions):
+    @cluster(num_nodes=12)
+    @matrix(metadata_quorum=[quorum.isolated_kraft], partitions=[10000])
+    def test_ten_thousand_partitions_with_service_instances(self, metadata_quorum, partitions):
         return self._measure(partitions)
